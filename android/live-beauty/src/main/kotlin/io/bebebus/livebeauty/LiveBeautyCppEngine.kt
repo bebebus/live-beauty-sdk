@@ -145,15 +145,21 @@ internal class LiveBeautyCppEngine(
         if (created == 0L) {
             throw IllegalStateException("NativeBeautyBridge.nativeCreate returned 0")
         }
-        val prev = synchronized(lifecycleLock) {
-            val old = handle
+        // v3.9.14 (#1): Swap handle and drain/close prior workers (including auxWorker holding prev)
+        // under lifecycleLock BEFORE destroying the previous native handle.
+        synchronized(lifecycleLock) {
+            val prev = handle
             handle = created
-            old
-        }
-        // v3.9.13 (#3): Avoid leaking prior native engine if onGlCreated is called twice without release.
-        if (prev != 0L) {
-            try { NativeBeautyBridge.nativeReleaseGpu(prev, false) } catch (_: Exception) {}
-            try { NativeBeautyBridge.nativeDestroy(prev, false) } catch (_: Exception) {}
+            if (prev != 0L) {
+                faceWorker?.close(); faceWorker = null
+                bodyWorker?.close(); bodyWorker = null
+                auxWorker?.close(); auxWorker = null
+                personSegmenter?.close(); personSegmenter = null
+                hairSegmenter?.close(); hairSegmenter = null
+                atlasDecoder.cancel()
+                try { NativeBeautyBridge.nativeReleaseGpu(prev, false) } catch (_: Exception) {}
+                try { NativeBeautyBridge.nativeDestroy(prev, false) } catch (_: Exception) {}
+            }
         }
         appContext = context.applicationContext
         assets = lutAssets ?: appContext?.assets
@@ -606,34 +612,35 @@ internal class LiveBeautyCppEngine(
         light.reset()
         lightLuma = Float.NaN
 
-        faceWorker?.close(); faceWorker = null
-        bodyWorker?.close(); bodyWorker = null
-        auxWorker?.close(); auxWorker = null
-        personSegmenter?.close(); personSegmenter = null
-        hairSegmenter?.close(); hairSegmenter = null
-        atlasDecoder.cancel()
-
-        if (contextAlive) {
-            faceSampler.delete()
-            lutPass.delete()
-            hairTex.delete()
-            deleteMaskTexture()
-            deleteMakeupAtlases()
-        } else {
-            faceSampler.release()
-            lutPass.release()
-            hairTex.release()
-            maskTex = 0; maskW = 0; maskH = 0; lastMaskStamp = Long.MIN_VALUE
-            lastHairStamp = Long.MIN_VALUE
-            blushTex = 0; eyebrowTex = 0; eyeMakeupTex = 0; contourTex = 0; irisTex = 0
-        }
-        invalidateBoundAssets()
-
-        // v3.9.13 (#3): Hold lifecycleLock across nativeReleaseGpu/nativeDestroy so concurrent
-        // configure()/processInternal() calls can never dereference a destroyed native handle.
+        // v3.9.14 (#1): Serialize full teardown under lifecycleLock, clearing handle first and
+        // closing/draining workers (especially auxWorker holding native handle) BEFORE nativeDestroy.
         synchronized(lifecycleLock) {
             val h = handle
             handle = 0L
+
+            faceWorker?.close(); faceWorker = null
+            bodyWorker?.close(); bodyWorker = null
+            auxWorker?.close(); auxWorker = null
+            personSegmenter?.close(); personSegmenter = null
+            hairSegmenter?.close(); hairSegmenter = null
+            atlasDecoder.cancel()
+
+            if (contextAlive) {
+                faceSampler.delete()
+                lutPass.delete()
+                hairTex.delete()
+                deleteMaskTexture()
+                deleteMakeupAtlases()
+            } else {
+                faceSampler.release()
+                lutPass.release()
+                hairTex.release()
+                maskTex = 0; maskW = 0; maskH = 0; lastMaskStamp = Long.MIN_VALUE
+                lastHairStamp = Long.MIN_VALUE
+                blushTex = 0; eyebrowTex = 0; eyeMakeupTex = 0; contourTex = 0; irisTex = 0
+            }
+            invalidateBoundAssets()
+
             if (h != 0L) {
                 try { NativeBeautyBridge.nativeReleaseGpu(h, contextAlive) } catch (_: Exception) {}
                 try { NativeBeautyBridge.nativeDestroy(h, contextAlive) } catch (_: Exception) {}

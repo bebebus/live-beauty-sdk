@@ -378,6 +378,13 @@ TextureId WebGl2Device::createTexture2D(int width, int height, TextureFormat for
     if (gl_.getIntegerv) gl_.getIntegerv(kGlTextureBinding2D, &prevTex2d);
     uint32_t glTex = 0;
     gl_.genTextures(1, &glTex);
+    if (glTex == 0) {
+        gl_.bindTexture(kGlTexture2D, static_cast<uint32_t>(prevTex2d));
+        if (gl_.activeTexture && prevActiveTex >= static_cast<int>(kGlTexture0)) {
+            gl_.activeTexture(static_cast<uint32_t>(prevActiveTex));
+        }
+        return kInvalidTexture;
+    }
     gl_.bindTexture(kGlTexture2D, glTex);
     gl_.texParameteri(kGlTexture2D, kGlTextureMinFilter, static_cast<int>(kGlLinear));
     gl_.texParameteri(kGlTexture2D, kGlTextureMagFilter, static_cast<int>(kGlLinear));
@@ -441,6 +448,7 @@ BufferId WebGl2Device::createDynamicVertexBuffer(size_t byteSize) {
     if (!isReady() || byteSize == 0) return kInvalidBuffer;
     uint32_t vbo = 0;
     gl_.genBuffers(1, &vbo);
+    if (vbo == 0) return kInvalidBuffer;
     gl_.bindBuffer(kGlArrayBuffer, vbo);
     gl_.bufferData(kGlArrayBuffer, static_cast<ptrdiff_t>(byteSize), nullptr, kGlDynamicDraw);
     gl_.bindBuffer(kGlArrayBuffer, 0);
@@ -463,6 +471,7 @@ BufferId WebGl2Device::createStaticIndexBuffer(const uint16_t* indices, size_t c
     ScopedWebGlDefaultVao vaoGuard(gl_);
     uint32_t ibo = 0;
     gl_.genBuffers(1, &ibo);
+    if (ibo == 0) return kInvalidBuffer;
     gl_.bindBuffer(kGlElementArrayBuffer, ibo);
     gl_.bufferData(kGlElementArrayBuffer, static_cast<ptrdiff_t>(count * sizeof(uint16_t)), indices, kGlStaticDraw);
     gl_.bindBuffer(kGlElementArrayBuffer, 0);

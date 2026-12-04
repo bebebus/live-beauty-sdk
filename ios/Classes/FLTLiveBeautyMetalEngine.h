@@ -37,6 +37,21 @@ NS_ASSUME_NONNULL_BEGIN
                    roiHeight:(float)roiHeight
                     strength:(float)strength;
 
+/** Configure or clear a 2D face-anchored AR sticker slot (0..3). */
+- (void)setStickerAtSlot:(int)slot
+                 enabled:(BOOL)enabled
+                  anchor:(int)anchor
+                 texture:(nullable id<MTLTexture>)texture
+                   scale:(float)scale
+                 offsetX:(float)offsetX
+                 offsetY:(float)offsetY
+             rotationRad:(float)rotationRad
+                 opacity:(float)opacity
+           textureAspect:(float)textureAspect
+             triggerRule:(int)triggerRule;
+
+- (void)clearStickers;
+
 /** Configure a 3D head-occluded AR accessory slot (0..3) with optional spring pendulum physics. */
 - (void)setAr3dAccessoryAtSlot:(int)slot
                        enabled:(BOOL)enabled

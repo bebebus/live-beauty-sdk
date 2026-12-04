@@ -3681,15 +3681,26 @@ void testV3910Step2PipelineAndRhiFixes() {
         dev.calls.clear();
         engine.processFrame(inTex, 720, 1280, 1033, 1033);
         bool sawExtOccPass = false;
-        bool hadBogusSepAffine = false;
+        bool occIsExactIdentity = true;
         for (const auto& c : dev.calls) {
             if (c.shader == ShaderId::kHairAlpha && c.textures.slots[1] == extOcc) {
                 sawExtOccPass = true;
-                if (c.uniforms.count >= 5 && c.uniforms.v[4].w > 0.5f) hadBogusSepAffine = true;
+                // v3.9.14 (#15): External occlusion must send explicit identity occAffine (uU4.w=1)
+                // so the shader never falls back to stale autoOcc or primary hairAffine.
+                if (c.uniforms.count < 6 ||
+                    std::fabs(c.uniforms.v[4].x - 1.0f) > 1e-4f ||
+                    std::fabs(c.uniforms.v[4].y) > 1e-4f ||
+                    std::fabs(c.uniforms.v[4].z) > 1e-4f ||
+                    c.uniforms.v[4].w < 0.5f ||
+                    std::fabs(c.uniforms.v[5].x) > 1e-4f ||
+                    std::fabs(c.uniforms.v[5].y - 1.0f) > 1e-4f ||
+                    std::fabs(c.uniforms.v[5].z) > 1e-4f) {
+                    occIsExactIdentity = false;
+                }
             }
         }
         EXPECT_TRUE(sawExtOccPass);
-        EXPECT_TRUE(!hadBogusSepAffine);
+        EXPECT_TRUE(occIsExactIdentity);
     }
 
     // #17, #44, #46: Dual-face Stage 6c hairAlpha secOval, kBgMix/kChromaKey secOval, secondary teethWhiten lowerMakeupKeep
@@ -4498,6 +4509,159 @@ void testV3913AuditPipelineFixes() {
     }
 }
 
+void testV3914AuditPipelineFixes() {
+    using namespace livebeauty;
+    using namespace livebeauty::math;
+    using namespace livebeauty::rhi;
+
+    // 1. #15: When hasOccAffine == false (dual-face / external / CPU occlusion) and hairAffine is
+    //    non-identity, Stage 6c kHairAlpha MUST still push uU4.w = 1.0 with identity occAffine
+    //    instead of nullptr (which caused the shader to fall back to primary hairAffine).
+    {
+        MockRhiDevice dev;
+        RenderPipeline pipe(dev);
+        const TextureId inTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        const TextureId hairTex = dev.createTexture2D(128, 128, TextureFormat::kR8, nullptr);
+        const TextureId occTex = dev.createTexture2D(128, 128, TextureFormat::kR8, nullptr);
+
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.lipstick = 0.6f;
+
+        std::array<float, FaceMeshFrame::kCoordCount> lm{};
+        const auto& xyz = FaceMeshTopology::kCanonicalXyz;
+        const float aspect = 720.0f / 1280.0f;
+        const float scale = 0.36f / FaceMeshFilter::canonicalFaceWidth();
+        for (int i = 0; i < FaceMeshTopology::kFaceVertexCount; ++i) {
+            lm[i * 2] = 0.50f + xyz[i * 3] * scale;
+            lm[i * 2 + 1] = 0.50f + xyz[i * 3 + 1] * scale * aspect;
+        }
+        FaceMeshFrame::synthesizeIris(lm.data(), 468, 33, 133, 159, 145, aspect);
+        FaceMeshFrame::synthesizeIris(lm.data(), 473, 362, 263, 386, 374, aspect);
+        float meta[FaceMeshFrame::kMetaSize]{};
+        EXPECT_TRUE(FaceMeshFrame::fillMeta(lm.data(), FaceMeshFrame::kCoordCount, aspect, meta));
+
+        FrameInputs in{};
+        in.inputTexture = inTex;
+        in.width = 720;
+        in.height = 1280;
+        in.nowMs = 1000;
+        in.hasFaceMesh = true;
+        in.landmarks478x2 = lm.data();
+        in.faceMeta15 = meta;
+        in.facePresence = 1.0f;
+        in.steadyFace = 1.0f;
+        in.hairMaskTex = hairTex;
+        in.hairShown = 0.8f;
+        in.hairAffine = {1.0f, 0.0f, 0.14f, 0.0f, 0.0f, 1.0f, -0.06f, 0.0f};
+        in.occlusionMaskTex = occTex;
+        in.occlusionShown = 0.9f;
+        in.hasOccAffine = false;  // Identity screen-space occlusion!
+
+        dev.calls.clear();
+        pipe.render(cfg, in);
+
+        bool sawStage6c = false;
+        bool usedExplicitIdentity = false;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kHairAlpha && c.textures.slots[1] == occTex) {
+                sawStage6c = true;
+                if (c.uniforms.count >= 6 &&
+                    c.uniforms.v[4].w > 0.5f &&
+                    std::fabs(c.uniforms.v[4].x - 1.0f) < 1e-4f &&
+                    std::fabs(c.uniforms.v[4].y) < 1e-4f &&
+                    std::fabs(c.uniforms.v[4].z) < 1e-4f &&
+                    std::fabs(c.uniforms.v[5].x) < 1e-4f &&
+                    std::fabs(c.uniforms.v[5].y - 1.0f) < 1e-4f &&
+                    std::fabs(c.uniforms.v[5].z) < 1e-4f) {
+                    usedExplicitIdentity = true;
+                }
+            }
+        }
+        EXPECT_TRUE(sawStage6c);
+        EXPECT_TRUE(usedExplicitIdentity);
+        pipe.releaseGpuResources();
+    }
+
+    // 2. #37: WebGl2Device must reject glGenTextures/glGenBuffers returning 0 and restore GL state.
+    {
+        static uint32_t sActiveTex37 = 0x84C3u;
+        sActiveTex37 = 0x84C3u;
+        webgl::WebGl2DispatchTable tbl{};
+        tbl.genTextures = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = 0u; };
+        tbl.deleteTextures = [](int, const uint32_t*) {};
+        tbl.bindTexture = [](uint32_t, uint32_t) {};
+        tbl.activeTexture = [](uint32_t unit) { sActiveTex37 = unit; };
+        tbl.texParameteri = [](uint32_t, uint32_t, int) {};
+        tbl.getIntegerv = [](uint32_t pname, int* out) {
+            if (!out) return;
+            if (pname == 0x84E0u) *out = static_cast<int>(sActiveTex37);
+            else *out = 0;
+        };
+        tbl.pixelStorei = [](uint32_t, int) {};
+        tbl.texImage2D = [](uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*) {};
+        tbl.texSubImage2D = [](uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*) {};
+        tbl.genFramebuffers = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = 0u; };
+        tbl.deleteFramebuffers = [](int, const uint32_t*) {};
+        tbl.bindFramebuffer = [](uint32_t, uint32_t) {};
+        tbl.framebufferTexture2D = [](uint32_t, uint32_t, uint32_t, uint32_t, int) {};
+        tbl.checkFramebufferStatus = [](uint32_t) -> uint32_t { return 0x8CD5u; };
+        tbl.genBuffers = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = 0u; };
+        tbl.deleteBuffers = [](int, const uint32_t*) {};
+        tbl.bindBuffer = [](uint32_t, uint32_t) {};
+        tbl.bufferData = [](uint32_t, ptrdiff_t, const void*, uint32_t) {};
+        tbl.createShader = [](uint32_t) -> uint32_t { return 1u; };
+        tbl.deleteShader = [](uint32_t) {};
+        tbl.shaderSource = [](uint32_t, int, const char* const*, const int*) {};
+        tbl.compileShader = [](uint32_t) {};
+        tbl.getShaderiv = [](uint32_t, uint32_t, int* out) { if (out) *out = 1; };
+        tbl.createProgram = []() -> uint32_t { return 1u; };
+        tbl.deleteProgram = [](uint32_t) {};
+        tbl.attachShader = [](uint32_t, uint32_t) {};
+        tbl.linkProgram = [](uint32_t) {};
+        tbl.getProgramiv = [](uint32_t, uint32_t, int* out) { if (out) *out = 1; };
+        tbl.useProgram = [](uint32_t) {};
+        tbl.getAttribLocation = [](uint32_t, const char*) -> int { return 0; };
+        tbl.getUniformLocation = [](uint32_t, const char*) -> int { return 0; };
+        tbl.enableVertexAttribArray = [](uint32_t) {};
+        tbl.disableVertexAttribArray = [](uint32_t) {};
+        tbl.vertexAttribPointer = [](uint32_t, int, uint32_t, uint8_t, int, const void*) {};
+        tbl.uniform1i = [](int, int) {};
+        tbl.uniform4f = [](int, float, float, float, float) {};
+        tbl.viewport = [](int, int, int, int) {};
+        tbl.enable = [](uint32_t) {};
+        tbl.disable = [](uint32_t) {};
+        tbl.blendFuncSeparate = [](uint32_t, uint32_t, uint32_t, uint32_t) {};
+        tbl.frontFace = [](uint32_t) {};
+        tbl.cullFace = [](uint32_t) {};
+        tbl.colorMask = [](uint8_t, uint8_t, uint8_t, uint8_t) {};
+        tbl.clearColor = [](float, float, float, float) {};
+        tbl.clear = [](uint32_t) {};
+        tbl.drawArrays = [](uint32_t, int, int) {};
+        tbl.drawElements = [](uint32_t, int, uint32_t, const void*) {};
+        tbl.getError = []() -> uint32_t { return 0u; };
+        tbl.enableExtension = [](const char*) -> bool { return false; };
+
+        webgl::WebGl2Device webglDev(tbl);
+        const uint16_t idx[3] = {0, 1, 2};
+        EXPECT_TRUE(webglDev.createTexture2D(16, 16, TextureFormat::kRgba8, nullptr) == kInvalidTexture);
+        EXPECT_TRUE(sActiveTex37 == 0x84C3u);
+        EXPECT_TRUE(webglDev.createDynamicVertexBuffer(64) == kInvalidBuffer);
+        EXPECT_TRUE(webglDev.createStaticIndexBuffer(idx, 3) == kInvalidBuffer);
+        webglDev.releaseAll(true);
+    }
+
+    // 3. #38: HairMaskGate::update with displayMs == kTimeInvalid must use faceClockMs without UB.
+    {
+        HairMaskGate gate;
+        const float lv0 = gate.update(true, 1000, kTimeInvalid, 1.0f, 1000, kTimeInvalid, 1000);
+        const float lv1 = gate.update(true, 1033, kTimeInvalid, 1.0f, 1033, kTimeInvalid, 1033);
+        const float lv2 = gate.update(true, 1200, kTimeInvalid, 1.0f, 1200, kTimeInvalid, 1200);
+        EXPECT_TRUE(std::isfinite(lv0) && std::isfinite(lv1) && std::isfinite(lv2));
+        EXPECT_TRUE(lv2 > 0.5f);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4529,6 +4693,7 @@ int main() {
     testV3911AuditPipelineFixes();
     testV3912AuditPipelineFixes();
     testV3913AuditPipelineFixes();
+    testV3914AuditPipelineFixes();
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty RHI & RenderPipeline tests passed!\n";
         return 0;

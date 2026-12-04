@@ -282,6 +282,7 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
     livebeauty::rhi::PipelineAssets _assets;
     livebeauty::rhi::TextureId _occWrappedTex;
     livebeauty::rhi::TextureId _aiResidualWrappedTex;
+    std::array<livebeauty::rhi::TextureId, livebeauty::math::kMaxStickerLayers> _stickerWrappedTex;
     std::array<livebeauty::rhi::TextureId, livebeauty::math::kMaxAr3dLayers> _ar3dWrappedTex;
     CVMetalTextureCacheRef _textureCache;
     CVPixelBufferPoolRef _outputPool;
@@ -306,6 +307,7 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
     if (self) {
         _occWrappedTex = livebeauty::rhi::kInvalidTexture;
         _aiResidualWrappedTex = livebeauty::rhi::kInvalidTexture;
+        _stickerWrappedTex.fill(livebeauty::rhi::kInvalidTexture);
         _ar3dWrappedTex.fill(livebeauty::rhi::kInvalidTexture);
         _outputPool = nullptr;
         _poolW = 0;
@@ -362,6 +364,28 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
 #endif
     std::lock_guard<std::mutex> lock(_mutex);
     if (_engine) _engine->releaseGpuResources();
+    if (_device) {
+        if (_occWrappedTex != livebeauty::rhi::kInvalidTexture) {
+            _device->destroyTexture(_occWrappedTex);
+            _occWrappedTex = livebeauty::rhi::kInvalidTexture;
+        }
+        if (_aiResidualWrappedTex != livebeauty::rhi::kInvalidTexture) {
+            _device->destroyTexture(_aiResidualWrappedTex);
+            _aiResidualWrappedTex = livebeauty::rhi::kInvalidTexture;
+        }
+        for (auto& t : _stickerWrappedTex) {
+            if (t != livebeauty::rhi::kInvalidTexture) {
+                _device->destroyTexture(t);
+                t = livebeauty::rhi::kInvalidTexture;
+            }
+        }
+        for (auto& t : _ar3dWrappedTex) {
+            if (t != livebeauty::rhi::kInvalidTexture) {
+                _device->destroyTexture(t);
+                t = livebeauty::rhi::kInvalidTexture;
+            }
+        }
+    }
     if (_outputPool) {
         CVPixelBufferPoolRelease(_outputPool);
         _outputPool = nullptr;
@@ -648,6 +672,51 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
     }
     _aiResidualWrappedTex = residualTex ? _device->wrapMetalTexture(residualTex) : livebeauty::rhi::kInvalidTexture;
     _engine->setAiResidual(_aiResidualWrappedTex, {roiLeft, roiTop, roiWidth, roiHeight}, strength);
+}
+
+- (void)setStickerAtSlot:(int)slot
+                 enabled:(BOOL)enabled
+                  anchor:(int)anchor
+                 texture:(nullable id<MTLTexture>)texture
+                   scale:(float)scale
+                 offsetX:(float)offsetX
+                 offsetY:(float)offsetY
+             rotationRad:(float)rotationRad
+                 opacity:(float)opacity
+           textureAspect:(float)textureAspect
+             triggerRule:(int)triggerRule {
+    if (!self.isReady || slot < 0 || slot >= livebeauty::math::kMaxStickerLayers) return;
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (_stickerWrappedTex[static_cast<size_t>(slot)] != livebeauty::rhi::kInvalidTexture) {
+        _device->destroyTexture(_stickerWrappedTex[static_cast<size_t>(slot)]);
+        _stickerWrappedTex[static_cast<size_t>(slot)] = livebeauty::rhi::kInvalidTexture;
+    }
+    livebeauty::math::StickerLayerConfig cfg{};
+    cfg.enabled = (enabled == YES);
+    cfg.anchor = static_cast<livebeauty::math::StickerAnchor>(std::clamp(anchor, 0, 4));
+    if (texture) {
+        _stickerWrappedTex[static_cast<size_t>(slot)] = _device->wrapMetalTexture(texture);
+        cfg.texture = _stickerWrappedTex[static_cast<size_t>(slot)];
+    }
+    cfg.scale = scale;
+    cfg.offsetX = offsetX;
+    cfg.offsetY = offsetY;
+    cfg.rotationRad = rotationRad;
+    cfg.opacity = opacity;
+    cfg.textureAspect = textureAspect;
+    const auto trig = static_cast<livebeauty::bundle::BundleTriggerRule>(std::clamp(triggerRule, 0, 10));
+    _engine->setSticker(slot, cfg, trig);
+}
+
+- (void)clearStickers {
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (_engine) _engine->clearStickers();
+    for (auto& t : _stickerWrappedTex) {
+        if (t != livebeauty::rhi::kInvalidTexture) {
+            _device->destroyTexture(t);
+            t = livebeauty::rhi::kInvalidTexture;
+        }
+    }
 }
 
 - (void)setAr3dAccessoryAtSlot:(int)slot

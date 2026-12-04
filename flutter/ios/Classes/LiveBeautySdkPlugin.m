@@ -230,30 +230,40 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
         }
         id stickerObj = args[@"sticker"];
         if ([stickerObj isKindOfClass:[NSDictionary class]]) {
-            _stickers[@(slot)] = [(NSDictionary *)stickerObj copy];
+            NSDictionary *stickerDict = [(NSDictionary *)stickerObj copy];
+            _stickers[@(slot)] = stickerDict;
+            id rawEnabled = stickerDict[@"enabled"];
+            if ([rawEnabled isKindOfClass:[NSNumber class]] && ![(NSNumber *)rawEnabled boolValue]) {
+                [_sharedMetalEngine setStickerAtSlot:(int)slot
+                                             enabled:NO
+                                              anchor:0
+                                             texture:nil
+                                               scale:1.0f
+                                             offsetX:0.0f
+                                             offsetY:0.0f
+                                         rotationRad:0.0f
+                                             opacity:0.0f
+                                       textureAspect:1.0f
+                                         triggerRule:0];
+            }
         } else {
             [_stickers removeObjectForKey:@(slot)];
-            [_sharedMetalEngine setAr3dAccessoryAtSlot:(int)slot
-                                               enabled:NO
-                                                anchor:0
-                                               texture:nil
-                                                 scale:1.0f
-                                               offsetX:0.0f
-                                               offsetY:0.0f
-                                               offsetZ:0.0f
-                                                yawRad:0.0f
-                                              pitchRad:0.0f
-                                               rollRad:0.0f
-                                               opacity:0.0f
-                                         textureAspect:1.0f
-                                       springStiffness:0.0f
-                                         springDamping:4.5f
-                                         headOcclusion:YES];
+            [_sharedMetalEngine setStickerAtSlot:(int)slot
+                                         enabled:NO
+                                          anchor:0
+                                         texture:nil
+                                           scale:1.0f
+                                         offsetX:0.0f
+                                         offsetY:0.0f
+                                     rotationRad:0.0f
+                                         opacity:0.0f
+                                   textureAspect:1.0f
+                                     triggerRule:0];
         }
         result(nil);
     } else if ([@"clearStickers" isEqualToString:call.method]) {
         [_stickers removeAllObjects];
-        [_sharedMetalEngine clearAr3dAccessories];
+        [_sharedMetalEngine clearStickers];
         result(nil);
     } else if ([@"getPerfStats" isEqualToString:call.method]) {
         NSDictionary<NSString *, NSNumber *> *live = [_sharedMetalEngine statsDictionary];

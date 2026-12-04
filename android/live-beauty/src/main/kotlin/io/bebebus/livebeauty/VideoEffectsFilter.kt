@@ -477,15 +477,22 @@ class VideoEffectsFilter(
         // 发布点 3：正常结束。
         pacing?.publish(stamp, contentStampNs)
         // 同一相机帧的第二次绘制已在上面复用返回，这里每个新相机帧只统计一次。
+        // v3.9.14 (#39): When external C++ engine is healthy, skip outer legacy sampleLight (extra sync
+        // glReadPixels + duplicate onLowLight) and legacy GLSL warmup().
+        val usingExternalEngine = (engine != null && engineHealthy)
         val now = SystemClock.uptimeMillis()
-        sampleLight(input, now)
+        if (!usingExternalEngine) {
+            sampleLight(input, now)
+        }
         // 负载按 draw 墙钟耗时（含同步回读与后处理）统计；编码 swap 耗时只做诊断（FramePacing.takeSwapNs），不计入。
         val work = System.nanoTime() - start
         lastWorkNs = work
         load.onFrame(stamp, work, lastProcessing, now)?.let { level ->
             try { onLoadReduced(level) } catch (_: Exception) {}
         }
-        warmup()
+        if (!usingExternalEngine) {
+            warmup()
+        }
         return true
     }
 

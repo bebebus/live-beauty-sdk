@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.9.14] - 2026-12-05
+
+### Fixed
+- **C++ Core & RHI (`RenderPipeline`, `GlesDevice`, `WebGl2Device`, `HairMaskGate`)**:
+  - Always passed `in.occAffine.data()` to `renderHairAlpha` in Stage 6c so `uU4.w = 1.0` uses the explicit identity occlusion affine (for dual-face, external, and CPU occlusion) instead of falling back to primary `hairAffine` (`#15`).
+  - Guarded `glGenTextures`/`glGenBuffers` returning `0` in `GlesDevice` and `WebGl2Device`, restoring host `GL_ACTIVE_TEXTURE`/`GL_TEXTURE_BINDING_2D` and returning `kInvalidTexture`/`kInvalidBuffer` (`#37`).
+  - Guarded `HairMaskGate::update` freshness delta with `faceClockMs != kTimeInvalid` instead of `maskStampMs - displayMs` to eliminate signed 64-bit overflow UB when `displayMs == kTimeInvalid` (`#38`).
+- **Standalone Android, iOS & Flutter Bridges**:
+  - Serialized full worker teardown and native destruction inside `lifecycleLock` in `LiveBeautyCppEngine.onGlReleased()` and `onGlCreated()`, clearing `handle = 0L` and draining `auxWorker` before `nativeDestroy` to eliminate native UAF races (`#1`).
+  - Skipped redundant outer legacy `sampleLight` (`glReadPixels`) and legacy GLSL `warmup()` in `VideoEffectsFilter.render()` while the external C++ beauty engine is healthy (`#39`).
+  - Added 2D sticker API (`setStickerAtSlot:` / `clearStickers`) to `FLTLiveBeautyMetalEngine`, updated `LiveBeautySdkPlugin.m` so 2D sticker calls never wipe 3D AR accessories (`#17`), and added modular `#if __has_include(<LiveBeautySDK/...>)` header imports to `LiveBeautySdkPlugin.h` (`#16`).
+  - Released the previous `LiveBeautyProcessor` via `onGlReleased(false)` on Flutter Android `"dispose"` (`#18`).
+
 ## [3.9.13] - 2026-12-04
 
 ### Fixed

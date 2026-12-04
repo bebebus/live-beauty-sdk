@@ -154,7 +154,9 @@ class LiveBeautySdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.Strea
                     )
                 }
                 "dispose" -> {
+                    val prev = LiveBeautyEngineRegistry.sharedProcessor
                     LiveBeautyEngineRegistry.sharedProcessor = null
+                    prev?.onGlReleased(false)
                     result.success(null)
                 }
                 else -> result.notImplemented()

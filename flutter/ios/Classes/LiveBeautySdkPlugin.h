@@ -1,6 +1,11 @@
 #import <Flutter/Flutter.h>
+#if __has_include(<LiveBeautySDK/FLTVideoEffects.h>)
+#import <LiveBeautySDK/FLTVideoEffects.h>
+#import <LiveBeautySDK/FLTLiveBeautyMetalEngine.h>
+#else
 #import "FLTVideoEffects.h"
 #import "FLTLiveBeautyMetalEngine.h"
+#endif
 
 NS_ASSUME_NONNULL_BEGIN
 

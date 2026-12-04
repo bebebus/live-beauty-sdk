@@ -421,6 +421,11 @@ TextureId GlesDevice::createTexture2D(int width, int height, TextureFormat forma
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2d);
     GLuint glTex = 0;
     glGenTextures(1, &glTex);
+    if (glTex == 0) {
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2d));
+        glActiveTexture(static_cast<GLenum>(prevActiveTex));
+        return kInvalidTexture;
+    }
     glBindTexture(GL_TEXTURE_2D, glTex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -479,6 +484,7 @@ void GlesDevice::destroyTexture(TextureId tex) {
 BufferId GlesDevice::createDynamicVertexBuffer(size_t byteSize) {
     GLuint vbo = 0;
     glGenBuffers(1, &vbo);
+    if (vbo == 0) return kInvalidBuffer;
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(byteSize), nullptr, GL_DYNAMIC_DRAW);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -500,6 +506,7 @@ BufferId GlesDevice::createStaticIndexBuffer(const uint16_t* indices, size_t cou
     ScopedDefaultVao vaoGuard(fnBindVertexArray_);
     GLuint ibo = 0;
     glGenBuffers(1, &ibo);
+    if (ibo == 0) return kInvalidBuffer;
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(count * sizeof(uint16_t)), indices, GL_STATIC_DRAW);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);

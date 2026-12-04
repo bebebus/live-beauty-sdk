@@ -2433,12 +2433,14 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                 sizeof(float) * static_cast<size_t>(deformer_.vertexDataFloatCount()));
             primaryMeshVboRestored = true;
         }
+        // v3.9.14 (#15): Always pass in.occAffine (identity when hasOccAffine == false) so uU4.w = 1.0
+        // and the shader never falls back to primary hairAffine for dual-face / external / CPU occlusion masks.
         renderHairAlpha(
             hasHairAlphaInput ? in.hairMaskTex : kInvalidTexture,
             hasHairAlphaInput ? in.hairShown : 0.0f,
             in.hairAffine.data(),
             in.occlusionMaskTex, in.occlusionShown,
-            in.hasOccAffine ? in.occAffine.data() : nullptr,
+            in.occAffine.data(),
             activeFaceState, aspect, !polySkinMaskReady, meshWarped, frontFaceCw,
             hasHairAlphaInput ? in.hairBlurOnlyGuard : false,
             kInvalidTexture, 0.0f, secFaceForHair);
