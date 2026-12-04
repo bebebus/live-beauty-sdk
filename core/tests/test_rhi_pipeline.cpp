@@ -2761,11 +2761,17 @@ void testV398Wave2BugFixesPipeline() {
 
     auto makeFaceMp = [](float cx, float cy, float fw) {
         std::array<float, 478 * 2> mp{};
-        for (int i = 0; i < 478; ++i) {
+        for (int i = 0; i < math::FaceMeshTopology::kFaceVertexCount; ++i) {
             const float u = math::FaceMeshTopology::kCanonicalUv[i * 2];
             const float v = math::FaceMeshTopology::kCanonicalUv[i * 2 + 1];
             mp[i * 2 + 0] = cx + (u - 0.5f) * fw;
             mp[i * 2 + 1] = cy + (v - 0.5f) * fw * 0.72f;
+        }
+        // Populate 468..477 iris landmarks around left/right eye centers (kCanonicalUv covers 0..467).
+        for (int i = math::FaceMeshTopology::kFaceVertexCount; i < 478; ++i) {
+            const int refIdx = (i < 473) ? 159 : 386;
+            mp[i * 2 + 0] = mp[refIdx * 2 + 0];
+            mp[i * 2 + 1] = mp[refIdx * 2 + 1];
         }
         return mp;
     };

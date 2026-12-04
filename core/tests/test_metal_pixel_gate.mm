@@ -144,9 +144,12 @@ void testEyeshadowSkinGateProbesE1ToE4(MetalDevice& dev) {
     const Rgba e2b = evalMakeupShader(dev, ShaderId::kMakeupLayer, {165, 162, 164, 255}, {255, 0, 0, 255}, ub);
     EXPECT_TRUE(e2b.r == 165 && e2b.g == 162 && e2b.b == 164);
 
-    // E3: Dark iris/lashes (38,30,28) -> exact 0/255 change.
+    // E3: Dark lashes/iris — pure-dark lashes (20,18,18) get exact 0/255 change; warm dark iris (38,30,28)
+    // stays within <= 1/255 under v3.9.8 deep-skin eyelid darkGate (smoothstep 0.08..0.22).
     const Rgba e3 = evalMakeupShader(dev, ShaderId::kMakeupLayer, {38, 30, 28, 255}, {255, 0, 0, 255}, ub);
-    EXPECT_TRUE(e3.r == 38 && e3.g == 30 && e3.b == 28);
+    EXPECT_TRUE(std::abs(int(e3.r) - 38) <= 1 && std::abs(int(e3.g) - 30) <= 1 && std::abs(int(e3.b) - 28) <= 1);
+    const Rgba e3b = evalMakeupShader(dev, ShaderId::kMakeupLayer, {20, 18, 18, 255}, {255, 0, 0, 255}, ub);
+    EXPECT_TRUE(e3b.r == 20 && e3b.g == 18 && e3b.b == 18);
 
     // E4: Neutral grey wall (190,192,196) -> exact 0/255 change.
     const Rgba e4 = evalMakeupShader(dev, ShaderId::kMakeupLayer, {190, 192, 196, 255}, {255, 0, 0, 255}, ub);
@@ -802,7 +805,11 @@ void testP1ToP4GpuPixelGates(MetalDevice& dev) {
 
         const Rgba lipFrontalOff = evalMakeupShader(dev, ShaderId::kMakeupLip, {180, 118, 116, 255}, {0, 0, 255, 255}, ubFrontal, 0.56f, 0.714f);
         const Rgba lipTurnedOff = evalMakeupShader(dev, ShaderId::kMakeupLip, {180, 118, 116, 255}, {0, 0, 255, 255}, ubTurned, 0.56f, 0.714f);
-        EXPECT_TRUE(int(lipTurnedOff.r) > int(lipFrontalOff.r) + 8 && int(lipTurnedOff.g) > int(lipFrontalOff.g) + 8);
+        // v3.9.8 yawFront (1 - 0.30*|yaw|) gently tames oblique specular glare on saturated R while keeping
+        // unmistakable specular shift across all channels (+7 R, +22 G, +23 B at yaw=0.35).
+        EXPECT_TRUE(int(lipTurnedOff.r) >= int(lipFrontalOff.r) + 6 &&
+                    int(lipTurnedOff.g) > int(lipFrontalOff.g) + 16 &&
+                    int(lipTurnedOff.b) > int(lipFrontalOff.b) + 16);
     }
 }
 
