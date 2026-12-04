@@ -147,6 +147,17 @@ constexpr const char* kBlurAlphaFrag = LB_GLSL_BLUR_COMMON R"(
 void main() { gl_FragColor = vec4(texture2D(uTex0, vC).rgb, blur5().a); }
 )";
 
+constexpr const char* kSkinMaskBlurPersonFrag = LB_GLSL_BLUR_COMMON R"(
+uniform sampler2D uTex1;
+uniform vec4 uU1;
+void main() {
+    vec4 s = blur5();
+    float person = texture2D(uTex1, vec2(vC.x, 1.0 - vC.y)).r;
+    float personKeep = max(smoothstep(0.02, 0.20, s.r), smoothstep(0.12, 0.45, person));
+    gl_FragColor = vec4(s.rgb, s.a * mix(1.0, personKeep, clamp(uU1.x, 0.0, 1.0)));
+}
+)";
+
 constexpr const char* kGuidedDiffFrag = LB_GLSL_BLUR_COMMON R"(
 uniform sampler2D uTex1;
 void main() {
@@ -267,8 +278,8 @@ void main() {
         float yBase = dot(c, vec3(0.299, 0.587, 0.114));
         float yRef = dot(cheekRef, vec3(0.299, 0.587, 0.114));
         float deficit = clamp((yRef - yBase) * 2.4, 0.0, 0.22);
-        // v3.9.4 (makeup-10): YCbCr dark-circle correction neutralizes bluish/purple vascular cast
-        // (allowing B reduction via bounded Cb/Cr transfer <= 0.04) while keeping Y strictly non-darkening.
+        // v3.9.4/v3.9.8 (makeup-10): YCbCr dark-circle correction neutralizes bluish/purple vascular cast
+        // (expanding Cb/Cr clamp up to 0.065 when coolCast > 0) while keeping Y strictly non-darkening.
         float coolCast = clamp(((c.b - cheekRef.b) - (c.r - cheekRef.r)) * 1.8, 0.0, 0.16);
         float liftMask = clamp((deficit + coolCast * 0.55) * 3.8, 0.0, 0.78);
         float cbBase = (c.b - yBase) * 0.564;
@@ -276,8 +287,10 @@ void main() {
         float cbRef = (cheekRef.b - yRef) * 0.564;
         float crRef = (cheekRef.r - yRef) * 0.713;
         float yT = max(yBase, mix(yBase, yRef, liftMask));
-        float cbT = cbBase + clamp((cbRef - cbBase) * (0.8 * liftMask), -0.04, 0.04);
-        float crT = crBase + clamp((crRef - crBase) * (0.8 * liftMask), -0.04, 0.04);
+        float chromaLim = mix(0.04, 0.065, smoothstep(0.02, 0.10, coolCast));
+        float chromaMix = clamp(0.80 * liftMask + coolCast * 2.2, 0.0, 0.92);
+        float cbT = cbBase + clamp((cbRef - cbBase) * chromaMix, -chromaLim, chromaLim);
+        float crT = crBase + clamp((crRef - crBase) * chromaMix, -chromaLim, chromaLim);
         vec3 yccRgb = vec3(yT + 1.402 * crT, yT - 0.344136 * cbT - 0.714136 * crT, yT + 1.772 * cbT);
         target = clamp(yccRgb, 0.0, 1.0);
     } else {
@@ -368,18 +381,28 @@ void main() {
     float vis = clamp(texture2D(uTex2, suv).a * 1.04 - 0.02, 0.0, 1.0);
     alpha *= vis;
     if (alpha <= 0.001) { discard; }
+    // v3.9.8 (makeup-7): Smoothly attenuate far-cheek blush/contour/highlight on steep head yaw
+    float absYaw = abs(uU2.w);
+    if (absYaw > 0.30) {
+        float farU = (vMakeupUv.x - 0.5) * sign(uU2.w);
+        float yawFade = 1.0 - smoothstep(0.32, 0.68, absYaw) * smoothstep(0.06, 0.28, farU) * 0.80;
+        alpha *= yawFade;
+        if (alpha <= 0.001) { discard; }
+    }
     vec3 base = texture2D(uTex0, suv).rgb;
     float baseY = dot(base, vec3(0.299, 0.587, 0.114));
     if (uU2.z > 1.5) {
-        float darkGate = smoothstep(0.28, 0.52, baseY);
-        float relRB = (base.r - base.b) / max(baseY, 0.10);
-        float relRG = (base.r - base.g) / max(baseY, 0.10);
+        float darkGate = smoothstep(0.14, 0.34, baseY);
+        float relRB = (base.r - base.b) / max(baseY, 0.08);
+        float relRG = (base.r - base.g) / max(baseY, 0.08);
         float skinGate = smoothstep(0.065, 0.165, relRB) * smoothstep(0.015, 0.075, relRG);
         alpha *= darkGate * skinGate;
         if (alpha <= 0.001) { discard; }
     } else if (uU2.z > 0.5) {
-        float darkGate = smoothstep(0.14, 0.30, baseY);
-        float skinGate = smoothstep(0.025, 0.095, base.r - base.b) * smoothstep(0.015, 0.065, base.r - base.g);
+        float darkGate = smoothstep(0.08, 0.22, baseY);
+        float relRB = (base.r - base.b) / max(baseY, 0.08);
+        float relRG = (base.r - base.g) / max(baseY, 0.08);
+        float skinGate = smoothstep(0.06, 0.18, relRB) * smoothstep(0.025, 0.095, relRG);
         alpha *= darkGate * skinGate;
         if (alpha <= 0.001) { discard; }
     }
@@ -392,7 +415,13 @@ void main() {
         vec3 mult = base * mix(vec3(1.0), pigment, uU2.z > 0.5 ? 0.78 : 0.92);
         result = uU2.z > 0.5 ? mix(mult, softLightBlend(base, pigment), 0.45) : mult;
     } else {
-        result = 1.0 - (1.0 - base) * (1.0 - pigment * 0.58);
+        // v3.9.8 (makeup-4/v4): Guard brow-bone highlight over dark brow hairs & adapt highlight ceiling on deep skin
+        if (uU2.y < 0.5) {
+            alpha *= smoothstep(0.12, 0.28, baseY);
+            if (alpha <= 0.001) { discard; }
+        }
+        float hiScale = mix(0.32, 0.58, smoothstep(0.18, 0.52, baseY));
+        result = 1.0 - (1.0 - base) * (1.0 - pigment * hiScale);
     }
     if (uU4.x > 0.0 && uU4.y > 0.0 && (uU4.z > 0.0 || uU4.w > 0.0)) {
         vec2 st = uU4.xy * 1.5;
@@ -421,6 +450,7 @@ uniform vec4 uU1;
 uniform vec4 uU2;
 uniform vec4 uU3;
 uniform vec4 uU4;
+uniform vec4 uU5;
 varying vec2 vScreenUv;
 varying vec2 vMakeupUv;
 vec3 fitLipGamut(vec3 c, float y) {
@@ -455,15 +485,15 @@ void main() {
     }
     vec3 base = texture2D(uTex0, uv).rgb;
     float baseY = dot(base, vec3(0.299, 0.587, 0.114));
-    float darkGate = smoothstep(0.125, 0.20, baseY);
+    float darkGate = smoothstep(0.115, 0.19, baseY);
     float redExcess = base.r - max(base.g, base.b);
     float teethRedLo = mix(0.025, 0.055, mouthOpen);
     float teethRedHi = mix(0.095, 0.130, mouthOpen);
     float teethLike = smoothstep(0.42, 0.66, baseY) * (1.0 - smoothstep(teethRedLo, teethRedHi, redExcess));
     float teethGate = 1.0 - teethLike;
-    float lipHue = (base.r - base.g) - 0.75 * max(base.g - base.b, 0.0);
+    float relLipHue = ((base.r - base.g) - 0.75 * max(base.g - base.b, 0.0)) / max(baseY, 0.20);
     float rimZone = 1.0 - smoothstep(0.35, 0.92, feather);
-    float skinRimGate = mix(1.0, smoothstep(0.045, 0.155, lipHue), rimZone * 0.92);
+    float skinRimGate = mix(1.0, smoothstep(0.08, 0.26, relLipHue), rimZone * 0.92);
     float effFeather = feather * darkGate * teethGate * skinRimGate * vis * openCavityGate;
     float alpha = clamp(effFeather * uU0.a, 0.0, 0.90);
     if (alpha <= 0.001) { discard; }
@@ -505,11 +535,13 @@ void main() {
     if (isGlossy > 0.5) {
         float lumaDrive = smoothstep(0.20, 0.54, baseY);
         float yawShift = clamp(uU1.w * 0.18, -0.14, 0.14);
-        float centerBelly = 1.0 - smoothstep(0.015, 0.090, abs(vMakeupUv.x - (0.5 + yawShift)));
+        float pitchShift = clamp(uU5.x, -0.50, 0.50) * 0.022;
+        float yawFront = 1.0 - 0.30 * clamp(abs(uU1.w), 0.0, 1.0);
+        float centerBelly = (1.0 - smoothstep(0.015, 0.090, abs(vMakeupUv.x - (0.5 + yawShift)))) * yawFront;
         float fresnelRim = clamp(abs(uU1.w) * 0.22, 0.0, 0.14) * smoothstep(0.03, 0.14, abs(vMakeupUv.x - 0.5));
         float ridgeMask = clamp(0.88 + lipDetail * 5.2, 0.20, 1.45);
-        float dyLo = (vMakeupUv.y - 0.714) * 145.0;
-        float dyHi = (vMakeupUv.y - 0.673) * 165.0;
+        float dyLo = (vMakeupUv.y - (0.714 + pitchShift)) * 145.0;
+        float dyHi = (vMakeupUv.y - (0.673 + pitchShift * 0.70)) * 165.0;
         float lowerBand = exp(-(dyLo * dyLo));
         float upperBand = exp(-(dyHi * dyHi)) * 0.44;
         float microGlint = smoothstep(0.014, 0.048, lipDetail) * centerBelly * 0.26;
@@ -593,9 +625,8 @@ void main() {
         float torso = uU1.x;
         float width = uU1.y;
         if (legs > 0.0 && t > 0.0) {
-            // v3.9.4 (shape-10): Integral C1 monotonic leg lengthening (strictly <= 1+L local stretch)
-            // with wider horizontal transition (1.3w..3.5w) to prevent 21-50deg shear kinks.
-            float legKeep = 1.0 - smoothstep(1.30 * width, 3.50 * width, abs(s));
+            // v3.9.4/v3.9.8 (shape-10): Integral C1 monotonic leg lengthening with wide lateral falloff (1.35w..3.80w).
+            float legKeep = 1.0 - smoothstep(1.35 * width, 3.80 * width, abs(s));
             float effL = legs * legKeep;
             float k = effL / (1.0 + effL);
             float c = max(0.15 * torso, 0.001);
@@ -604,13 +635,12 @@ void main() {
         if (uU2.y > 0.0) {
             float u = -(t + torso);
             if (u > 0.0) {
-                // v3.9.4 (shape-10/shape-v1): Chin-aware C1 swan-neck band (uU4.x when valid, else 0.3*torso)
-                // using smoothstep S(r)=r*r*(3-2r) so slope is 1 at both shoulder & chin with exact rigid face shift.
+                // v3.9.4/v3.9.8 (shape-10/shape-v1): Chin-aware C1 swan-neck band with widened lateral falloff (1.20w..2.80w).
                 float band = (uU4.x > 0.001) ? uU4.x : (0.3 * torso);
                 float span = max(band * (1.0 + uU2.y), 0.001);
                 float rn = clamp(u / span, 0.0, 1.0);
                 float lifted = u - uU2.y * band * (rn * rn * (3.0 - 2.0 * rn));
-                float keep = 1.0 - smoothstep(1.2 * width, 2.2 * width, abs(s));
+                float keep = 1.0 - smoothstep(1.20 * width, 2.80 * width, abs(s));
                 t = -torso - mix(u, lifted, keep);
             }
         }
@@ -759,8 +789,21 @@ void main() {
     }
     vec4 sem = texture2D(uTex2, uv);
     float nonHair = clamp(sem.a * 1.04 - 0.02, 0.0, 1.0);
+    // v3.9.6/v3.9.7/v3.9.8 (skin-m3/skin-m5/tone-m3/tone-m5/tone-k2/Task 2.2): Evaluate portrait prior before polygon
+    // decode so dual-face pre-weighted mode (uU0.w >= 7.5) can recover unscaled rawPoly per face with zero seam.
+    float bodyPriorScale = clamp(1.0 - uU5.y, 0.0, 1.0);
+    float portraitPrior = evalPortraitPrior(uv, uU0.z, uU6, vec2(uU4.w, uU5.w), bodyPriorScale);
+    if (uU5.z > 0.5) {
+        portraitPrior = max(portraitPrior, evalPortraitPrior(uv, uU0.z, uU8, uU9.xy, uU9.z));
+    }
     float faceM = 0.0; float rawPoly = 0.0; float exclM = 0.0; float hiM = 0.0; float pres = 0.0;
-    if (uU0.w >= 3.5) {
+    if (uU0.w >= 7.5) {
+        pres = clamp(uU0.w - 8.0, 0.0, 1.0);
+        faceM = sem.r;
+        rawPoly = max(faceM, clamp(sem.r / max(portraitPrior, 0.005), 0.0, 1.0));
+        exclM = sem.g;
+        hiM = sem.b;
+    } else if (uU0.w >= 3.5) {
         pres = clamp(uU0.w - 4.0, 0.0, 1.0);
         // v3.9.7 (skin-k1/tone-k1/tone-m1): Keep exclM & rawPoly unscaled by ramping pres so lips/eyes/brows
         // retain full exclusion during reacquire and face/neck share identical linear weight pres (no 2p-p^2 seam).
@@ -796,12 +839,6 @@ void main() {
     // (nonHair ~ 0) are never re-whitened as skin (v3.9.5 skin-n3).
     float hairSkinGuard = faceM * smoothstep(0.22, 0.36, yFine) * warmPoly;
     float effNonHair = max(nonHair, hairSkinGuard * smoothstep(0.05, 0.35, nonHair));
-    // v3.9.6/v3.9.7 (skin-m3/skin-m5/tone-m3/tone-m5/tone-k2): Secondary/ghost portrait prior gated by explicit uU5.z > 0.5.
-    float bodyPriorScale = clamp(1.0 - uU5.y, 0.0, 1.0);
-    float portraitPrior = evalPortraitPrior(uv, uU0.z, uU6, vec2(uU4.w, uU5.w), bodyPriorScale);
-    if (uU5.z > 0.5) {
-        portraitPrior = max(portraitPrior, evalPortraitPrior(uv, uU0.z, uU8, uU9.xy, uU9.z));
-    }
     float skin = clamp(faceM * polyGate + (1.0 - rawPoly) * bodyGate * portraitPrior * (1.0 - 0.70 * exclM), 0.0, 1.0) * effNonHair;
     vec3 guided = clamp(original.rgb * guidedA + guidedB, 0.0, 1.0);
     float yOrig = luma(original.rgb);
@@ -812,7 +849,10 @@ void main() {
     float micro = luma(original.rgb - fineLow);
     vec3 color = original.rgb;
     if (uU1.y > 0.0) {
-        float hairStrand = smoothstep(0.022, 0.065, luma(wideLow) - yOrig) * (1.0 - smoothstep(0.18, 0.34, yOrig));
+        float lowLightT = clamp(uU12.w, 0.0, 1.0);
+        float hairLo = mix(0.022, 0.015, lowLightT);
+        float hairHi = mix(0.065, 0.046, lowLightT);
+        float hairStrand = smoothstep(hairLo, hairHi, luma(wideLow) - yOrig) * (1.0 - smoothstep(0.18, 0.34, yOrig));
         float bleedGuard = (1.0 - (1.0 - smoothstep(0.10, 0.18, yFine)) *
             smoothstep(0.045, 0.105, luma(guided) - yFine)) * (1.0 - 0.82 * hairStrand);
         // v3.9.6 (skin-m1): Prototype B anisotropic 1D line detector (0 extra taps): combines mean-contrast
@@ -855,12 +895,11 @@ void main() {
         vec3 dEdge = preLifted - guided;
         float rEdge = sqrt(0.24 * dEdge.r * dEdge.r + 0.58 * dEdge.g * dEdge.g + 0.18 * dEdge.b * dEdge.b) * 1.73205 / 0.36;
         float rEdge2 = rEdge * rEdge;
-        // v3.9.6 (skin-m4/skin-m7): Pure lightLuma lowLightT in uU12.w (decoupled from bitrate pressure)
-        // and lineScore-masked kSpot (0.050..0.090) preserve fine light hairs & pores while removing blackheads.
-        float lowLightT = clamp(uU12.w, 0.0, 1.0);
-        float stage1 = clamp(uU1.y / mix(0.85, 0.60, lowLightT), 0.0, 1.0);
+        // v3.9.6/v3.9.8 (skin-1/skin-2/skin-m4/m7): Softened lowLightT denominator (0.85..0.72) & higher mid-high
+        // detail retention prevent dark-light waxiness while preserving fine hair strands and micro-pores.
+        float stage1 = clamp(uU1.y / mix(0.85, 0.72, lowLightT), 0.0, 1.0);
         float smoothCover = stage1 * (0.80 + 0.20 * stage1);
-        float detailKeep = 1.0 - 0.55 * smoothstep(0.60, 1.0, uU1.y);
+        float detailKeep = 1.0 - 0.44 * smoothstep(0.60, 1.0, uU1.y);
         float invEdge = 1.0 / (1.0 + rEdge2 * rEdge2);
         float kBase = smoothCover * 0.96 * skinGateSmooth * featureKeep * fineDark * invEdge;
         float kSpot = smoothstep(0.050, 0.090, spotDelta) * (1.0 - smoothstep(0.145, 0.240, spotDelta)) *
@@ -949,8 +988,8 @@ void main() {
         }
         color *= y2 / y1;
         if (uU3.x > 0.0) {
-            float coolW = clamp(uU3.x * w, 0.0, 1.0) * mix(0.32, 1.0, smoothstep(0.18, 0.42, y2));
-            // v3.9.4 (tone-7): Warm porcelain target preserves natural skin hue instead of blue-magenta gray.
+            // v3.9.8 (tone-7): Deep-skin porcelain washout guard (0 floor below y2=0.24) lifts dark skin warmly without grey cast.
+            float coolW = clamp(uU3.x * w, 0.0, 1.0) * smoothstep(0.24, 0.58, y2);
             vec3 kPorcelain = vec3(1.0, 0.94, 0.90) / luma(vec3(1.0, 0.94, 0.90));
             vec3 ivory = min(y2 * kPorcelain, vec3(1.0));
             color = mix(color, ivory, 0.32 * coolW);
@@ -989,7 +1028,9 @@ void main() {
         color.g = clamp(color.g + warmNudge * 0.22, 0.0, 1.0);
         color = fitGamut(color, luma(color));
     }
-    color = mix(vec3(luma(color)), color, uU2.z);
+    float ySat = luma(color);
+    color = mix(vec3(ySat), color, uU2.z);
+    if (uU2.z > 1.0) { color = fitGamut(color, ySat); }
     color = mix(color, clamp(gradePro(color, style), 0.0, 1.0), uU2.w);
     color = clamp(color, 0.0, 1.0);
     if (uU10.x > 0.0) {
@@ -1012,11 +1053,10 @@ void main() {
         vec2 p = mod(floor(uv * grid) + vec2(grainPhase * 37.0, grainPhase * 73.0), 256.0);
         float h = fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
         float s = clamp(fusedGrain, 0.0, 0.50);
-        float grainExp = mix(1.0, 0.72 + 0.28 * h, s);
-        vec3 lifted = pow(max(color, vec3(0.0001)), vec3(grainExp));
         float yg = dot(color, vec3(0.299, 0.587, 0.114));
-        float midW = smoothstep(0.04, 0.20, yg) * (1.0 - 0.55 * smoothstep(0.82, 0.98, yg));
-        color = max(color, mix(color, lifted, s * 0.65 * midW));
+        float midW = smoothstep(0.05, 0.22, yg) * (1.0 - smoothstep(0.78, 0.96, yg));
+        // v3.9.8 (tone-6): Zero-mean organic film grain preserves midtone exposure without grey washout.
+        color = clamp(color + vec3((h - 0.5) * s * 0.24 * midW), 0.0, 1.0);
     }
     gl_FragColor = vec4(color, original.a);
 }
@@ -1145,24 +1185,32 @@ float ellipseE(vec2 p, vec4 o, vec2 a, float aspect) {
 }
 void main() {
     float nonHair = 1.0;
+    float inFace = 0.0;
+    float beardShield = 0.0;
+    bool hasFace = (uU3.w > 0.5 && uU3.w < 2.5);
+    bool blurOnlyGuard = (uU3.w > 1.5);
+    if (hasFace) {
+        float asp = max(uU3.z, 0.0001);
+        vec2 df = vec2(vDst.x - uU2.x, (vDst.y - uU2.y) / asp);
+        float fa = clamp(dot(df, uU3.xy) / max(uU2.z, 0.0001), -4.0, 4.0);
+        float fb = clamp(dot(df, vec2(-uU3.y, uU3.x)) / max(uU2.w, 0.0001), -4.0, 4.0);
+        inFace = 1.0 - smoothstep(0.50, 1.0, fa * fa + fb * fb);
+        beardShield = (1.0 - smoothstep(0.62, 0.90, abs(fa))) *
+                      (1.0 - smoothstep(0.05, 0.34, fb));
+    }
     if (uU0.w > 0.001) {
         vec2 muv = vec2(uU0.x * vSrc.x + uU0.y * vSrc.y + uU0.z,
                         uU1.x * vSrc.x + uU1.y * vSrc.y + uU1.z);
         float inBounds = step(0.0, muv.x) * step(muv.x, 1.0) * step(0.0, muv.y) * step(muv.y, 1.0);
         float hair = texture2D(uTex0, vec2(muv.x, 1.0 - muv.y)).r * inBounds;
-        float inFace = 0.0;
-        float beardShield = 0.0;
-        if (uU3.w > 0.5) {
-            float asp = max(uU3.z, 0.0001);
-            vec2 df = vec2(vDst.x - uU2.x, (vDst.y - uU2.y) / asp);
-            float fa = clamp(dot(df, uU3.xy) / max(uU2.z, 0.0001), -4.0, 4.0);
-            float fb = clamp(dot(df, vec2(-uU3.y, uU3.x)) / max(uU2.w, 0.0001), -4.0, 4.0);
-            inFace = 1.0 - smoothstep(0.50, 1.0, fa * fa + fb * fb);
-            beardShield = (1.0 - smoothstep(0.62, 0.90, abs(fa))) *
-                          (1.0 - smoothstep(0.05, 0.34, fb));
+        float h = 0.0;
+        if (blurOnlyGuard) {
+            // v3.9.8 (skin-d2): Protect high-confidence hair outside face while keeping forehead 100% hole-free.
+            h = smoothstep(0.72, 0.90, hair) * (1.0 - inFace) * (1.0 - beardShield);
+        } else {
+            float bias = 0.15 * inFace;
+            h = smoothstep(0.35 + bias, 0.65 + bias, hair) * (1.0 - beardShield);
         }
-        float bias = 0.15 * inFace;
-        float h = smoothstep(0.35 + bias, 0.65 + bias, hair) * (1.0 - beardShield);
         nonHair = clamp(1.0 - uU0.w * h, 0.0, 1.0);
     }
     if (uU1.w > 0.001) {
@@ -1174,6 +1222,11 @@ void main() {
         float occIn = step(0.0, ouv.x) * step(ouv.x, 1.0) * step(0.0, ouv.y) * step(ouv.y, 1.0);
         float occ = mix(1.0, texture2D(uTex1, vec2(ouv.x, 1.0 - ouv.y)).r, occIn);
         nonHair *= mix(1.0, smoothstep(0.25, 0.70, occ), clamp(uU1.w, 0.0, 1.0));
+    } else if (uU5.w > 0.001) {
+        // v3.9.8 (skin-5/tone-v1): Constrain outside-face alpha by 6-class/portrait person probability.
+        float personProb = texture2D(uTex1, vec2(vDst.x, 1.0 - vDst.y)).r;
+        float personKeep = max(inFace, smoothstep(0.12, 0.45, personProb));
+        nonHair *= mix(1.0, personKeep, clamp(uU5.w, 0.0, 1.0));
     }
     gl_FragColor = vec4(0.0, 0.0, 0.0, nonHair);
 }
@@ -1389,8 +1442,9 @@ void main() {
         vec3 d3 = abs((dc3 + cRgb) - pRgb3);
         float rgbDiff = max(max(dC.r, max(dC.g, dC.b)),
                         0.75 * max(max(d0.r, max(d0.g, d0.b)), max(d3.r, max(d3.g, d3.b))));
-        float effRgbDiff = max(rgbDiff - 0.36 * spatialGrad, 0.0);
-        float shrinkClear = max((pMask - guidedMask) - 0.48, 0.0) * 0.12;
+        // v3.9.8 (seg-9): Symmetric edge motion release (both fast arm expansion and retreat) & lighter spatialGrad clamp.
+        float effRgbDiff = max(rgbDiff - 0.26 * spatialGrad, 0.0);
+        float shrinkClear = max(abs(pMask - guidedMask) - 0.42, 0.0) * 0.16;
         float motion = max(effRgbDiff, shrinkClear);
         // v3.9.4 (seg-7): Release temporal hold on large mask transitions accompanied by above-noise RGB change.
         float lowContrastRelease = smoothstep(0.35, 0.70, abs(guidedMask - pMask)) * smoothstep(0.008, 0.025, rgbDiff);
@@ -1448,11 +1502,49 @@ void main() {
     float redR = ringAvg.r - 0.5 * (ringAvg.g + ringAvg.b);
     float redExcess = max(redC - redR, 0.0);
 
+    // v3.9.8 (skin-6): Anisotropic line/stubble guard + dual-scale 10.5px outer ring for larger acne marks.
+    float pH = max(0.5 * (luma7(s0) + luma7(s1)) - yC, 0.0);
+    float pV = max(0.5 * (luma7(s2) + luma7(s3)) - yC, 0.0);
+    float pD1 = max(0.5 * (luma7(s4) + luma7(s7)) - yC, 0.0);
+    float pD2 = max(0.5 * (luma7(s5) + luma7(s6)) - yC, 0.0);
+    float minAxis = min(min(pH, pV), min(pD1, pD2));
+    float maxAxis = max(max(pH, pV), max(pD1, pD2));
+    float anisoGuard = mix(1.0, smoothstep(0.05, 0.35, minAxis / max(maxAxis, 0.005)),
+                           smoothstep(0.025, 0.070, darkDeficit));
+
     float uniformRing = 1.0 - smoothstep(0.055, 0.145, spread);
-    float spot = max(smoothstep(0.032, 0.110, darkDeficit), smoothstep(0.028, 0.095, redExcess)) * uniformRing;
+    float spot1 = max(smoothstep(0.032, 0.110, darkDeficit), smoothstep(0.028, 0.095, redExcess)) *
+                  uniformRing * anisoGuard;
+
+    vec2 r2 = uU0.xy * 10.5;
+    vec3 o0 = texture2D(uTex0, clamp(uv + vec2( r2.x, 0.0), 0.0, 1.0)).rgb;
+    vec3 o1 = texture2D(uTex0, clamp(uv + vec2(-r2.x, 0.0), 0.0, 1.0)).rgb;
+    vec3 o2 = texture2D(uTex0, clamp(uv + vec2(0.0,  r2.y), 0.0, 1.0)).rgb;
+    vec3 o3 = texture2D(uTex0, clamp(uv + vec2(0.0, -r2.y), 0.0, 1.0)).rgb;
+    vec3 ringAvg2 = (o0 + o1 + o2 + o3) * 0.25;
+    vec3 od0 = o0 - ringAvg2; vec3 od1 = o1 - ringAvg2;
+    vec3 od2 = o2 - ringAvg2; vec3 od3 = o3 - ringAvg2;
+    float spread2 = 0.25 * (
+        sqrt(0.24 * od0.r * od0.r + 0.58 * od0.g * od0.g + 0.18 * od0.b * od0.b) +
+        sqrt(0.24 * od1.r * od1.r + 0.58 * od1.g * od1.g + 0.18 * od1.b * od1.b) +
+        sqrt(0.24 * od2.r * od2.r + 0.58 * od2.g * od2.g + 0.18 * od2.b * od2.b) +
+        sqrt(0.24 * od3.r * od3.r + 0.58 * od3.g * od3.g + 0.18 * od3.b * od3.b)
+    ) * 1.73205;
+    float darkDef2 = max(luma7(ringAvg2) - yC, 0.0);
+    float redEx2 = max(redC - (ringAvg2.r - 0.5 * (ringAvg2.g + ringAvg2.b)), 0.0);
+    float oH = max(0.5 * (luma7(o0) + luma7(o1)) - yC, 0.0);
+    float oV = max(0.5 * (luma7(o2) + luma7(o3)) - yC, 0.0);
+    float aniso2 = mix(1.0, smoothstep(0.08, 0.40, min(oH, oV) / max(max(oH, oV), 0.005)),
+                       smoothstep(0.025, 0.070, darkDef2));
+    float spot2 = max(smoothstep(0.036, 0.120, darkDef2), smoothstep(0.032, 0.105, redEx2)) *
+                  (1.0 - smoothstep(0.055, 0.140, spread2)) * aniso2;
+
+    float spot = max(spot1, spot2);
+    float outerW = smoothstep(0.05, 0.35, spot2 - spot1 * 0.65);
+    vec3 healTarget = mix(ringAvg, ringAvg2, outerW);
     float notBlack = smoothstep(0.08, 0.18, yC);
     float healAlpha = clamp(spot * notBlack * skinMask * uU0.z * 0.92, 0.0, 0.90);
-    gl_FragColor = vec4(mix(orig.rgb, ringAvg, healAlpha), orig.a);
+    gl_FragColor = vec4(mix(orig.rgb, healTarget, healAlpha), orig.a);
 }
 )";
 
@@ -1855,11 +1947,10 @@ void main() {
         vec2 p = mod(floor(vTextureCoord * grid) + vec2(uU0.z * 37.0, uU0.z * 73.0), 256.0);
         float h = fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
         float s = clamp(uU0.y, 0.0, 0.50);
-        float grainExp = mix(1.0, 0.72 + 0.28 * h, s);
-        vec3 lifted = pow(max(c, vec3(0.0001)), vec3(grainExp));
         float y = dot(c, vec3(0.299, 0.587, 0.114));
-        float midW = smoothstep(0.04, 0.20, y) * (1.0 - 0.55 * smoothstep(0.82, 0.98, y));
-        c = max(c, mix(c, lifted, s * 0.65 * midW));
+        float midW = smoothstep(0.05, 0.22, y) * (1.0 - smoothstep(0.78, 0.96, y));
+        // v3.9.8 (tone-6): Zero-mean organic film grain preserves midtone exposure without grey washout.
+        c = clamp(c + vec3((h - 0.5) * s * 0.24 * midW), 0.0, 1.0);
     }
     gl_FragColor = vec4(clamp(c, 0.0, 1.0), src.a);
 }
@@ -1872,6 +1963,7 @@ ShaderSourcePair getShaderSources(ShaderId id) {
         case ShaderId::kDownsample:      return {kDownVert, kDownFrag};
         case ShaderId::kBlurRgb:         return {kBlurVert, kBlurRgbFrag};
         case ShaderId::kBlurAlpha:       return {kBlurVert, kBlurAlphaFrag};
+        case ShaderId::kSkinMaskBlurPerson: return {kBlurVert, kSkinMaskBlurPersonFrag};
         case ShaderId::kGuidedDiff:         return {kBlurVert, kGuidedDiffFrag};
         case ShaderId::kGuidedCoeff:        return {kBlurVert, kGuidedCoeffFrag};
         case ShaderId::kGuidedWeightBlur:   return {kBlurVert, kGuidedWeightBlurFrag};

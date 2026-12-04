@@ -64,9 +64,10 @@ int MultiFaceTracker::activeFaceCount() const {
     return n;
 }
 
-bool MultiFaceTracker::parseOne(const RawFaceInput& raw, float aspect, ParsedFace& out) const {
+bool MultiFaceTracker::parseOne(
+    const RawFaceInput& raw, float aspect, ParsedFace& out, double maxYawRatio) const {
     if (!raw.mpXy || raw.pointCount < 468) return false;
-    if (!FaceMeshFrame::fromMediaPipe(raw.mpXy, raw.pointCount, aspect, out.mesh)) return false;
+    if (!FaceMeshFrame::fromMediaPipe(raw.mpXy, raw.pointCount, aspect, out.mesh, maxYawRatio)) return false;
     if (!FaceMeshFrame::faceGeometryFromMediaPipe(raw.mpXy, raw.pointCount, aspect, out.state41.data())) {
         if (!FaceMeshFrame::fillGeometryState(
                 out.mesh.landmarks.data(), FaceMeshFrame::kCoordCount,
@@ -97,13 +98,34 @@ int MultiFaceTracker::submitFaces(
     const float aspect = static_cast<float>(frameWidth) / static_cast<float>(frameHeight);
     if (std::fabs(aspect - aspect_) > 1e-5f) setAspect(aspect);
 
+    // v3.9.8 (shape-9): Yaw rejection hysteresis — allow already-tracked faces up to kMaxYawKeepRatio (0.78)
+    // while requiring brand-new faces (or faces far from active tracks) to stay within kMaxYawRatio (0.72).
+    const bool anySlotActive =
+        (hasLastCenter_[0] && timelines_[0].latest() != kTimeInvalid) ||
+        (hasLastCenter_[1] && timelines_[1].latest() != kTimeInvalid);
+    const double parseMaxYaw = anySlotActive ? FaceMeshFrame::kMaxYawKeepRatio : FaceMeshFrame::kMaxYawRatio;
+
     const int nRaw = (faces && faceCount > 0) ? std::min(faceCount, effectiveMaxFaces) : 0;
     std::array<ParsedFace, kMaxFaces> parsed{};
     int validCount = 0;
     for (int i = 0; i < nRaw; ++i) {
-        if (parseOne(faces[i], aspect, parsed[validCount])) {
-            ++validCount;
+        ParsedFace cand{};
+        if (!parseOne(faces[i], aspect, cand, parseMaxYaw)) continue;
+        if (std::fabs(cand.mesh.signedYaw()) > FaceMeshFrame::kMaxYawRatio) {
+            // Only keep hysteresis-zone yaw (0.72..0.78) when near an already-tracked slot
+            bool nearActive = false;
+            for (int s = 0; s < kMaxFaces; ++s) {
+                if (!hasLastCenter_[s] || timelines_[s].latest() == kTimeInvalid) continue;
+                const float refFw = std::max(std::max(lastFw_[s], cand.fw), 0.08f);
+                const float maxD = 0.85f * refFw;
+                if (distSq(cand.cx, cand.cy, lastCx_[s], lastCy_[s], aspect) <= maxD * maxD) {
+                    nearActive = true;
+                    break;
+                }
+            }
+            if (!nearActive) continue;
         }
+        parsed[validCount++] = cand;
     }
 
     if (validCount == 0) {

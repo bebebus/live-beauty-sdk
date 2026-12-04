@@ -146,6 +146,11 @@ void RenderPipeline::releaseGpuResources() {
     killRt(rtSkinMask_);
     killRt(rtSkinMaskTmp_);
     for (auto& rt : rtBg_) killRt(rt);
+    for (auto& rt : rtBgSmall_) killRt(rt);
+    killRt(rtVbgBlur_);
+    cachedVbgTex_ = kInvalidTexture;
+    cachedVbgW_ = cachedVbgH_ = 0;
+    vbgBlurValid_ = false;
     killRt(rtBgHair_);
     killRt(rtBgOut_);
     for (auto& rt : rtMatte_) killRt(rt);
@@ -278,15 +283,30 @@ void RenderPipeline::ensureStaticBuffers() {
     staticBuffersReady_ = true;
 }
 
+RenderTargetId RenderPipeline::ensureRt(RenderTargetId& rt, int w, int h, TextureFormat fmt) {
+    if (rt == kInvalidRenderTarget) {
+        rt = device_.createRenderTarget(w, h, fmt);
+    }
+    return rt;
+}
+
 void RenderPipeline::ensureResources(int width, int height, bool useHalfFloat) {
     ensureStaticBuffers();
     const bool sizeChanged = (width != width_ || height != height_);
     const bool fmtChanged = (useHalfFloat != halfFloatActive_);
     if (!sizeChanged && !fmtChanged) return;
 
-    auto recreateFmt = [&](RenderTargetId& rt, int w, int h, TextureFormat fmt) {
-        if (rt != kInvalidRenderTarget) device_.destroyRenderTarget(rt);
-        rt = device_.createRenderTarget(w, h, fmt);
+    auto killRt = [&](RenderTargetId& rt) {
+        if (rt != kInvalidRenderTarget) {
+            device_.destroyRenderTarget(rt);
+            rt = kInvalidRenderTarget;
+        }
+    };
+    auto recreateIfAlive = [&](RenderTargetId& rt, int w, int h, TextureFormat fmt) {
+        if (rt != kInvalidRenderTarget) {
+            device_.destroyRenderTarget(rt);
+            rt = device_.createRenderTarget(w, h, fmt);
+        }
     };
     const TextureFormat interFmt = useHalfFloat ? TextureFormat::kRgba16f : TextureFormat::kRgba8;
     halfFloatActive_ = useHalfFloat;
@@ -302,31 +322,34 @@ void RenderPipeline::ensureResources(int width, int height, bool useHalfFloat) {
         skinH_ = std::max(1, (height + 3) / 4);
         bgW_ = std::max(1, (width + 3) / 4);
         bgH_ = std::max(1, (height + 3) / 4);
+        bgSmallW_ = std::max(1, bgW_ / 2);
+        bgSmallH_ = std::max(1, bgH_ / 2);
 
-        // Full-res warp/body targets stay RGBA8 (input is 8-bit SDR; avoids 2x full-res FP16 bandwidth).
-        // Only downsampled dual-band guided filter targets (1/3 + 1/9 res) use RGBA16F for variance precision.
-        recreateFmt(rtBody_, width_, height_, TextureFormat::kRgba8);
-        recreateFmt(rtWarp_, width_, height_, TextureFormat::kRgba8);
-        recreateFmt(rtComposite_, width_, height_, TextureFormat::kRgba8);
-        recreateFmt(rtMakeup_, width_, height_, TextureFormat::kRgba8);
-        // v3.9.5 (tone-2): Stage 0 8-bit temporal denoise removed (sub-0.5-LSB rounding & wasted warmup copy);
-        // skipping rtDenoise_[0..1] saves 2x full-res RGBA8 render targets (~16.6MB @ 1080p).
-        for (int i = 0; i < 3; ++i) recreateFmt(rtGuided_[i], guidedW_, guidedH_, interFmt);
-        for (int i = 0; i < 2; ++i) recreateFmt(rtMacro_[i], macroW_, macroH_, interFmt);
-        recreateFmt(rtSkinMask_, skinW_, skinH_, TextureFormat::kRgba8);
-        recreateFmt(rtSkinMaskTmp_, skinW_, skinH_, TextureFormat::kRgba8);
-        for (int i = 0; i < 2; ++i) recreateFmt(rtBg_[i], bgW_, bgH_, TextureFormat::kRgba8);
-        recreateFmt(rtBgHair_, bgW_, bgH_, TextureFormat::kRgba8);
-        recreateFmt(rtBgOut_, width_, height_, TextureFormat::kRgba8);
-        for (int i = 0; i < 2; ++i) recreateFmt(rtMatte_[i], bgW_, bgH_, TextureFormat::kRgba8);
-        for (int i = 0; i < 2; ++i) recreateFmt(rtMatteRgb_[i], bgW_, bgH_, TextureFormat::kRgba8);
-        recreateFmt(rtHeadDepth_, skinW_, skinH_, TextureFormat::kRgba8);
+        // v3.9.8 (gpuperf-8): Lazily allocate optional full-res & quarter-res FBOs on demand when their pass
+        // actually runs; only keep primary composite target ready so basic beauty saves ~33MB+ VRAM @ 1080p.
+        killRt(rtBody_);
+        killRt(rtWarp_);
+        killRt(rtMakeup_);
+        killRt(rtComposite_);
+        rtComposite_ = device_.createRenderTarget(width_, height_, TextureFormat::kRgba8);
+        for (int i = 0; i < 3; ++i) killRt(rtGuided_[i]);
+        for (int i = 0; i < 2; ++i) killRt(rtMacro_[i]);
+        killRt(rtSkinMask_);
+        killRt(rtSkinMaskTmp_);
+        for (int i = 0; i < 2; ++i) killRt(rtBg_[i]);
+        for (int i = 0; i < 2; ++i) killRt(rtBgSmall_[i]);
+        killRt(rtBgHair_);
+        killRt(rtBgOut_);
+        for (int i = 0; i < 2; ++i) killRt(rtMatte_[i]);
+        for (int i = 0; i < 2; ++i) killRt(rtMatteRgb_[i]);
+        killRt(rtHeadDepth_);
+        vbgBlurValid_ = false;
         denoiseHistoryValid_ = false;
         matteHistoryValid_ = false;
     } else {
-        // Format-only change: only recreate downsampled guided/macro targets; keep full-res targets & temporal history intact.
-        for (int i = 0; i < 3; ++i) recreateFmt(rtGuided_[i], guidedW_, guidedH_, interFmt);
-        for (int i = 0; i < 2; ++i) recreateFmt(rtMacro_[i], macroW_, macroH_, interFmt);
+        // Format-only change: only recreate already-allocated guided/macro targets; keep full-res & temporal history intact.
+        for (int i = 0; i < 3; ++i) recreateIfAlive(rtGuided_[i], guidedW_, guidedH_, interFmt);
+        for (int i = 0; i < 2; ++i) recreateIfAlive(rtMacro_[i], macroW_, macroH_, interFmt);
     }
 }
 
@@ -373,6 +396,8 @@ void RenderPipeline::pushFrameDelay(
 void RenderPipeline::renderGuidedFilter(
     TextureId srcTex, int width, int height, float eps, float evenness, float spread,
     TextureId hairWeightTex) {
+    const TextureFormat interFmt = halfFloatActive_ ? TextureFormat::kRgba16f : TextureFormat::kRgba8;
+    for (int i = 0; i < 3; ++i) ensureRt(rtGuided_[i], guidedW_, guidedH_, interFmt);
     RenderState st{};
     TextureBindings tb{};
     UniformBlock ub{};
@@ -406,6 +431,7 @@ void RenderPipeline::renderGuidedFilter(
 
     // Dual-band 1/9 macro evenness (strictly isolated macroTextures to prevent FBO feedback loop).
     if (evenness > 0.0f) {
+        for (int i = 0; i < 2; ++i) ensureRt(rtMacro_[i], macroW_, macroH_, interFmt);
         tb.clear(); ub.clear();
         tb.bind(0, device_.textureOf(rtGuided_[2]));
         ub.push(math::BeautyQualityTuning::kDownTapScale / static_cast<float>(guidedW_),
@@ -439,10 +465,11 @@ void RenderPipeline::renderGuidedFilter(
 
     // P5: Guided coeff + macro evenness folded into (1-a)*evenMean -> rtGuided_[0]
     // Keep vertex uU0 (dir) and fragment uU1 (eps, evenness) strictly stage-disjoint so GLES2 mediump drivers always link.
-    // Always bind isolated rtMacro_[0] texture even when evenness==0 to prevent GLES feedback loop.
+    // Bind isolated rtMacro_[0] when evenness > 0, or ownedFallbackTex_ otherwise (zero feedback loop & lazy macro RT).
     tb.clear(); ub.clear();
     tb.bind(0, device_.textureOf(rtGuided_[1]));
-    tb.bind(1, device_.textureOf(rtMacro_[0]));
+    tb.bind(1, (evenness > 0.0f && rtMacro_[0] != kInvalidRenderTarget)
+        ? device_.textureOf(rtMacro_[0]) : ownedFallbackTex_);
     if (hairWeighted) tb.bind(2, hairWeightTex);
     ub.push(0.0f, spread / static_cast<float>(guidedH_), 0.0f, 0.0f);
     ub.push(eps, evenness, 0.0f, 0.0f);
@@ -471,7 +498,8 @@ void RenderPipeline::renderSkinMask(
     bool frontFaceCw, int width, int height,
     float relightStrength, math::RelightStyle relightStyle, bool useRelight3d,
     float neckToneStrength, const float* bodyState7,
-    bool clearFirst) {
+    bool clearFirst, float polyWeight) {
+    const float pw = detail::clampf(polyWeight, 0.0f, 1.0f);
     const float aspect = static_cast<float>(width) / static_cast<float>(height);
     const float axisNorm = std::hypot(axisX, axisY);
     const float ux = (axisNorm > 1e-4f) ? (axisX / axisNorm) : 1.0f;
@@ -507,11 +535,11 @@ void RenderPipeline::renderSkinMask(
         const float skinW = staticSkinWeights_[i * 3 + 0];
         skinMaskVerts_[k + 0] = landmarks478x2[i * 2] * 2.0f - 1.0f;
         skinMaskVerts_[k + 1] = landmarks478x2[i * 2 + 1] * 2.0f - 1.0f;
-        skinMaskVerts_[k + 2] = skinW;
+        skinMaskVerts_[k + 2] = skinW * pw;
         skinMaskVerts_[k + 3] = staticSkinWeights_[i * 3 + 1];
-        skinMaskVerts_[k + 4] = computed3dRelight
+        skinMaskVerts_[k + 4] = (computed3dRelight
             ? (relightBuf_[i] * skinW)
-            : staticSkinWeights_[i * 3 + 2];
+            : staticSkinWeights_[i * 3 + 2]) * pw;
     }
 
     // Match SkinMaskPass.kt outer crown feather ring: canonical-radial hybrid direction + forehead crown extension.
@@ -588,15 +616,16 @@ void RenderPipeline::renderSkinMask(
                 const int k = (r * kNeckJawCount + c) * 5;
                 neckApronVerts_[k + 0] = px * 2.0f - 1.0f;
                 neckApronVerts_[k + 1] = py * 2.0f - 1.0f;
-                neckApronVerts_[k + 2] = w;
+                neckApronVerts_[k + 2] = w * pw;
                 neckApronVerts_[k + 3] = 0.0f;
-                neckApronVerts_[k + 4] = w * 0.30f;
+                neckApronVerts_[k + 4] = w * 0.30f * pw;
             }
         }
         device_.updateVertexBuffer(vbNeckApron_, neckApronVerts_.data(), sizeof(float) * neckApronVerts_.size());
     }
 
     // Painter's order: neck apron first (no cull), then outer feather ring (no cull), then 898 face triangles (cull back).
+    ensureRt(rtSkinMask_, skinW_, skinH_, TextureFormat::kRgba8);
     TextureBindings tb{};
     UniformBlock ub{};
     device_.beginPass(rtSkinMask_, skinW_, skinH_, clearFirst ? LoadOp::kClear : LoadOp::kLoad, {0.0f, 0.0f, 0.0f, 1.0f});
@@ -622,8 +651,12 @@ void RenderPipeline::renderSkinMask(
     device_.endPass();
 }
 
-void RenderPipeline::blurSkinMask() {
+void RenderPipeline::blurSkinMask(TextureId personMaskTex, float personWeight) {
     // 2-pass H+V Gaussian anti-alias feathering matching SkinMaskPass.kt (1.10 / skinW, 1.10 / skinH).
+    // v3.9.8 (skin-5/tone-v1): When 6-class/portrait personMaskTex is available, Pass 2 modulates alpha outside
+    // faceM by smooth person probability at zero extra render passes to eliminate warm beige wall bleed!
+    ensureRt(rtSkinMask_, skinW_, skinH_, TextureFormat::kRgba8);
+    ensureRt(rtSkinMaskTmp_, skinW_, skinH_, TextureFormat::kRgba8);
     RenderState st{};
     TextureBindings tb{};
     UniformBlock ub{};
@@ -633,11 +666,17 @@ void RenderPipeline::blurSkinMask() {
     device_.drawFullScreenQuad(ShaderId::kBlurRgb, st, tb, ub);
     device_.endPass();
 
+    const bool usePerson = (personMaskTex != kInvalidTexture && personWeight > 1e-4f);
     tb.clear(); ub.clear();
     tb.bind(0, device_.textureOf(rtSkinMaskTmp_));
     ub.push(0.0f, 1.10f / static_cast<float>(skinH_), 0.0f, 0.0f);
+    if (usePerson) {
+        tb.bind(1, personMaskTex);
+        // Keep fragment uU1 strictly stage-disjoint from kBlurVert uU0 for GLES2 mediump drivers.
+        ub.push(detail::clampf(personWeight, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f);
+    }
     device_.beginPass(rtSkinMask_, skinW_, skinH_, false);
-    device_.drawFullScreenQuad(ShaderId::kBlurRgb, st, tb, ub);
+    device_.drawFullScreenQuad(usePerson ? ShaderId::kSkinMaskBlurPerson : ShaderId::kBlurRgb, st, tb, ub);
     device_.endPass();
 }
 
@@ -700,22 +739,26 @@ void RenderPipeline::renderMakeup(
             0, skinIdxCount, VertexLayout::kMakeupPos2Uv2Uv2, tb, ub);
     };
 
-    // 1. Blush (SoftLight mode=0, preserves micro-pore texture)
+    const float rawSignedYaw = meta15 ? detail::clampf(meta15[math::FaceMeshFrame::kMetaSignedYaw], -1.0f, 1.0f) : 0.0f;
+    const float uvLipYaw = (frontFaceCw ? 1.0f : -1.0f) * rawSignedYaw;
+    const float uvFarYaw = -uvLipYaw;  // v3.9.8 (makeup-7): +1 attenuates u>0.5 far cheek, -1 attenuates u<0.5 far cheek
+
+    // 1. Blush (SoftLight mode=0, preserves micro-pore texture; mode.w=uvFarYaw attenuates steep-yaw far cheek)
     if (cfg.blush > 0.0f) {
         drawSkinLayer(assets_.blushAtlas, math::FaceMakeupUv::blushRgb(cfg.blushColor),
                       cfg.blush * 0.72f * lowerGain, math::FaceMakeupUv::blushChannel(cfg.blushStyle),
-                      {0.0f, 0.0f, 0.0f, 0.0f}, 0.55f, 0.0f);
+                      {0.0f, 0.0f, 0.0f, uvFarYaw}, 0.55f, 0.0f);
     }
-    // 2. Contour & Highlight (contour_highlight R=contour, G=highlight; mode.z=2 guards dark eye-socket/nose/beard shadows)
+    // 2. Contour & Highlight (v3.9.8 makeup-4/v4/7: cool-taupe contour removes orange cast; dark-skin highlight guard)
     if (cfg.contour > 0.0f) {
-        drawSkinLayer(assets_.contourHighlightAtlas, {0.42f, 0.30f, 0.24f},
+        drawSkinLayer(assets_.contourHighlightAtlas, {0.36f, 0.31f, 0.28f},
                       cfg.contour * 0.55f * lowerGain, {1.0f, 0.0f, 0.0f, 0.0f},
-                      {1.0f, 0.0f, 2.0f, 0.0f}, 0.50f, 0.0f);
+                      {1.0f, 0.0f, 2.0f, uvFarYaw}, 0.50f, 0.0f);
     }
     if (cfg.highlight > 0.0f) {
         drawSkinLayer(assets_.contourHighlightAtlas, {1.0f, 0.97f, 0.92f},
                       cfg.highlight * 0.60f * lowerGain, {0.0f, 1.0f, 0.0f, 0.0f},
-                      {2.0f, 0.0f, 0.0f, 0.0f}, 0.45f, 0.0f);
+                      {2.0f, 0.0f, 0.0f, uvFarYaw}, 0.45f, 0.0f);
     }
     // 3. Eyebrow (split-eye HD UV mode.y=1)
     if (cfg.eyebrow > 0.0f) {
@@ -743,12 +786,11 @@ void RenderPipeline::renderMakeup(
                       cfg.aegyoSal * 0.62f * eyeGain, {0.0f, 0.0f, 0.0f, 1.0f},
                       {2.0f, 1.0f, 0.0f, 0.0f}, 0.35f, 0.0f);
     }
-    // 6. Physically-based Translucent Lipstick (120 lip-band triangles, open-mouth geometric cavity cutout, ambient WB & 6-DoF yaw glaze)
-    const float rawSignedYaw = meta15 ? detail::clampf(meta15[math::FaceMeshFrame::kMetaSignedYaw], -1.0f, 1.0f) : 0.0f;
-    const float uvLipYaw = (frontFaceCw ? 1.0f : -1.0f) * rawSignedYaw;
+    // 6. Physically-based Translucent Lipstick (v3.9.8 makeup-2/v3/14: calibrated alpha 0.84, asymmetric 4-pt mouth
+    //    cavity center for yaw teeth protection, and pitch-linked glossy lip specular band in uU5.x)
     if (cfg.lipstick > 0.0f && assets_.contourHighlightAtlas != kInvalidTexture) {
         const Vec3 lipRgb = math::FaceMakeupUv::lipstickRgb(cfg.lipstickColor);
-        const float lipAlpha = cfg.lipstick * 0.75f * lowerGain;
+        const float lipAlpha = cfg.lipstick * 0.84f * lowerGain;
         if (lipAlpha > 1e-4f) {
             const float aspect = static_cast<float>(width) / static_cast<float>(std::max(height, 1));
             const float mw = std::hypot(landmarks478x2[291 * 2] - landmarks478x2[61 * 2],
@@ -756,14 +798,24 @@ void RenderPipeline::renderMakeup(
             const float mh = std::hypot(landmarks478x2[14 * 2] - landmarks478x2[13 * 2],
                                         (landmarks478x2[14 * 2 + 1] - landmarks478x2[13 * 2 + 1]) / aspect);
             const float openGate = math::BeautyQualityTuning::mouthOpenGate(mh / std::max(mw, 1e-3f));
-            const float mCx = 0.5f * (landmarks478x2[13 * 2] + landmarks478x2[14 * 2]);
-            const float mCy = 0.5f * (landmarks478x2[13 * 2 + 1] + landmarks478x2[14 * 2 + 1]);
+            const float mCx = 0.25f * (landmarks478x2[13 * 2] + landmarks478x2[14 * 2] +
+                                       landmarks478x2[78 * 2] + landmarks478x2[308 * 2]);
+            const float mCy = 0.25f * (landmarks478x2[13 * 2 + 1] + landmarks478x2[14 * 2 + 1] +
+                                       landmarks478x2[78 * 2 + 1] + landmarks478x2[308 * 2 + 1]);
             const float innerW = std::hypot(landmarks478x2[308 * 2] - landmarks478x2[78 * 2],
                                             (landmarks478x2[308 * 2 + 1] - landmarks478x2[78 * 2 + 1]) / aspect);
-            const float mRx = std::max(innerW * 0.46f, 0.002f);
+            const float mRx = std::max(innerW * 0.48f, 0.002f);
             const float mRy = std::max(mh * 0.48f, 0.001f);
             const float ax = meta15 ? meta15[math::FaceMeshFrame::kMetaAxisX] : 1.0f;
             const float ay = meta15 ? meta15[math::FaceMeshFrame::kMetaAxisY] : 0.0f;
+            const float fh = meta15 ? std::max(meta15[math::FaceMeshFrame::kMetaFaceHeight], 0.05f) : 0.30f;
+            const float vx = -ay, vy = ax;
+            // Normalized head pitch proxy from nose tip (1) relative to brow-chin vertical midpoint (10..152)
+            const float midBrowChinX = 0.5f * (landmarks478x2[10 * 2] + landmarks478x2[152 * 2]);
+            const float midBrowChinY = 0.5f * (landmarks478x2[10 * 2 + 1] + landmarks478x2[152 * 2 + 1]);
+            const float noseRelV = ((landmarks478x2[1 * 2] - midBrowChinX) * vx +
+                                    ((landmarks478x2[1 * 2 + 1] - midBrowChinY) / aspect) * vy) / fh;
+            const float pitchProxy = detail::clampf((noseRelV + 0.04f) * 2.2f, -0.50f, 0.50f);
 
             TextureBindings tb{};
             UniformBlock ub{};
@@ -775,6 +827,7 @@ void RenderPipeline::renderMakeup(
             ub.push(ambientRgb.x, ambientRgb.y, ambientRgb.z, ambW);
             ub.push(mCx, mCy, mRx, mRy);
             ub.push(openGate, aspect, ax, ay);
+            ub.push(pitchProxy, 0.0f, 0.0f, 0.0f);
             device_.drawIndexed(
                 ShaderId::kMakeupLip, layerState, vbMakeup_, ibLipBand_,
                 0, math::FaceMeshTopology::kLipBandIndexCount, VertexLayout::kMakeupPos2Uv2Uv2, tb, ub);
@@ -824,7 +877,9 @@ void RenderPipeline::renderHairAlpha(
     TextureId hairMaskTex, float hairShown, const float* hairAffine8,
     TextureId occlusionMaskTex, float occlusionShown, const float* occAffine8,
     const float* ovalState41, float aspect, bool clearRgbToZero,
-    bool meshWarped, bool frontFaceCw) {
+    bool meshWarped, bool frontFaceCw,
+    bool blurOnlyGuard, TextureId personMaskTex, float personWeight) {
+    ensureRt(rtSkinMask_, skinW_, skinH_, TextureFormat::kRgba8);
     const TextureId fallbackTex = (assets_.whiteAlphaFallbackTex != kInvalidTexture)
         ? assets_.whiteAlphaFallbackTex
         : ownedFallbackTex_;
@@ -833,28 +888,34 @@ void RenderPipeline::renderHairAlpha(
         ? detail::clampf(occlusionShown, 0.0f, 1.0f)
         : 0.0f;
     const bool hasOcc = (occStrength > 1e-4f);
+    const float perWeight = (!hasOcc && personMaskTex != kInvalidTexture)
+        ? detail::clampf(personWeight, 0.0f, 1.0f)
+        : 0.0f;
+    const bool hasPerson = (perWeight > 1e-4f);
 
     RenderState st{};
     st.colorMaskAlphaOnly = !clearRgbToZero;
     TextureBindings tb{};
     UniformBlock ub{};
     tb.bind(0, hasHair ? hairMaskTex : fallbackTex);
-    tb.bind(1, hasOcc ? occlusionMaskTex : fallbackTex);
+    tb.bind(1, hasOcc ? occlusionMaskTex : (hasPerson ? personMaskTex : fallbackTex));
     ub.push(hairAffine8[0], hairAffine8[1], hairAffine8[2], hasHair ? hairShown : 0.0f);
     ub.push(hairAffine8[4], hairAffine8[5], hairAffine8[6], occStrength);
     if (ovalState41) {
         ub.push(ovalState41[22], ovalState41[23], ovalState41[24], ovalState41[25]);
-        ub.push(ovalState41[26], ovalState41[27], aspect, 1.0f);
+        // uU3.w: 1.0=hasFace normal, 2.0=hasFace + blurOnlyGuard (v3.9.8 skin-d2)
+        ub.push(ovalState41[26], ovalState41[27], aspect, blurOnlyGuard ? 2.0f : 1.0f);
     } else {
         ub.push(0.5f, 0.5f, 0.25f, 0.30f);
-        ub.push(1.0f, 0.0f, aspect, 0.0f);
+        // uU3.w: 0.0=noFace normal, 3.0=noFace + blurOnlyGuard
+        ub.push(1.0f, 0.0f, aspect, blurOnlyGuard ? 3.0f : 0.0f);
     }
     if (occAffine8) {
         ub.push(occAffine8[0], occAffine8[1], occAffine8[2], 1.0f);
-        ub.push(occAffine8[4], occAffine8[5], occAffine8[6], 0.0f);
+        ub.push(occAffine8[4], occAffine8[5], occAffine8[6], perWeight);
     } else {
         ub.push(1.0f, 0.0f, 0.0f, 0.0f);
-        ub.push(0.0f, 1.0f, 0.0f, 0.0f);
+        ub.push(0.0f, 1.0f, 0.0f, perWeight);
     }
     device_.beginPass(rtSkinMask_, skinW_, skinH_, clearRgbToZero ? LoadOp::kClear : LoadOp::kLoad, {0.0f, 0.0f, 0.0f, 1.0f});
     device_.drawFullScreenQuad(ShaderId::kHairAlpha, st, tb, ub);
@@ -881,6 +942,8 @@ void RenderPipeline::renderHairAlpha(
 TextureId RenderPipeline::renderTemporalMatte(TextureId rawMaskTex, TextureId currentRgbTex, int srcW, int srcH,
                                               float matteTemporal, float matteSpatial) {
     const int nextParity = 1 - matteParity_;
+    ensureRt(rtMatteRgb_[nextParity], bgW_, bgH_, TextureFormat::kRgba8);
+    ensureRt(rtMatte_[nextParity], bgW_, bgH_, TextureFormat::kRgba8);
     // 4-tap box downsample of current RGB to bgW_ x bgH_ for anti-aliased RGB-guided bilateral & temporal motion diff.
     {
         RenderState st{};
@@ -936,6 +999,7 @@ void RenderPipeline::renderAr3dAccessories(
         }
     }
     if (needHeadDepth) {
+        ensureRt(rtHeadDepth_, skinW_, skinH_, TextureFormat::kRgba8);
         math::Ar3dSolver::buildHeadDepthShell(landmarks478x2, pose, ar3dHeadVerts_.data(), frontFaceCw);
         device_.updateVertexBuffer(vbAr3dHead_, ar3dHeadVerts_.data(), sizeof(float) * ar3dHeadVerts_.size());
         RenderState depthSt{};
@@ -961,7 +1025,8 @@ void RenderPipeline::renderAr3dAccessories(
     }
     RenderState st{};
     st.blendEnable = true;
-    const TextureId headDepthTex = device_.textureOf(rtHeadDepth_);
+    const TextureId headDepthTex = (needHeadDepth && rtHeadDepth_ != kInvalidRenderTarget)
+        ? device_.textureOf(rtHeadDepth_) : ownedFallbackTex_;
     for (int i = 0; i < n; ++i) {
         const auto& layer = in.ar3dAccessories[i];
         if (!layer.enabled || layer.texture == kInvalidTexture || layer.opacity <= 1e-4f) continue;
@@ -1181,6 +1246,7 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         ub.push(keyRgb.x, keyRgb.y, keyRgb.z, isBlue ? 1.0f : 0.0f);
         ub.push(ovalCx, ovalCy, ovalRx, ovalRy);
         ub.push(ax, ay, aspect, bgFacePresence);
+        ensureRt(rtBgOut_, in.width, in.height, TextureFormat::kRgba8);
         device_.beginPass(rtBgOut_, in.width, in.height, false);
         device_.drawFullScreenQuad(ShaderId::kChromaKey, st, tb, ub);
         device_.endPass();
@@ -1193,6 +1259,7 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         TextureId effectiveMaskTex = in.personMaskTex;
         const float effHairBg = in.hairBgShown * detail::clampf(in.loadFadeBody, 0.0f, 1.0f);
         if (!wantVirtualImage && effHairBg > 1e-4f && in.hairMaskTex != kInvalidTexture) {
+            ensureRt(rtBgHair_, bgW_, bgH_, TextureFormat::kRgba8);
             RenderState st{};
             TextureBindings tb{};
             UniformBlock ub{};
@@ -1226,31 +1293,50 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
 
         if (wantVirtualImage) {
             TextureId bgSource = assets_.virtualBgTex;
-            if (config.backgroundMode == BackgroundMode::kVirtualBlur && in.loadFadeBody > 0.5f) {
-                RenderState st{};
-                TextureBindings tb{};
-                UniformBlock ub{};
-                tb.bind(0, assets_.virtualBgTex);
-                device_.beginPass(rtBg_[0], bgW_, bgH_, LoadOp::kDontCare);
-                device_.drawFullScreenQuad(ShaderId::kPassThrough, st, tb, ub);
-                device_.endPass();
-                static constexpr float kVbgSteps[2] = {1.0f, 1.5f};
-                for (int pass = 0; pass < 2; ++pass) {
-                    const float stepScale = kVbgSteps[pass];
-                    tb.clear(); ub.clear();
-                    tb.bind(0, device_.textureOf(rtBg_[0]));
-                    ub.push(stepScale / static_cast<float>(bgW_), 0.0f, 0.0f, 0.0f);
-                    device_.beginPass(rtBg_[1], bgW_, bgH_, LoadOp::kDontCare);
-                    device_.drawFullScreenQuad(ShaderId::kBgBlur, st, tb, ub);
+            if (config.backgroundMode == BackgroundMode::kVirtualBlur) {
+                const bool cacheFresh = vbgBlurValid_ &&
+                                        rtVbgBlur_ != kInvalidRenderTarget &&
+                                        cachedVbgTex_ == assets_.virtualBgTex &&
+                                        cachedVbgW_ == bgW_ && cachedVbgH_ == bgH_;
+                if (!cacheFresh && in.loadFadeBody > 1e-3f) {
+                    if (rtVbgBlur_ == kInvalidRenderTarget || cachedVbgW_ != bgW_ || cachedVbgH_ != bgH_) {
+                        if (rtVbgBlur_ != kInvalidRenderTarget) {
+                            device_.destroyRenderTarget(rtVbgBlur_);
+                        }
+                        rtVbgBlur_ = device_.createRenderTarget(bgW_, bgH_, TextureFormat::kRgba8);
+                    }
+                    ensureRt(rtBg_[1], bgW_, bgH_, TextureFormat::kRgba8);
+                    RenderState st{};
+                    TextureBindings tb{};
+                    UniformBlock ub{};
+                    tb.bind(0, assets_.virtualBgTex);
+                    device_.beginPass(rtVbgBlur_, bgW_, bgH_, LoadOp::kDontCare);
+                    device_.drawFullScreenQuad(ShaderId::kPassThrough, st, tb, ub);
                     device_.endPass();
-                    tb.clear(); ub.clear();
-                    tb.bind(0, device_.textureOf(rtBg_[1]));
-                    ub.push(0.0f, stepScale / static_cast<float>(bgH_), 0.0f, 0.0f);
-                    device_.beginPass(rtBg_[0], bgW_, bgH_, LoadOp::kDontCare);
-                    device_.drawFullScreenQuad(ShaderId::kBgBlur, st, tb, ub);
-                    device_.endPass();
+                    static constexpr float kVbgSteps[2] = {1.0f, 1.5f};
+                    for (int pass = 0; pass < 2; ++pass) {
+                        const float stepScale = kVbgSteps[pass];
+                        tb.clear(); ub.clear();
+                        tb.bind(0, device_.textureOf(rtVbgBlur_));
+                        ub.push(stepScale / static_cast<float>(bgW_), 0.0f, 0.0f, 0.0f);
+                        device_.beginPass(rtBg_[1], bgW_, bgH_, LoadOp::kDontCare);
+                        device_.drawFullScreenQuad(ShaderId::kBgBlur, st, tb, ub);
+                        device_.endPass();
+                        tb.clear(); ub.clear();
+                        tb.bind(0, device_.textureOf(rtBg_[1]));
+                        ub.push(0.0f, stepScale / static_cast<float>(bgH_), 0.0f, 0.0f);
+                        device_.beginPass(rtVbgBlur_, bgW_, bgH_, LoadOp::kDontCare);
+                        device_.drawFullScreenQuad(ShaderId::kBgBlur, st, tb, ub);
+                        device_.endPass();
+                    }
+                    cachedVbgTex_ = assets_.virtualBgTex;
+                    cachedVbgW_ = bgW_;
+                    cachedVbgH_ = bgH_;
+                    vbgBlurValid_ = true;
                 }
-                bgSource = device_.textureOf(rtBg_[0]);
+                if (vbgBlurValid_ && rtVbgBlur_ != kInvalidRenderTarget) {
+                    bgSource = device_.textureOf(rtVbgBlur_);
+                }
             }
 
             // Compute centered aspect-fill UV scale/offset for virtual background image
@@ -1264,6 +1350,7 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
             const float uvOffX = 0.5f * (1.0f - uvScaleX);
             const float uvOffY = 0.5f * (1.0f - uvScaleY);
 
+            ensureRt(rtBgOut_, in.width, in.height, TextureFormat::kRgba8);
             RenderState st{};
             TextureBindings tb{};
             UniformBlock ub{};
@@ -1283,6 +1370,9 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
             device_.endPass();
             currentTex = device_.textureOf(rtBgOut_);
         } else {
+            ensureRt(rtBg_[0], bgW_, bgH_, TextureFormat::kRgba8);
+            ensureRt(rtBg_[1], bgW_, bgH_, TextureFormat::kRgba8);
+            ensureRt(rtBgOut_, in.width, in.height, TextureFormat::kRgba8);
             RenderState st{};
             TextureBindings tb{};
             UniformBlock ub{};
@@ -1294,18 +1384,18 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
             device_.drawFullScreenQuad(ShaderId::kBgPremask, st, tb, ub);
             device_.endPass();
 
-            // v3.9.5 (gpuperf-n1/segmentation-n1/n3): Strictly continuous & monotonic anti-aliasing bokeh ladder.
-            // Normal (loadFadeBody=1): 3 passes (1.0, 1.0+0.5*b, 1.0+1.0*b), sigma 11.7..17.8px, zero jump at 0.55.
-            // Overload transition: pass 2 step smoothly scales to 0 (identity) with loadFadeBody and skips once <= 0.02,
-            // settling on privacy-safe 2-pass (1.0, 1.0) (sigma 9.6px) with zero visual step discontinuity!
+            // v3.9.5/v3.9.8 (gpuperf-n1/gpuperf-11/segmentation-n1): Continuous anti-aliasing bokeh ladder.
+            // <= 0.65: 2..3 passes at 1/4 res (continuous across 0.55); > 0.65: pass 2 moves to 1/8 downsample
+            // pyramid (matching sigma continuously at 0.65 and scaling cleanly up to ~23px sigma with 0 comb aliasing!).
             const float fadeB = detail::clampf(in.loadFadeBody, 0.0f, 1.0f);
+            const bool useEighthPyramid = (bgBlur > 0.65f && fadeB > 0.02f && bgW_ >= 16 && bgH_ >= 16);
             float steps[3] = {
                 1.0f,
                 1.0f + 0.50f * bgBlur * fadeB,
                 (1.0f + 1.00f * bgBlur) * fadeB,
             };
-            const int passCount = (steps[2] > 0.02f) ? 3 : 2;
-            for (int pass = 0; pass < passCount; ++pass) {
+            const int quarterPasses = useEighthPyramid ? 2 : ((steps[2] > 0.02f) ? 3 : 2);
+            for (int pass = 0; pass < quarterPasses; ++pass) {
                 const float stepScale = steps[pass];
                 tb.clear(); ub.clear();
                 tb.bind(0, device_.textureOf(rtBg_[0]));
@@ -1322,9 +1412,37 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                 device_.endPass();
             }
 
+            TextureId blurredBgTex = device_.textureOf(rtBg_[0]);
+            if (useEighthPyramid) {
+                ensureRt(rtBgSmall_[0], bgSmallW_, bgSmallH_, TextureFormat::kRgba8);
+                ensureRt(rtBgSmall_[1], bgSmallW_, bgSmallH_, TextureFormat::kRgba8);
+                tb.clear(); ub.clear();
+                tb.bind(0, device_.textureOf(rtBg_[0]));
+                ub.push(1.0f / static_cast<float>(bgW_), 1.0f / static_cast<float>(bgH_), 0.0f, 0.0f);
+                device_.beginPass(rtBgSmall_[0], bgSmallW_, bgSmallH_, LoadOp::kDontCare);
+                device_.drawFullScreenQuad(ShaderId::kDownsample, st, tb, ub);
+                device_.endPass();
+
+                const float eighthStep = ((1.0f + 1.00f * bgBlur) * 0.50f + (bgBlur - 0.65f) * 2.20f) * fadeB;
+                tb.clear(); ub.clear();
+                tb.bind(0, device_.textureOf(rtBgSmall_[0]));
+                ub.push(eighthStep / static_cast<float>(bgSmallW_), 0.0f, 0.0f, 0.0f);
+                device_.beginPass(rtBgSmall_[1], bgSmallW_, bgSmallH_, LoadOp::kDontCare);
+                device_.drawFullScreenQuad(ShaderId::kBgBlur, st, tb, ub);
+                device_.endPass();
+
+                tb.clear(); ub.clear();
+                tb.bind(0, device_.textureOf(rtBgSmall_[1]));
+                ub.push(0.0f, eighthStep / static_cast<float>(bgSmallH_), 0.0f, 0.0f);
+                device_.beginPass(rtBgSmall_[0], bgSmallW_, bgSmallH_, LoadOp::kDontCare);
+                device_.drawFullScreenQuad(ShaderId::kBgBlur, st, tb, ub);
+                device_.endPass();
+                blurredBgTex = device_.textureOf(rtBgSmall_[0]);
+            }
+
             tb.clear(); ub.clear();
             tb.bind(0, currentTex);
-            tb.bind(1, device_.textureOf(rtBg_[0]));
+            tb.bind(1, blurredBgTex);
             tb.bind(2, effectiveMaskTex);
             ub.push(bgBlur, 0.38f, 0.68f, in.hasFaceState ? 0.65f : 0.0f);
             ub.push(ovalCx, ovalCy, ovalRx, ovalRy);
@@ -1406,6 +1524,7 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         ub.push(shoulder, neck, aspect, hasHandShield ? 1.0f : 0.0f);
         ub.push(in.handShieldCoords);
         ub.push(neckBandOverride, 0.0f, 0.0f, 0.0f);
+        ensureRt(rtBody_, in.width, in.height, TextureFormat::kRgba8);
         device_.beginPass(rtBody_, in.width, in.height, LoadOp::kDontCare);
         device_.drawFullScreenQuad(ShaderId::kBodyWarp, st, tb, ub);
         device_.endPass();
@@ -1475,6 +1594,7 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
     }
 
     if (meshWarped || wantRetouch) {
+        ensureRt(rtWarp_, in.width, in.height, TextureFormat::kRgba8);
         const TextureId sourceBeforeWarp = currentTex;
         device_.beginPass(rtWarp_, in.width, in.height, LoadOp::kDontCare);
         // When meshWarped is active, kMeshWarp covers 100% of [-1,1]^2 with fold-free triangles;
@@ -1512,10 +1632,17 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         }
 
         // In-place 468-pt anatomical sub-mesh retouch directly on rtWarp_ (zero extra 1080p FBO).
+        // v3.9.8 (makeup-12): Smooth probabilistic-OR synergy (imp + (1 - imp) * explicit) eliminates slider dead zone
+        // while keeping exact baseline values when explicit sliders are 0.
         if (wantRetouch) {
-            const float baseDc = hasImplicitRetouch ? std::max(config.darkCircles, config.smoothing * 0.35f) : config.darkCircles;
-            const float baseNf = hasImplicitRetouch ? std::max(config.nasolabial, config.smoothing * 0.25f) : config.nasolabial;
-            const float baseBe = hasImplicitRetouch ? std::max(config.brightEyes, config.smoothing * 0.40f) : config.brightEyes;
+            auto blendRetouch = [](float expVal, float impVal) -> float {
+                const float e = detail::clampf(expVal, 0.0f, 1.0f);
+                const float i = detail::clampf(impVal, 0.0f, 1.0f);
+                return i + (1.0f - i) * e;
+            };
+            const float baseDc = hasImplicitRetouch ? blendRetouch(config.darkCircles, config.smoothing * 0.35f) : config.darkCircles;
+            const float baseNf = hasImplicitRetouch ? blendRetouch(config.nasolabial, config.smoothing * 0.25f) : config.nasolabial;
+            const float baseBe = hasImplicitRetouch ? blendRetouch(config.brightEyes, config.smoothing * 0.40f) : config.brightEyes;
             const float dc = detail::clampf(baseDc * effFacePresence * in.steadyFace, 0.0f, 1.0f);
             const float nf = detail::clampf(baseNf * effFacePresence * in.steadyFace, 0.0f, 1.0f);
             const float be = detail::clampf(baseBe * effFacePresence * in.steadyEye, 0.0f, 1.0f);
@@ -1608,7 +1735,10 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         }
         if (secWarped || wantSecRetouch) {
             // Ping-pong into rtBody_ when currentTex != rtBody_, else into rtWarp_ (strictly avoids feedback loop)
-            const RenderTargetId secDstRt = (currentTex == device_.textureOf(rtBody_)) ? rtWarp_ : rtBody_;
+            const bool curIsBody = (rtBody_ != kInvalidRenderTarget && currentTex == device_.textureOf(rtBody_));
+            const RenderTargetId secDstRt = curIsBody
+                ? ensureRt(rtWarp_, in.width, in.height, TextureFormat::kRgba8)
+                : ensureRt(rtBody_, in.width, in.height, TextureFormat::kRgba8);
             const TextureId srcBeforeSec = currentTex;
             device_.beginPass(secDstRt, in.width, in.height, LoadOp::kDontCare);
             if (!secWarped) {
@@ -1631,9 +1761,14 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                 lastActivePassesMask_ |= kPassFaceWarp;
             }
             if (wantSecRetouch) {
-                const float baseDc = hasImplicitRetouch ? std::max(config.darkCircles, config.smoothing * 0.35f) : config.darkCircles;
-                const float baseNf = hasImplicitRetouch ? std::max(config.nasolabial, config.smoothing * 0.25f) : config.nasolabial;
-                const float baseBe = hasImplicitRetouch ? std::max(config.brightEyes, config.smoothing * 0.40f) : config.brightEyes;
+                auto blendRetouch = [](float expVal, float impVal) -> float {
+                    const float e = detail::clampf(expVal, 0.0f, 1.0f);
+                    const float i = detail::clampf(impVal, 0.0f, 1.0f);
+                    return i + (1.0f - i) * e;
+                };
+                const float baseDc = hasImplicitRetouch ? blendRetouch(config.darkCircles, config.smoothing * 0.35f) : config.darkCircles;
+                const float baseNf = hasImplicitRetouch ? blendRetouch(config.nasolabial, config.smoothing * 0.25f) : config.nasolabial;
+                const float baseBe = hasImplicitRetouch ? blendRetouch(config.brightEyes, config.smoothing * 0.40f) : config.brightEyes;
                 const float dc = detail::clampf(baseDc * effSecPresence * sec.steadyFace, 0.0f, 1.0f);
                 const float nf = detail::clampf(baseNf * effSecPresence * sec.steadyFace, 0.0f, 1.0f);
                 const float be = detail::clampf(baseBe * effSecPresence * sec.steadyEye, 0.0f, 1.0f);
@@ -1762,7 +1897,9 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                     bodyPriorPresence_ = holdCap + (bodyPriorPresence_ - holdCap) * decayPrior;
                 }
             } else {
-                const float floorTarget = hasPrimaryOval ? targetP : 0.0f;
+                // v3.9.8 (Task 2.1): Do NOT pre-accumulate bodyPriorPresence_ on long-absence reacquire while
+                // lastValidOval_ is still empty (in.facePresence < 0.5f), eliminating the ~0.35 single-frame snap.
+                const float floorTarget = (hasPrimaryOval && lastValidOval_[2] > 0.001f) ? targetP : 0.0f;
                 if (floorTarget >= bodyPriorPresence_) {
                     bodyPriorPresence_ += risePrior * (floorTarget - bodyPriorPresence_);
                 } else {
@@ -1820,7 +1957,7 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                     secBodyPriorPresence_ = holdCap + (secBodyPriorPresence_ - holdCap) * decayPrior;
                 }
             } else {
-                const float floorTargetS = hasSecValidOval ? targetS : 0.0f;
+                const float floorTargetS = (hasSecValidOval && secLastValidOval_[2] > 0.001f) ? targetS : 0.0f;
                 if (floorTargetS >= secBodyPriorPresence_) {
                     secBodyPriorPresence_ += risePrior * (floorTargetS - secBodyPriorPresence_);
                 } else {
@@ -1858,21 +1995,9 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         : (hasLastValidLandmarks_ ? lastValidMeta_.data() : nullptr);
     const bool primaryMaskCw = (in.hasFaceMesh && postWarpLandmarks && in.faceMeta15 && in.facePresence >= 0.5f)
         ? frontFaceCw : lastValidFrontCw_;
-    // v3.9.6/v3.9.7 (tone-m2/skin-d1/skin-k1/tone-k1): Gate polygon skin mask on primaryPolyPres (which stays
-    // active through L2 and brief-miss hold via cached landmarks) so lips/eyes/brows never lose exclM protection.
-    if (primaryMaskLm && primaryMaskMeta && primaryPolyPres > 1e-4f) {
-        renderSkinMask(primaryMaskLm,
-                       primaryMaskMeta[math::FaceMeshFrame::kMetaAxisX],
-                       primaryMaskMeta[math::FaceMeshFrame::kMetaAxisY],
-                       primaryMaskMeta[math::FaceMeshFrame::kMetaYawWeight],
-                       primaryMaskCw, in.width, in.height,
-                       effRelight, config.relightStyle, in.tierCaps.enableRelight3d,
-                       effNeckTone, in.hasBody ? in.bodyState7 : nullptr,
-                       /*clearFirst=*/true);
-        polySkinMaskReady = true;
-        hasSemanticTex = true;
-        lastActivePassesMask_ |= kPassSkinMask;
-    }
+    // v3.9.6/v3.9.7/v3.9.8 (tone-m2/skin-d1/skin-k1/tone-k1/Task 2.2): Gate polygon skin mask on primaryPolyPres &
+    // secPolyPres; when BOTH faces are rendered into rtSkinMask_, bake independent per-face polyWeight into R & B
+    // (keeping exclM unscaled in G) so secondary entry/exit never snaps when primary face is steady at 1.0!
     const float* secMaskLm = (secSmoothActive && postSecLandmarks && sec.meta15 && in.secondaryFace.presence >= 0.5f)
         ? postSecLandmarks
         : (hasSecLastValidLandmarks_ ? secLastValidLandmarks_.data() : nullptr);
@@ -1881,7 +2006,25 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         : (hasSecLastValidLandmarks_ ? secLastValidMeta_.data() : nullptr);
     const bool secMaskCw = (secSmoothActive && postSecLandmarks && sec.meta15 && in.secondaryFace.presence >= 0.5f)
         ? secFrontCw : secLastValidFrontCw_;
-    if (secMaskLm && secMaskMeta && secPolyPres > 1e-4f) {
+    const bool wantPrimaryPoly = (primaryMaskLm && primaryMaskMeta && primaryPolyPres > 1e-4f);
+    const bool wantSecPoly = (secMaskLm && secMaskMeta && secPolyPres > 1e-4f);
+    const bool dualPolyMode = (wantPrimaryPoly && wantSecPoly);
+
+    if (wantPrimaryPoly) {
+        renderSkinMask(primaryMaskLm,
+                       primaryMaskMeta[math::FaceMeshFrame::kMetaAxisX],
+                       primaryMaskMeta[math::FaceMeshFrame::kMetaAxisY],
+                       primaryMaskMeta[math::FaceMeshFrame::kMetaYawWeight],
+                       primaryMaskCw, in.width, in.height,
+                       effRelight, config.relightStyle, in.tierCaps.enableRelight3d,
+                       effNeckTone, in.hasBody ? in.bodyState7 : nullptr,
+                       /*clearFirst=*/true,
+                       /*polyWeight=*/dualPolyMode ? primaryPolyPres : 1.0f);
+        polySkinMaskReady = true;
+        hasSemanticTex = true;
+        lastActivePassesMask_ |= kPassSkinMask;
+    }
+    if (wantSecPoly) {
         renderSkinMask(secMaskLm,
                        secMaskMeta[math::FaceMeshFrame::kMetaAxisX],
                        secMaskMeta[math::FaceMeshFrame::kMetaAxisY],
@@ -1889,17 +2032,20 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                        secMaskCw, in.width, in.height,
                        effRelight, config.relightStyle, in.tierCaps.enableRelight3d,
                        effNeckTone, nullptr,
-                       /*clearFirst=*/!polySkinMaskReady);
+                       /*clearFirst=*/!polySkinMaskReady,
+                       /*polyWeight=*/dualPolyMode ? secPolyPres : 1.0f);
         polySkinMaskReady = true;
         hasSemanticTex = true;
         lastActivePassesMask_ |= kPassSkinMask;
     }
+    const float personPriorWeight = (in.personMaskTex != kInvalidTexture && in.loadFadeSmooth > 0.05f)
+        ? detail::clampf(in.loadFadeSmooth, 0.0f, 1.0f) : 0.0f;
     if (polySkinMaskReady) {
-        blurSkinMask();
+        blurSkinMask(in.personMaskTex, personPriorWeight);
     }
     TextureId hairWeightTex = kInvalidTexture;
-    // v3.9.7 (skin-e1): Keep 128^2 kHairAlpha & hair-weighted guided filter active at L2 when hairDye/hairShine
-    // is active on Standard->Lite downshift so bangs/side hair never hard-cut +17lv on L2 entry/exit.
+    // v3.9.7/v3.9.8 (skin-e1/skin-d2): Keep 128^2 kHairAlpha active at L2 when hairDye/hairShine is active,
+    // and in blurOnlyHair mode pass strict outside-face high-confidence guard (in.hairBlurOnlyGuard) + personPrior.
     const bool hasHairStyleActive = (config.hairDye > 1e-4f || config.hairShine > 1e-4f) && in.loadFadeSmooth > 1e-4f;
     const bool hasHairAlphaInput =
         (in.tierCaps.enableHairAlpha || hasHairStyleActive) &&
@@ -1914,14 +2060,13 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                 sizeof(float) * static_cast<size_t>(deformer_.vertexDataFloatCount()));
             primaryMeshVboRestored = true;
         }
-        // Stage 4 writes ONLY real hairMask into rtSkinMask_.a (for Stage 5 hair-weighted guided filter).
-        // Occlusion masks (6-class hair/clothes/accessories or chroma occluders) are deferred to Stage 6c
-        // (after kCompositePro, right before Stage 7 makeup) so they NEVER punch dark un-whitened shadow
-        // patches into face/hairline/glasses/collar skin during kCompositePro.
+        // Stage 4 writes ONLY real hairMask (+ optional outside-face personPrior) into rtSkinMask_.a.
+        // Occlusion masks are deferred to Stage 6c right before Stage 7 makeup.
         renderHairAlpha(
             in.hairMaskTex, in.hairShown, in.hairAffine.data(),
             kInvalidTexture, 0.0f, nullptr,
-            activeFaceState, aspect, !polySkinMaskReady, meshWarped, frontFaceCw);
+            activeFaceState, aspect, !polySkinMaskReady, meshWarped, frontFaceCw,
+            in.hairBlurOnlyGuard, in.personMaskTex, personPriorWeight);
         hasSemanticTex = true;
         hairWeightTex = device_.textureOf(rtSkinMask_);
         lastActivePassesMask_ |= kPassHairAlpha;
@@ -1931,7 +2076,10 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
     const float maxFacePresence = std::max(effFacePresence, effSecPresence);
     const float effBlemish = detail::clampf(config.blemishRemove * in.loadFadeBody, 0.0f, 1.0f);
     if (in.tierCaps.enableBlemishHeal && effBlemish > 1e-4f && polySkinMaskReady && maxFacePresence > 1e-4f) {
-        const RenderTargetId dstRt = (currentTex == device_.textureOf(rtWarp_)) ? rtBody_ : rtWarp_;
+        const bool curIsWarp = (rtWarp_ != kInvalidRenderTarget && currentTex == device_.textureOf(rtWarp_));
+        const RenderTargetId dstRt = curIsWarp
+            ? ensureRt(rtBody_, in.width, in.height, TextureFormat::kRgba8)
+            : ensureRt(rtWarp_, in.width, in.height, TextureFormat::kRgba8);
         RenderState st{};
         TextureBindings tb{};
         UniformBlock ub{};
@@ -1951,7 +2099,10 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         const TextureId fallbackTex = (assets_.whiteAlphaFallbackTex != kInvalidTexture)
             ? assets_.whiteAlphaFallbackTex
             : ownedFallbackTex_;
-        const RenderTargetId dstRt = (currentTex == device_.textureOf(rtWarp_)) ? rtBody_ : rtWarp_;
+        const bool curIsWarp = (rtWarp_ != kInvalidRenderTarget && currentTex == device_.textureOf(rtWarp_));
+        const RenderTargetId dstRt = curIsWarp
+            ? ensureRt(rtBody_, in.width, in.height, TextureFormat::kRgba8)
+            : ensureRt(rtWarp_, in.width, in.height, TextureFormat::kRgba8);
         RenderState st{};
         TextureBindings tb{};
         UniformBlock ub{};
@@ -2070,8 +2221,7 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         const float* fallbackEllipseState = (!meshWarped && appliedNeck <= 0.0f && in.dilatedFaceState41)
             ? in.dilatedFaceState41 : activeFaceState;
 
-        // Default auto ambient scene lift disabled (prevents greying/brightening real room background on AE cameras).
-        const float ambientLift = 0.0f;
+        // v3.9.8 (tone-n4): Auto ambientSceneLift retired; uU10.w stays 0.0f so real room background never grays out.
 
         float cat02[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         float fusedCat02Full = 0.0f;
@@ -2090,8 +2240,9 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
 
         const float bodyPriorMute = 1.0f - detail::clampf(bodyPriorPresence_, 0.0f, 1.0f);
         const float smoothPolyPres = std::max(primaryPolyPres, secPolyPres);
-        const float framePresence = (polySkinMaskReady && smoothPolyPres > 0.0f)
-            ? (smoothPolyPres + 4.0f) : smoothPolyPres;
+        const float framePresence = dualPolyMode
+            ? (1.0f + 8.0f)
+            : ((polySkinMaskReady && smoothPolyPres > 0.0f) ? (smoothPolyPres + 4.0f) : smoothPolyPres);
 
         const bool hasSecSlot = (secBodyPriorPresence_ > 0.001f && secLastValidOval_[2] > 0.001f);
         const bool hasGhostSlot = (!hasSecSlot && ghostPresence_ > 0.001f && ghostOval_[2] > 0.001f);
@@ -2149,13 +2300,14 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                 ub.push(0.0f, 0.0f, 0.0f, 0.0f);
             }
         }
-        ub.push(lutStrength, coreThresh, microDetailKeep, ambientLift);
+        ub.push(lutStrength, coreThresh, microDetailKeep, 0.0f);
         ub.push(cat02[3], cat02[4], cat02[5], fusedCat02Full);
         ub.push(cat02[6], cat02[7], cat02[8], lowLightT);
 
         const bool compositeIsFinal = !hasPostCompositeLayers && !willRunStage8 &&
                                       (in.outputRt != kInvalidRenderTarget);
-        const RenderTargetId compositeDstRt = compositeIsFinal ? in.outputRt : rtComposite_;
+        const RenderTargetId compositeDstRt = compositeIsFinal
+            ? in.outputRt : ensureRt(rtComposite_, in.width, in.height, TextureFormat::kRgba8);
         device_.beginPass(compositeDstRt, in.width, in.height, LoadOp::kDontCare);
         device_.drawFullScreenQuad(ShaderId::kCompositePro, st, tb, ub);
         device_.endPass();
@@ -2212,7 +2364,8 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                 1.6f / 128.0f, 1.6f / 128.0f);
         const bool hairDyeIsFinal = !willRunStage7 && !willRunStage8 &&
                                     (in.outputRt != kInvalidRenderTarget);
-        const RenderTargetId hairDyeDstRt = hairDyeIsFinal ? in.outputRt : rtBgOut_;
+        const RenderTargetId hairDyeDstRt = hairDyeIsFinal
+            ? in.outputRt : ensureRt(rtBgOut_, in.width, in.height, TextureFormat::kRgba8);
         device_.beginPass(hairDyeDstRt, in.width, in.height, LoadOp::kDontCare);
         device_.drawFullScreenQuad(ShaderId::kHairDye, st, tb, ub);
         device_.endPass();
@@ -2236,14 +2389,16 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
             in.hairAffine.data(),
             in.occlusionMaskTex, in.occlusionShown,
             in.hasOccAffine ? in.occAffine.data() : nullptr,
-            activeFaceState, aspect, !polySkinMaskReady, meshWarped, frontFaceCw);
+            activeFaceState, aspect, !polySkinMaskReady, meshWarped, frontFaceCw,
+            hasHairAlphaInput ? in.hairBlurOnlyGuard : false);
         hasSemanticTex = true;
         lastActivePassesMask_ |= kPassHairAlpha;
     }
 
     // 7. 6-Layer Real-Time UV Makeup + Stickers + 3D AR + Particles
     const RenderTargetId stage7DstRt = (!willRunStage8 && in.outputRt != kInvalidRenderTarget)
-        ? in.outputRt : rtMakeup_;
+        ? in.outputRt
+        : (willRunStage7 ? ensureRt(rtMakeup_, in.width, in.height, TextureFormat::kRgba8) : rtMakeup_);
     bool makeupRendered = false;
     const TextureId compositeBaseTex = currentTex;
     const TextureId semanticForMakeup = hasSemanticTex ? device_.textureOf(rtSkinMask_) : kInvalidTexture;
@@ -2319,6 +2474,8 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         TextureId tightBloomTex = currentTex;
         TextureId wideBloomTex = currentTex;
         if (effBloom > 1e-4f) {
+            ensureRt(rtBg_[0], bgW_, bgH_, TextureFormat::kRgba8);
+            ensureRt(rtBg_[1], bgW_, bgH_, TextureFormat::kRgba8);
             RenderState st{};
             TextureBindings tb{};
             UniformBlock ub{};
@@ -2349,6 +2506,9 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                 (in.tierCaps.resolvedTier == math::PerformanceTier::kUltra) &&
                 (in.loadFadeBody >= 0.99f);
             if (useWidePyramid) {
+                const TextureFormat interFmt = halfFloatActive_ ? TextureFormat::kRgba16f : TextureFormat::kRgba8;
+                ensureRt(rtMacro_[0], macroW_, macroH_, interFmt);
+                ensureRt(rtMacro_[1], macroW_, macroH_, interFmt);
                 tb.clear(); ub.clear();
                 tb.bind(0, device_.textureOf(rtBg_[0]));
                 ub.push(1.0f / static_cast<float>(bgW_), 1.0f / static_cast<float>(bgH_), 0.0f, 0.0f);
@@ -2380,8 +2540,12 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         if (hasCat02) {
             math::BeautyQualityTuning::cat02WhiteBalanceMatrix(effTemp, effTint, cat02);
         }
-        const RenderTargetId fallbackPostRt = (currentTex == device_.textureOf(rtBgOut_)) ? rtComposite_ : rtBgOut_;
-        const RenderTargetId postDstRt = (in.outputRt != kInvalidRenderTarget) ? in.outputRt : fallbackPostRt;
+        const bool curIsBgOut = (rtBgOut_ != kInvalidRenderTarget && currentTex == device_.textureOf(rtBgOut_));
+        const RenderTargetId postDstRt = (in.outputRt != kInvalidRenderTarget)
+            ? in.outputRt
+            : (curIsBgOut
+                ? ensureRt(rtComposite_, in.width, in.height, TextureFormat::kRgba8)
+                : ensureRt(rtBgOut_, in.width, in.height, TextureFormat::kRgba8));
         const float grainPhase = std::fmod(static_cast<float>(std::max<int64_t>(0, in.nowMs) % 60000LL) * 0.018f, 1.0f);
         RenderState st{};
         TextureBindings tb{};

@@ -99,8 +99,9 @@ struct RetouchStaticTables {
         Vec2 leftTearArc[5];
         for (int i = 0; i < 5; ++i) leftTearArc[i] = {1.0f - kRightTearArc[i].x, kRightTearArc[i].y};
 
+        // v3.9.8 (makeup-11): Start nasolabial fold arc cleanly at upper alar-nasal crease (0.408, 0.526)
         constexpr Vec2 kRightFoldArc[5] = {
-            {0.395f, 0.548f}, {0.378f, 0.574f}, {0.356f, 0.605f}, {0.337f, 0.646f}, {0.328f, 0.702f},
+            {0.408f, 0.526f}, {0.386f, 0.562f}, {0.363f, 0.602f}, {0.343f, 0.648f}, {0.330f, 0.696f},
         };
         Vec2 leftFoldArc[5];
         for (int i = 0; i < 5; ++i) leftFoldArc[i] = {1.0f - kRightFoldArc[i].x, kRightFoldArc[i].y};
@@ -124,7 +125,7 @@ struct RetouchStaticTables {
                 const DistNorm dr = polylineDistAndNormal(u, v, kRightFoldArc, 5);
                 const DistNorm dl = polylineDistAndNormal(u, v, leftFoldArc, 5);
                 const DistNorm& best = (dr.dist <= dl.dist) ? dr : dl;
-                constexpr float kRadius = 0.028f;
+                constexpr float kRadius = 0.030f;
                 if (best.dist < kRadius) {
                     const float t = 1.0f - (best.dist / kRadius) * (best.dist / kRadius);
                     foldWeights[i] = t * t;

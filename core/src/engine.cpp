@@ -27,11 +27,13 @@ void restrictOccMaskToFaces(
         std::fill(occMaskR8, occMaskR8 + static_cast<size_t>(size) * static_cast<size_t>(size), uint8_t{255});
         return;
     }
+    // v3.9.8 (makeup-1): Cover outer cheeks & full jawline (0.58w x 0.54h centered at 0.48h) so hands touching
+    // the jaw/cheek edge are occluded cleanly without extending down onto chest clothing.
     auto evalKeep = [](float u, float v, const CropRect& b) {
-        const float cx = b.left + 0.5f * b.width;
-        const float cy = b.top + 0.5f * b.height;
-        const float rx = std::max(0.50f * b.width, 0.02f);
-        const float ry = std::max(0.50f * b.height, 0.02f);
+        const float cx = b.left + 0.50f * b.width;
+        const float cy = b.top + 0.48f * b.height;
+        const float rx = std::max(0.58f * b.width, 0.02f);
+        const float ry = std::max(0.54f * b.height, 0.02f);
         const float dx = (u - cx) / rx;
         const float dy = (v - cy) / ry;
         return 1.0f - detail::smoothstep(0.85f, 1.05f, dx * dx + dy * dy);
@@ -825,8 +827,12 @@ rhi::TextureId LiveBeautyEngine::processFrame(
 
     const auto t0 = std::chrono::steady_clock::now();
     const int effLoadLevel = std::max(governor_.level(), hostLoadLevel_.load(std::memory_order_relaxed));
+    loadFades_.update(effLoadLevel, nowMs);
+    // v3.9.8 (Task 2.3): Defer L2 Standard -> Lite capability shutoff until loadFades_.face() ramps to 0
+    // so relight3d / matteRefine / blemishHeal / ar3d / dual-face fade smoothly instead of hard-cutting in 1 frame.
+    const int tierDownshiftLoad = (effLoadLevel >= 2 && loadFades_.face() > 1e-3f) ? 1 : effLoadLevel;
     const math::TierCapabilities tierCaps =
-        math::DeviceTierPolicy::resolve(config_.performanceTier, hardwareTier_, effLoadLevel);
+        math::DeviceTierPolicy::resolve(config_.performanceTier, hardwareTier_, tierDownshiftLoad);
     const math::PerformanceTier resolvedTier = tierCaps.resolvedTier;
 
     // Sync staged C++17 + NEON occlusion, multiclass parsing, particles & residual maps onto GPU RHI textures
@@ -906,7 +912,6 @@ rhi::TextureId LiveBeautyEngine::processFrame(
          (stickerCount_ > 0 || ar3dCount_ > 0 || particleQuads > 0 ||
           (aiResidualTex_ != rhi::kInvalidTexture && aiResidualStrength_ > 1e-4f) ||
           (autoResidualTex_ != rhi::kInvalidTexture && autoResidualStrength_ > 1e-4f)));
-    loadFades_.update(effLoadLevel, nowMs);
 
     // Optional cross-backend FrameDelayRing (0..4 frames; aligns displayed camera frame with async MediaPipe landmarks)
     rhi::TextureId displayTex = inputTexture;
@@ -1046,13 +1051,25 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     // Active hair styling and background hair merge already track live head motion via rigid hairAffine;
     // decouple both from the 16ms denoiseKeep_ micro-motion gate so slight head sway never flashes hair masks.
     const float hairMotionKeep = (hairAffineValid ? 1.0f : 0.0f) * shakeGate * in.steadyFace;
-    // v3.9.5 (seg-3): When hairMask is supplied solely for background bokeh (without hairDye/hairShine
-    // or virtual background), feed it ONLY to kBgHairMerge (effHairBgShown) and never punch holes in rtSkinMask_.a.
-    const bool blurOnlyHair = !wantAutoHair && config_.backgroundBlur > 1e-4f &&
+    // v3.9.8 (skin-d2 / seg-8): Tighter freshness window for background bokeh hair masks (240..420ms vs 420..650ms
+    // for hair dye) prevents floating halos on fast head motion; in blurOnlyHair mode, keep strict high-confidence
+    // outside-face hair guard active (0 forehead holes + dark hair protected from smoothing/whitening).
+    const bool bgBlurActive = config_.backgroundBlur > 1e-4f &&
                               config_.backgroundMode != BackgroundMode::kVirtualImage &&
-                              config_.backgroundMode != BackgroundMode::kVirtualBlur;
-    const float effHairShown = blurOnlyHair ? 0.0f : (hairShown * (wantAutoHair ? hairMotionKeep : asyncMaskKeep));
-    const float effHairBgShown = hairBgShown * hairMotionKeep;
+                              config_.backgroundMode != BackgroundMode::kVirtualBlur &&
+                              config_.backgroundMode != BackgroundMode::kChromaKey;
+    const float bgBlurFresh = (hasHairTex && bgBlurActive)
+        ? math::HairMaskTuning::fresh(
+              static_cast<float>(effHairStamp - displayTsMs),
+              math::HairMaskTuning::kBgBlurFreshFullMs,
+              static_cast<float>(math::HairMaskTuning::kBgBlurFreshMs))
+        : 1.0f;
+    const bool blurOnlyHair = !wantAutoHair && bgBlurActive;
+    const float effHairShown = blurOnlyHair
+        ? (hairShown * asyncMaskKeep * bgBlurFresh)
+        : (hairShown * (wantAutoHair ? hairMotionKeep : asyncMaskKeep));
+    const float effHairBgShown = hairBgShown * hairMotionKeep * bgBlurFresh;
+    in.hairBlurOnlyGuard = blurOnlyHair;
 
     in.secondaryFace.hasState = (secState41 != nullptr);
     in.secondaryFace.state41 = secState41;
@@ -1122,11 +1139,13 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     const bool wantAutoResidual = config_.enabled && !config_.compareOriginal &&
                                   config_.blemishRemove > 0.05f &&
                                   config_.backgroundMode == BackgroundMode::kNone;
-    if (aiResidualTex_ != rhi::kInvalidTexture && aiResidualStrength_ > 1e-4f) {
+    const float resLoadKeep = loadFades_.body();
+    if (aiResidualTex_ != rhi::kInvalidTexture && aiResidualStrength_ * resLoadKeep > 1e-4f) {
         in.aiResidualTex = aiResidualTex_;
         in.aiResidualRect = aiResidualRect_;
-        in.aiResidualStrength = aiResidualStrength_;
-    } else if (wantAutoResidual && faceBoundsAlive && hasMesh && autoResidualTex_ != rhi::kInvalidTexture && autoResidualStrength_ > 1e-4f) {
+        in.aiResidualStrength = aiResidualStrength_ * resLoadKeep;
+    } else if (wantAutoResidual && faceBoundsAlive && hasMesh && autoResidualTex_ != rhi::kInvalidTexture &&
+               autoResidualStrength_ * resLoadKeep > 1e-4f) {
         const float rcx = autoResidualRect_.left + 0.5f * autoResidualRect_.width;
         const float rcy = autoResidualRect_.top + 0.5f * autoResidualRect_.height;
         const float curCx = meshView.centerX();
@@ -1137,7 +1156,7 @@ rhi::TextureId LiveBeautyEngine::processFrame(
         const float centerShift = std::hypot(dx, dy / std::max(aspect, 0.1f));
         const float shiftKeep = (1.0f - detail::smoothstep(0.025f * fw, 0.075f * fw, centerShift)) *
                                 (1.0f - detail::smoothstep(0.12f, 0.30f, primaryTl.speed()));
-        const float effResStrength = autoResidualStrength_ * shiftKeep * shakeGate * in.steadyFace;
+        const float effResStrength = autoResidualStrength_ * shiftKeep * shakeGate * in.steadyFace * resLoadKeep;
         if (effResStrength > 1e-4f) {
             in.aiResidualTex = autoResidualTex_;
             in.aiResidualRect = autoResidualRect_;

@@ -52,7 +52,7 @@ private:
         bool valid = false;
     };
 
-    bool parseOne(const RawFaceInput& raw, float aspect, ParsedFace& out) const;
+    bool parseOne(const RawFaceInput& raw, float aspect, ParsedFace& out, double maxYawRatio) const;
     static float distSq(float x0, float y0, float x1, float y1, float aspect);
 
     std::array<FaceTimeline, kMaxFaces> timelines_{};

@@ -273,6 +273,16 @@ fragment float4 fs_blur_alpha(BlurOut in [[stage_in]], texture2d<float> tex0 [[t
     return float4(rgb, blur5Sample(tex0, in).a);
 }
 
+fragment float4 fs_skin_mask_blur_person(BlurOut in [[stage_in]],
+                                         texture2d<float> tex0 [[texture(0)]],
+                                         texture2d<float> tex1 [[texture(1)]],
+                                         constant Uniforms& uni [[buffer(1)]]) {
+    float4 s = blur5Sample(tex0, in);
+    float person = tex1.sample(kLinearClamp, toMtlUv(in.c)).r;
+    float personKeep = max(smoothstep(0.02f, 0.20f, s.r), smoothstep(0.12f, 0.45f, person));
+    return float4(s.rgb, s.a * mix(1.0f, personKeep, clamp(uni.u[1].x, 0.0f, 1.0f)));
+}
+
 fragment float4 fs_guided_diff(BlurOut in [[stage_in]],
                                texture2d<float> tex0 [[texture(0)]],
                                texture2d<float> tex1 [[texture(1)]]) {
@@ -381,8 +391,8 @@ fragment float4 fs_retouch_skin(RetouchOut in [[stage_in]],
         float yBase = luma601(c);
         float yRef = luma601(cheekRef);
         float deficit = clamp((yRef - yBase) * 2.4f, 0.0f, 0.22f);
-        // v3.9.4 (makeup-10): YCbCr dark-circle correction neutralizes bluish/purple vascular cast
-        // (allowing B reduction via bounded Cb/Cr transfer <= 0.04) while keeping Y strictly non-darkening.
+        // v3.9.4/v3.9.8 (makeup-10): YCbCr dark-circle correction neutralizes bluish/purple vascular cast
+        // (expanding Cb/Cr clamp up to 0.065 when coolCast > 0) while keeping Y strictly non-darkening.
         float coolCast = clamp(((c.b - cheekRef.b) - (c.r - cheekRef.r)) * 1.8f, 0.0f, 0.16f);
         float liftMask = clamp((deficit + coolCast * 0.55f) * 3.8f, 0.0f, 0.78f);
         float cbBase = (c.b - yBase) * 0.564f;
@@ -390,8 +400,10 @@ fragment float4 fs_retouch_skin(RetouchOut in [[stage_in]],
         float cbRef = (cheekRef.b - yRef) * 0.564f;
         float crRef = (cheekRef.r - yRef) * 0.713f;
         float yT = max(yBase, mix(yBase, yRef, liftMask));
-        float cbT = cbBase + clamp((cbRef - cbBase) * (0.8f * liftMask), -0.04f, 0.04f);
-        float crT = crBase + clamp((crRef - crBase) * (0.8f * liftMask), -0.04f, 0.04f);
+        float chromaLim = mix(0.04f, 0.065f, smoothstep(0.02f, 0.10f, coolCast));
+        float chromaMix = clamp(0.80f * liftMask + coolCast * 2.2f, 0.0f, 0.92f);
+        float cbT = cbBase + clamp((cbRef - cbBase) * chromaMix, -chromaLim, chromaLim);
+        float crT = crBase + clamp((crRef - crBase) * chromaMix, -chromaLim, chromaLim);
         float3 yccRgb = float3(yT + 1.402f * crT, yT - 0.344136f * cbT - 0.714136f * crT, yT + 1.772f * cbT);
         target = clamp(yccRgb, 0.0f, 1.0f);
     } else {
@@ -469,18 +481,28 @@ fragment float4 fs_makeup_layer(MakeupOut in [[stage_in]],
     float vis = clamp(tex2.sample(kLinearClamp, toMtlUv(suv)).a * 1.04f - 0.02f, 0.0f, 1.0f);
     alpha *= vis;
     if (alpha <= 0.001f) discard_fragment();
+    // v3.9.8 (makeup-7): Smoothly attenuate far-cheek blush/contour/highlight on steep head yaw
+    float absYaw = abs(uMode.w);
+    if (absYaw > 0.30f) {
+        float farU = (in.makeupUv.x - 0.5f) * sign(uMode.w);
+        float yawFade = 1.0f - smoothstep(0.32f, 0.68f, absYaw) * smoothstep(0.06f, 0.28f, farU) * 0.80f;
+        alpha *= yawFade;
+        if (alpha <= 0.001f) discard_fragment();
+    }
     float3 base = tex0.sample(kLinearClamp, toMtlUv(suv)).rgb;
     float baseY = luma601(base);
     if (uMode.z > 1.5f) {
-        float darkGate = smoothstep(0.28f, 0.52f, baseY);
-        float relRB = (base.r - base.b) / max(baseY, 0.10f);
-        float relRG = (base.r - base.g) / max(baseY, 0.10f);
+        float darkGate = smoothstep(0.14f, 0.34f, baseY);
+        float relRB = (base.r - base.b) / max(baseY, 0.08f);
+        float relRG = (base.r - base.g) / max(baseY, 0.08f);
         float skinGate = smoothstep(0.065f, 0.165f, relRB) * smoothstep(0.015f, 0.075f, relRG);
         alpha *= darkGate * skinGate;
         if (alpha <= 0.001f) discard_fragment();
     } else if (uMode.z > 0.5f) {
-        float darkGate = smoothstep(0.14f, 0.30f, baseY);
-        float skinGate = smoothstep(0.025f, 0.095f, base.r - base.b) * smoothstep(0.015f, 0.065f, base.r - base.g);
+        float darkGate = smoothstep(0.08f, 0.22f, baseY);
+        float relRB = (base.r - base.b) / max(baseY, 0.08f);
+        float relRG = (base.r - base.g) / max(baseY, 0.08f);
+        float skinGate = smoothstep(0.06f, 0.18f, relRB) * smoothstep(0.025f, 0.095f, relRG);
         alpha *= darkGate * skinGate;
         if (alpha <= 0.001f) discard_fragment();
     }
@@ -493,7 +515,13 @@ fragment float4 fs_makeup_layer(MakeupOut in [[stage_in]],
         float3 mult = base * mix(float3(1.0f), pigment, uMode.z > 0.5f ? 0.78f : 0.92f);
         result = uMode.z > 0.5f ? mix(mult, softLightBlend(base, pigment), 0.45f) : mult;
     } else {
-        result = 1.0f - (1.0f - base) * (1.0f - pigment * 0.58f);
+        // v3.9.8 (makeup-4/v4): Guard brow-bone highlight over dark brow hairs & adapt highlight ceiling on deep skin
+        if (uMode.y < 0.5f) {
+            alpha *= smoothstep(0.12f, 0.28f, baseY);
+            if (alpha <= 0.001f) discard_fragment();
+        }
+        float hiScale = mix(0.32f, 0.58f, smoothstep(0.18f, 0.52f, baseY));
+        result = 1.0f - (1.0f - base) * (1.0f - pigment * hiScale);
     }
     if (uPore.x > 0.0f && uPore.y > 0.0f && (uPore.z > 0.0f || uPore.w > 0.0f)) {
         float2 st = uPore.xy * 1.5f;
@@ -544,15 +572,15 @@ fragment float4 fs_makeup_lip(MakeupOut in [[stage_in]],
     }
     float3 base = tex0.sample(kLinearClamp, toMtlUv(uv)).rgb;
     float baseY = luma601(base);
-    float darkGate = smoothstep(0.125f, 0.20f, baseY);
+    float darkGate = smoothstep(0.115f, 0.19f, baseY);
     float redExcess = base.r - max(base.g, base.b);
     float teethRedLo = mix(0.025f, 0.055f, mouthOpen);
     float teethRedHi = mix(0.095f, 0.130f, mouthOpen);
     float teethLike = smoothstep(0.42f, 0.66f, baseY) * (1.0f - smoothstep(teethRedLo, teethRedHi, redExcess));
     float teethGate = 1.0f - teethLike;
-    float lipHue = (base.r - base.g) - 0.75f * max(base.g - base.b, 0.0f);
+    float relLipHue = ((base.r - base.g) - 0.75f * max(base.g - base.b, 0.0f)) / max(baseY, 0.20f);
     float rimZone = 1.0f - smoothstep(0.35f, 0.92f, feather);
-    float skinRimGate = mix(1.0f, smoothstep(0.045f, 0.155f, lipHue), rimZone * 0.92f);
+    float skinRimGate = mix(1.0f, smoothstep(0.08f, 0.26f, relLipHue), rimZone * 0.92f);
     float effFeather = feather * darkGate * teethGate * skinRimGate * vis * openCavityGate;
     float alpha = clamp(effFeather * uLipColor.a, 0.0f, 0.90f);
     if (alpha <= 0.001f) discard_fragment();
@@ -590,11 +618,13 @@ fragment float4 fs_makeup_lip(MakeupOut in [[stage_in]],
     if (isGlossy > 0.5f) {
         float lumaDrive = smoothstep(0.20f, 0.54f, baseY);
         float yawShift = clamp(uLipStyle.w * 0.18f, -0.14f, 0.14f);
-        float centerBelly = 1.0f - smoothstep(0.015f, 0.090f, abs(in.makeupUv.x - (0.5f + yawShift)));
+        float pitchShift = clamp(uni.u[5].x, -0.50f, 0.50f) * 0.022f;
+        float yawFront = 1.0f - 0.30f * clamp(abs(uLipStyle.w), 0.0f, 1.0f);
+        float centerBelly = (1.0f - smoothstep(0.015f, 0.090f, abs(in.makeupUv.x - (0.5f + yawShift)))) * yawFront;
         float fresnelRim = clamp(abs(uLipStyle.w) * 0.22f, 0.0f, 0.14f) * smoothstep(0.03f, 0.14f, abs(in.makeupUv.x - 0.5f));
         float ridgeMask = clamp(0.88f + lipDetail * 5.2f, 0.20f, 1.45f);
-        float dyLo = (in.makeupUv.y - 0.714f) * 145.0f;
-        float dyHi = (in.makeupUv.y - 0.673f) * 165.0f;
+        float dyLo = (in.makeupUv.y - (0.714f + pitchShift)) * 145.0f;
+        float dyHi = (in.makeupUv.y - (0.673f + pitchShift * 0.70f)) * 165.0f;
         float lowerBand = exp(-(dyLo * dyLo));
         float upperBand = exp(-(dyHi * dyHi)) * 0.44f;
         float microGlint = smoothstep(0.014f, 0.048f, lipDetail) * centerBelly * 0.26f;
@@ -669,7 +699,7 @@ fragment float4 fs_body_warp(QuadOut in [[stage_in]],
         float torso = b.x;
         float width = b.y;
         if (legs > 0.0f && t > 0.0f) {
-            float legKeep = 1.0f - smoothstep(1.30f * width, 3.50f * width, abs(s));
+            float legKeep = 1.0f - smoothstep(1.35f * width, 3.80f * width, abs(s));
             float effL = legs * legKeep;
             float k = effL / (1.0f + effL);
             float cLeg = max(0.15f * torso, 0.001f);
@@ -682,7 +712,7 @@ fragment float4 fs_body_warp(QuadOut in [[stage_in]],
                 float span = max(band * (1.0f + c.y), 0.001f);
                 float rn = clamp(u / span, 0.0f, 1.0f);
                 float lifted = u - c.y * band * (rn * rn * (3.0f - 2.0f * rn));
-                float keep = 1.0f - smoothstep(1.2f * width, 2.2f * width, abs(s));
+                float keep = 1.0f - smoothstep(1.20f * width, 2.80f * width, abs(s));
                 t = -torso - mix(u, lifted, keep);
             }
         }
@@ -786,8 +816,21 @@ fragment float4 fs_composite_pro(QuadOut in [[stage_in]],
     }
     float4 sem = tex2.sample(kLinearClamp, toMtlUv(uv));
     float nonHair = clamp(sem.a * 1.04f - 0.02f, 0.0f, 1.0f);
+    // v3.9.6/v3.9.7/v3.9.8 (skin-m3/skin-m5/tone-m3/tone-m5/tone-k2/Task 2.2): Evaluate portrait prior before polygon
+    // decode so dual-face pre-weighted mode (uFrame.w >= 7.5f) can recover unscaled rawPoly per face with zero seam.
+    float bodyPriorScale = clamp(1.0f - uEye1.y, 0.0f, 1.0f);
+    float portraitPrior = evalPortraitPrior(uv, uFrame.z, uOval, float2(uEye0.w, uEye1.w), bodyPriorScale);
+    if (uEye1.z > 0.5f) {
+        portraitPrior = max(portraitPrior, evalPortraitPrior(uv, uFrame.z, uEyeMask0, uEyeMask1.xy, uEyeMask1.z));
+    }
     float faceM = 0.0f, rawPoly = 0.0f, exclM = 0.0f, hiM = 0.0f, pres = 0.0f;
-    if (uFrame.w >= 3.5f) {
+    if (uFrame.w >= 7.5f) {
+        pres = clamp(uFrame.w - 8.0f, 0.0f, 1.0f);
+        faceM = sem.r;
+        rawPoly = max(faceM, clamp(sem.r / max(portraitPrior, 0.005f), 0.0f, 1.0f));
+        exclM = sem.g;
+        hiM = sem.b;
+    } else if (uFrame.w >= 3.5f) {
         pres = clamp(uFrame.w - 4.0f, 0.0f, 1.0f);
         float polyActive = smoothstep(0.0f, 0.02f, pres);
         faceM = sem.r * pres;
@@ -821,12 +864,6 @@ fragment float4 fs_composite_pro(QuadOut in [[stage_in]],
     // (nonHair ~ 0) are never re-whitened as skin (v3.9.5 skin-n3).
     float hairSkinGuard = faceM * smoothstep(0.22f, 0.36f, yFine) * warmPoly;
     float effNonHair = max(nonHair, hairSkinGuard * smoothstep(0.05f, 0.35f, nonHair));
-    // v3.9.6/v3.9.7 (skin-m3/skin-m5/tone-m3/tone-m5/tone-k2): Secondary/ghost portrait prior gated by explicit uEye1.z > 0.5.
-    float bodyPriorScale = clamp(1.0f - uEye1.y, 0.0f, 1.0f);
-    float portraitPrior = evalPortraitPrior(uv, uFrame.z, uOval, float2(uEye0.w, uEye1.w), bodyPriorScale);
-    if (uEye1.z > 0.5f) {
-        portraitPrior = max(portraitPrior, evalPortraitPrior(uv, uFrame.z, uEyeMask0, uEyeMask1.xy, uEyeMask1.z));
-    }
     float skin = clamp(faceM * polyGate + (1.0f - rawPoly) * bodyGate * portraitPrior * (1.0f - 0.70f * exclM), 0.0f, 1.0f) * effNonHair;
     float3 guided = clamp(original.rgb * guidedA + guidedB, 0.0f, 1.0f);
     float yOrig = luma709(original.rgb);
@@ -837,7 +874,10 @@ fragment float4 fs_composite_pro(QuadOut in [[stage_in]],
     float micro = luma709(original.rgb - fineLow);
     float3 color = original.rgb;
     if (uParams.y > 0.0f) {
-        float hairStrand = smoothstep(0.022f, 0.065f, luma709(wideLow) - yOrig) * (1.0f - smoothstep(0.18f, 0.34f, yOrig));
+        float lowLightT = clamp(uWbRow2.w, 0.0f, 1.0f);
+        float hairLo = mix(0.022f, 0.015f, lowLightT);
+        float hairHi = mix(0.065f, 0.046f, lowLightT);
+        float hairStrand = smoothstep(hairLo, hairHi, luma709(wideLow) - yOrig) * (1.0f - smoothstep(0.18f, 0.34f, yOrig));
         float bleedGuard = (1.0f - (1.0f - smoothstep(0.10f, 0.18f, yFine)) *
             smoothstep(0.045f, 0.105f, luma709(guided) - yFine)) * (1.0f - 0.82f * hairStrand);
         float loLine = 0.025f + 2.5f * (core - 0.005f);
@@ -878,12 +918,11 @@ fragment float4 fs_composite_pro(QuadOut in [[stage_in]],
         float3 dEdge = preLifted - guided;
         float rEdge = sqrt(0.24f * dEdge.r * dEdge.r + 0.58f * dEdge.g * dEdge.g + 0.18f * dEdge.b * dEdge.b) * 1.73205f / 0.36f;
         float rEdge2 = rEdge * rEdge;
-        // v3.9.6 (skin-m4/skin-m7): Pure lightLuma lowLightT in uWbRow2.w (decoupled from bitrate pressure)
-        // and lineScore-masked kSpot (0.050..0.090) preserve fine light hairs & pores while removing blackheads.
-        float lowLightT = clamp(uWbRow2.w, 0.0f, 1.0f);
-        float stage1 = clamp(uParams.y / mix(0.85f, 0.60f, lowLightT), 0.0f, 1.0f);
+        // v3.9.6/v3.9.8 (skin-1/skin-2/skin-m4/m7): Softened lowLightT denominator (0.85..0.72) & higher mid-high
+        // detail retention prevent dark-light waxiness while preserving fine hair strands and micro-pores.
+        float stage1 = clamp(uParams.y / mix(0.85f, 0.72f, lowLightT), 0.0f, 1.0f);
         float smoothCover = stage1 * (0.80f + 0.20f * stage1);
-        float detailKeep = 1.0f - 0.55f * smoothstep(0.60f, 1.0f, uParams.y);
+        float detailKeep = 1.0f - 0.44f * smoothstep(0.60f, 1.0f, uParams.y);
         float invEdge = 1.0f / (1.0f + rEdge2 * rEdge2);
         float kBase = smoothCover * 0.96f * skinGateSmooth * featureKeep * fineDark * invEdge;
         float kSpot = smoothstep(0.050f, 0.090f, spotDelta) * (1.0f - smoothstep(0.145f, 0.240f, spotDelta)) *
@@ -970,7 +1009,8 @@ fragment float4 fs_composite_pro(QuadOut in [[stage_in]],
         }
         color *= y2 / y1;
         if (uTone.x > 0.0f) {
-            float coolW = clamp(uTone.x * w, 0.0f, 1.0f) * mix(0.32f, 1.0f, smoothstep(0.18f, 0.42f, y2));
+            // v3.9.8 (tone-7): Deep-skin porcelain washout guard (0 floor below y2=0.24) lifts dark skin warmly without grey cast.
+            float coolW = clamp(uTone.x * w, 0.0f, 1.0f) * smoothstep(0.24f, 0.58f, y2);
             float3 kPorcelain = float3(1.0f, 0.94f, 0.90f) / luma709(float3(1.0f, 0.94f, 0.90f));
             float3 ivory = min(y2 * kPorcelain, float3(1.0f));
             color = mix(color, ivory, 0.32f * coolW);
@@ -1006,7 +1046,9 @@ fragment float4 fs_composite_pro(QuadOut in [[stage_in]],
         color.g = clamp(color.g + warmNudge * 0.22f, 0.0f, 1.0f);
         color = fitGamut(color, luma709(color));
     }
-    color = mix(float3(luma709(color)), color, uDetails.z);
+    float ySat = luma709(color);
+    color = mix(float3(ySat), color, uDetails.z);
+    if (uDetails.z > 1.0f) { color = fitGamut(color, ySat); }
     color = mix(color, clamp(gradePro(color, style), 0.0f, 1.0f), uDetails.w);
     color = clamp(color, 0.0f, 1.0f);
     if (uGrade.x > 0.0f) {
@@ -1027,11 +1069,10 @@ fragment float4 fs_composite_pro(QuadOut in [[stage_in]],
         float2 p = fmod(floor(uv * grid) + float2(grainPhase * 37.0f, grainPhase * 73.0f), 256.0f);
         float h = fract(sin(dot(p, float2(12.9898f, 78.233f))) * 43758.5453f);
         float s = clamp(fusedGrain, 0.0f, 0.50f);
-        float grainExp = mix(1.0f, 0.72f + 0.28f * h, s);
-        float3 lifted = pow(max(color, float3(0.0001f)), float3(grainExp));
         float yg = luma601(color);
-        float midW = smoothstep(0.04f, 0.20f, yg) * (1.0f - 0.55f * smoothstep(0.82f, 0.98f, yg));
-        color = max(color, mix(color, lifted, s * 0.65f * midW));
+        float midW = smoothstep(0.05f, 0.22f, yg) * (1.0f - smoothstep(0.78f, 0.96f, yg));
+        // v3.9.8 (tone-6): Zero-mean organic film grain preserves midtone exposure without grey washout.
+        color = clamp(color + float3((h - 0.5f) * s * 0.24f * midW), 0.0f, 1.0f);
     }
     return float4(color, original.a);
 }
@@ -1118,24 +1159,32 @@ fragment float4 fs_hair_alpha(SemanticOut in [[stage_in]],
                               texture2d<float> tex1 [[texture(1)]],
                               constant Uniforms& uni [[buffer(1)]]) {
     float nonHair = 1.0f;
+    float inFace = 0.0f;
+    float beardShield = 0.0f;
+    bool hasFace = (uni.u[3].w > 0.5f && uni.u[3].w < 2.5f);
+    bool blurOnlyGuard = (uni.u[3].w > 1.5f);
+    if (hasFace) {
+        float asp = max(uni.u[3].z, 0.0001f);
+        float2 df = float2(in.dst.x - uni.u[2].x, (in.dst.y - uni.u[2].y) / asp);
+        float fa = clamp(dot(df, uni.u[3].xy) / max(uni.u[2].z, 0.0001f), -4.0f, 4.0f);
+        float fb = clamp(dot(df, float2(-uni.u[3].y, uni.u[3].x)) / max(uni.u[2].w, 0.0001f), -4.0f, 4.0f);
+        inFace = 1.0f - smoothstep(0.50f, 1.0f, fa * fa + fb * fb);
+        beardShield = (1.0f - smoothstep(0.62f, 0.90f, abs(fa))) *
+                      (1.0f - smoothstep(0.05f, 0.34f, fb));
+    }
     if (uni.u[0].w > 0.001f) {
         float2 muv = float2(uni.u[0].x * in.src.x + uni.u[0].y * in.src.y + uni.u[0].z,
                             uni.u[1].x * in.src.x + uni.u[1].y * in.src.y + uni.u[1].z);
         float inBounds = step(0.0f, muv.x) * step(muv.x, 1.0f) * step(0.0f, muv.y) * step(muv.y, 1.0f);
         float hair = tex0.sample(kLinearClamp, toMtlUv(muv)).r * inBounds;
-        float inFace = 0.0f;
-        float beardShield = 0.0f;
-        if (uni.u[3].w > 0.5f) {
-            float asp = max(uni.u[3].z, 0.0001f);
-            float2 df = float2(in.dst.x - uni.u[2].x, (in.dst.y - uni.u[2].y) / asp);
-            float fa = clamp(dot(df, uni.u[3].xy) / max(uni.u[2].z, 0.0001f), -4.0f, 4.0f);
-            float fb = clamp(dot(df, float2(-uni.u[3].y, uni.u[3].x)) / max(uni.u[2].w, 0.0001f), -4.0f, 4.0f);
-            inFace = 1.0f - smoothstep(0.50f, 1.0f, fa * fa + fb * fb);
-            beardShield = (1.0f - smoothstep(0.62f, 0.90f, abs(fa))) *
-                          (1.0f - smoothstep(0.05f, 0.34f, fb));
+        float h = 0.0f;
+        if (blurOnlyGuard) {
+            // v3.9.8 (skin-d2): Protect high-confidence hair outside face while keeping forehead 100% hole-free.
+            h = smoothstep(0.72f, 0.90f, hair) * (1.0f - inFace) * (1.0f - beardShield);
+        } else {
+            float bias = 0.15f * inFace;
+            h = smoothstep(0.35f + bias, 0.65f + bias, hair) * (1.0f - beardShield);
         }
-        float bias = 0.15f * inFace;
-        float h = smoothstep(0.35f + bias, 0.65f + bias, hair) * (1.0f - beardShield);
         nonHair = clamp(1.0f - uni.u[0].w * h, 0.0f, 1.0f);
     }
     if (uni.u[1].w > 0.001f) {
@@ -1146,6 +1195,11 @@ fragment float4 fs_hair_alpha(SemanticOut in [[stage_in]],
         float occIn = step(0.0f, ouv.x) * step(ouv.x, 1.0f) * step(0.0f, ouv.y) * step(ouv.y, 1.0f);
         float occ = mix(1.0f, tex1.sample(kLinearClamp, toMtlUv(ouv)).r, occIn);
         nonHair *= mix(1.0f, smoothstep(0.25f, 0.70f, occ), clamp(uni.u[1].w, 0.0f, 1.0f));
+    } else if (uni.u[5].w > 0.001f) {
+        // v3.9.8 (skin-5/tone-v1): Constrain outside-face alpha by 6-class/portrait person probability.
+        float personProb = tex1.sample(kLinearClamp, toMtlUv(in.dst)).r;
+        float personKeep = max(inFace, smoothstep(0.12f, 0.45f, personProb));
+        nonHair *= mix(1.0f, personKeep, clamp(uni.u[5].w, 0.0f, 1.0f));
     }
     return float4(0.0f, 0.0f, 0.0f, nonHair);
 }
@@ -1281,8 +1335,9 @@ fragment float4 fs_matte_refine(QuadOut in [[stage_in]],
         float3 d3 = abs(cRgb3 - pRgb3);
         float rgbDiff = max(max(dC.r, max(dC.g, dC.b)),
                         0.75f * max(max(d0.r, max(d0.g, d0.b)), max(d3.r, max(d3.g, d3.b))));
-        float effRgbDiff = max(rgbDiff - 0.36f * spatialGrad, 0.0f);
-        float shrinkClear = max((pMask - guidedMask) - 0.48f, 0.0f) * 0.12f;
+        // v3.9.8 (seg-9): Symmetric edge motion release (both fast arm expansion and retreat) & lighter spatialGrad clamp.
+        float effRgbDiff = max(rgbDiff - 0.26f * spatialGrad, 0.0f);
+        float shrinkClear = max(abs(pMask - guidedMask) - 0.42f, 0.0f) * 0.16f;
         float motion = max(effRgbDiff, shrinkClear);
         float lowContrastRelease = smoothstep(0.35f, 0.70f, abs(guidedMask - pMask)) * smoothstep(0.008f, 0.025f, rgbDiff);
         float keep = uni.u[0].z * (1.0f - smoothstep(uni.u[1].y, uni.u[1].z, motion)) * (1.0f - lowContrastRelease);
@@ -1330,11 +1385,49 @@ fragment float4 fs_blemish_heal(QuadOut in [[stage_in]],
     float redR = ringAvg.r - 0.5f * (ringAvg.g + ringAvg.b);
     float redExcess = max(redC - redR, 0.0f);
 
+    // v3.9.8 (skin-6): Anisotropic line/stubble guard + dual-scale 10.5px outer ring for larger acne marks.
+    float pH = max(0.5f * (luma709(s0) + luma709(s1)) - yC, 0.0f);
+    float pV = max(0.5f * (luma709(s2) + luma709(s3)) - yC, 0.0f);
+    float pD1 = max(0.5f * (luma709(s4) + luma709(s7)) - yC, 0.0f);
+    float pD2 = max(0.5f * (luma709(s5) + luma709(s6)) - yC, 0.0f);
+    float minAxis = min(min(pH, pV), min(pD1, pD2));
+    float maxAxis = max(max(pH, pV), max(pD1, pD2));
+    float anisoGuard = mix(1.0f, smoothstep(0.05f, 0.35f, minAxis / max(maxAxis, 0.005f)),
+                           smoothstep(0.025f, 0.070f, darkDeficit));
+
     float uniformRing = 1.0f - smoothstep(0.055f, 0.145f, spread);
-    float spot = max(smoothstep(0.032f, 0.110f, darkDeficit), smoothstep(0.028f, 0.095f, redExcess)) * uniformRing;
+    float spot1 = max(smoothstep(0.032f, 0.110f, darkDeficit), smoothstep(0.028f, 0.095f, redExcess)) *
+                  uniformRing * anisoGuard;
+
+    float2 r2 = uni.u[0].xy * 10.5f;
+    float3 o0 = tex0.sample(kLinearClamp, toMtlUv(clamp(uv + float2( r2.x, 0.0f), 0.0f, 1.0f))).rgb;
+    float3 o1 = tex0.sample(kLinearClamp, toMtlUv(clamp(uv + float2(-r2.x, 0.0f), 0.0f, 1.0f))).rgb;
+    float3 o2 = tex0.sample(kLinearClamp, toMtlUv(clamp(uv + float2(0.0f,  r2.y), 0.0f, 1.0f))).rgb;
+    float3 o3 = tex0.sample(kLinearClamp, toMtlUv(clamp(uv + float2(0.0f, -r2.y), 0.0f, 1.0f))).rgb;
+    float3 ringAvg2 = (o0 + o1 + o2 + o3) * 0.25f;
+    float3 od0 = o0 - ringAvg2; float3 od1 = o1 - ringAvg2;
+    float3 od2 = o2 - ringAvg2; float3 od3 = o3 - ringAvg2;
+    float spread2 = 0.25f * (
+        sqrt(0.24f * od0.r * od0.r + 0.58f * od0.g * od0.g + 0.18f * od0.b * od0.b) +
+        sqrt(0.24f * od1.r * od1.r + 0.58f * od1.g * od1.g + 0.18f * od1.b * od1.b) +
+        sqrt(0.24f * od2.r * od2.r + 0.58f * od2.g * od2.g + 0.18f * od2.b * od2.b) +
+        sqrt(0.24f * od3.r * od3.r + 0.58f * od3.g * od3.g + 0.18f * od3.b * od3.b)
+    ) * 1.73205f;
+    float darkDef2 = max(luma709(ringAvg2) - yC, 0.0f);
+    float redEx2 = max(redC - (ringAvg2.r - 0.5f * (ringAvg2.g + ringAvg2.b)), 0.0f);
+    float oH = max(0.5f * (luma709(o0) + luma709(o1)) - yC, 0.0f);
+    float oV = max(0.5f * (luma709(o2) + luma709(o3)) - yC, 0.0f);
+    float aniso2 = mix(1.0f, smoothstep(0.08f, 0.40f, min(oH, oV) / max(max(oH, oV), 0.005f)),
+                       smoothstep(0.025f, 0.070f, darkDef2));
+    float spot2 = max(smoothstep(0.036f, 0.120f, darkDef2), smoothstep(0.032f, 0.105f, redEx2)) *
+                  (1.0f - smoothstep(0.055f, 0.140f, spread2)) * aniso2;
+
+    float spot = max(spot1, spot2);
+    float outerW = smoothstep(0.05f, 0.35f, spot2 - spot1 * 0.65f);
+    float3 healTarget = mix(ringAvg, ringAvg2, outerW);
     float notBlack = smoothstep(0.08f, 0.18f, yC);
     float healAlpha = clamp(spot * notBlack * skinMask * uni.u[0].z * 0.92f, 0.0f, 0.90f);
-    return float4(mix(orig.rgb, ringAvg, healAlpha), orig.a);
+    return float4(mix(orig.rgb, healTarget, healAlpha), orig.a);
 }
 
 fragment float4 fs_ai_residual_blend(QuadOut in [[stage_in]],
@@ -1669,11 +1762,10 @@ fragment float4 fs_post_atmosphere(QuadOut in [[stage_in]],
         float2 p = fmod(floor(in.uv * grid) + float2(uni.u[0].z * 37.0f, uni.u[0].z * 73.0f), 256.0f);
         float h = fract(sin(dot(p, float2(12.9898f, 78.233f))) * 43758.5453f);
         float s = clamp(uni.u[0].y, 0.0f, 0.50f);
-        float grainExp = mix(1.0f, 0.72f + 0.28f * h, s);
-        float3 lifted = pow(max(c, float3(0.0001f)), float3(grainExp));
         float y = luma601(c);
-        float midW = smoothstep(0.04f, 0.20f, y) * (1.0f - 0.55f * smoothstep(0.82f, 0.98f, y));
-        c = max(c, mix(c, lifted, s * 0.65f * midW));
+        float midW = smoothstep(0.05f, 0.22f, y) * (1.0f - smoothstep(0.78f, 0.96f, y));
+        // v3.9.8 (tone-6): Zero-mean organic film grain preserves midtone exposure without grey washout.
+        c = clamp(c + float3((h - 0.5f) * s * 0.24f * midW), 0.0f, 1.0f);
     }
     return float4(clamp(c, 0.0f, 1.0f), src.a);
 }

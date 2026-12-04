@@ -1807,18 +1807,13 @@ void testV3613HairCoverageGhostFreeEmaAndAffineMargin() {
 }
 
 void testV3615DouyinAmbientSceneLiftCurve() {
-    // Non-finite (unmeasured) stays 0.0
-    EXPECT_NEAR(BeautyQualityTuning::ambientSceneLift(std::numeric_limits<float>::quiet_NaN()), 0.0f, 1e-6f);
-    // v3.9.4 (A1/tone-1): Strictly capped to <= 0.18 in genuine darkness (L < 0.30);
-    // normal AE-normalized indoor room (0.42) and sunny daylight (0.78) receive 0.0 lift.
-    const float veryDark = BeautyQualityTuning::ambientSceneLift(0.10f);
-    const float dim = BeautyQualityTuning::ambientSceneLift(0.18f);
-    const float indoor = BeautyQualityTuning::ambientSceneLift(0.42f);
-    const float sunny = BeautyQualityTuning::ambientSceneLift(0.78f);
-    EXPECT_NEAR(veryDark, 0.18f, 1e-5f);
-    EXPECT_TRUE(dim > 0.05f && dim < veryDark);
-    EXPECT_NEAR(indoor, 0.0f, 1e-5f);
-    EXPECT_NEAR(sunny, 0.0f, 1e-5f);
+    // v3.9.8 (tone-n4): Auto ambientSceneLift retired to prevent washing out real AE room backgrounds;
+    // verify seg-8 dedicated tighter background-blur hair freshness window (240..420ms vs 420..650ms hair dye).
+    const float bgStale = HairMaskTuning::fresh(
+        450.0f, HairMaskTuning::kBgBlurFreshFullMs, static_cast<float>(HairMaskTuning::kBgBlurFreshMs));
+    const float dyeAlive = HairMaskTuning::fresh(450.0f);
+    EXPECT_NEAR(bgStale, 0.0f, 1e-5f);
+    EXPECT_TRUE(dyeAlive > 0.85f);
 }
 
 void testV370TwoStageSmoothIndoorDenoiseMouthGateAndProfileGuard() {
@@ -2909,6 +2904,241 @@ void testV397AuditFixesMath() {
     }
 }
 
+void testV398Wave3AlgorithmFixesMath() {
+    constexpr float kAspect = 9.0f / 16.0f;
+
+    // 1. makeup-1: FaceOcclusionSolver detects bright neutral white cup, grey phone, and outer-cheek occluder
+    //    while still keeping dark nostril shadow and dark jawline beard visible (>= 240)!
+    {
+        const int w = 128, h = 128;
+        std::vector<uint8_t> rgba(w * h * 4, 255);
+        CropRect bounds{0.15f, 0.15f, 0.70f, 0.70f};
+        for (int y = 0; y < h; ++y) {
+            const float relY = ((static_cast<float>(y) + 0.5f) / h - bounds.top) / bounds.height;
+            for (int x = 0; x < w; ++x) {
+                const float relX = ((static_cast<float>(x) + 0.5f) / w - bounds.left) / bounds.width;
+                const int off = (y * w + x) * 4;
+                if (relX >= 0.58f && relX <= 0.84f && relY >= 0.50f && relY <= 0.74f) {
+                    // White coffee mug (neutral bright chroma)
+                    rgba[off] = 242; rgba[off + 1] = 242; rgba[off + 2] = 240;
+                } else if (relX >= 0.16f && relX <= 0.36f && relY >= 0.50f && relY <= 0.74f) {
+                    // Cool grey smartphone
+                    rgba[off] = 128; rgba[off + 1] = 130; rgba[off + 2] = 135;
+                } else if (relX >= 0.90f && relX <= 1.00f && relY >= 0.44f && relY <= 0.62f) {
+                    // Outer-cheek cyan sleeve/hand right at jaw boundary
+                    rgba[off] = 20; rgba[off + 1] = 145; rgba[off + 2] = 185;
+                } else if (relX >= 0.42f && relX <= 0.58f && relY >= 0.52f && relY <= 0.62f) {
+                    // Dark nostril shadow -> must remain visible
+                    rgba[off] = 34; rgba[off + 1] = 28; rgba[off + 2] = 26;
+                } else if (relX >= 0.30f && relX <= 0.70f && relY >= 0.85f && relY <= 0.96f) {
+                    // Dark beard -> must remain visible
+                    rgba[off] = 30; rgba[off + 1] = 27; rgba[off + 2] = 26;
+                } else {
+                    rgba[off] = 185; rgba[off + 1] = 148; rgba[off + 2] = 128;
+                }
+            }
+        }
+        FaceOcclusionSolver occ;
+        std::array<uint8_t, FaceOcclusionSolver::kMaskPixels> mask{};
+        occ.compute(rgba.data(), w, h, &bounds, mask.data());
+        auto sampleAt = [&](float rx, float ry) -> int {
+            const int mx = std::clamp(static_cast<int>((bounds.left + rx * bounds.width) * 64.0f), 0, 63);
+            const int my = std::clamp(static_cast<int>((bounds.top + ry * bounds.height) * 64.0f), 0, 63);
+            return mask[my * 64 + mx];
+        };
+        EXPECT_TRUE(sampleAt(0.71f, 0.62f) <= 110);  // white mug occluded
+        EXPECT_TRUE(sampleAt(0.26f, 0.62f) <= 110);  // grey phone occluded
+        EXPECT_TRUE(sampleAt(0.95f, 0.52f) <= 120);  // outer cheek edge occluded
+        EXPECT_TRUE(sampleAt(0.50f, 0.57f) >= 240);  // dark nostril visible
+        EXPECT_TRUE(sampleAt(0.50f, 0.90f) >= 240);  // dark beard visible
+    }
+
+    // 2. makeup-13: FaceRelightSolver subtracts frontal canonical baseline mean so head yaw doesn't pump front cheek brighter
+    {
+        FaceRelightSolver solver;
+        HeadPose3D pose0{};
+        pose0.valid = true;
+        pose0.rot = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        const float yaw = 38.0f * 0.0174532925f;
+        const float cy = std::cos(yaw), sy = std::sin(yaw);
+        HeadPose3D poseYaw{};
+        poseYaw.valid = true;
+        poseYaw.yawRad = yaw;
+        poseYaw.rot = {cy, 0, sy, 0, 1, 0, -sy, 0, cy};
+        std::array<float, FaceMeshTopology::kFaceVertexCount> r0{}, rYaw{};
+        solver.computeVertexRelight(pose0, RelightStyle::kButterfly, 1.0f, r0.data(), false);
+        solver.computeVertexRelight(poseYaw, RelightStyle::kButterfly, 1.0f, rYaw.data(), false);
+        // On Butterfly (symmetric frontal key), center forehead/nose (lm 1, 4, 9, 10) has nWorld.z < nLocal.z on yaw
+        // so it must NOT artificially jump brighter when turning the head!
+        const float center0 = 0.25f * (r0[1] + r0[4] + r0[9] + r0[10]);
+        const float centerYaw = 0.25f * (rYaw[1] + rYaw[4] + rYaw[9] + rYaw[10]);
+        EXPECT_TRUE(centerYaw <= center0 + 0.015f);
+    }
+
+    // 3. makeup-11: Nasolabial fold weights cover upper alar-nasal crease near (u=0.405, v=0.530)
+    {
+        const auto& fw = FaceRetouchSubMesh::staticFoldWeights();
+        const auto& uv = FaceMeshTopology::kCanonicalUv;
+        float maxUpperAlarW = 0.0f;
+        for (int i = 0; i < FaceMeshTopology::kFaceVertexCount; ++i) {
+            const float u = uv[i * 2], v = uv[i * 2 + 1];
+            if (u >= 0.385f && u <= 0.425f && v >= 0.515f && v <= 0.542f) {
+                maxUpperAlarW = std::max(maxUpperAlarW, fw[i]);
+            }
+        }
+        EXPECT_TRUE(maxUpperAlarW >= 0.25f);
+    }
+
+    // 4. shape-6: Buffer ring outer shear on strong faceSlim=1.0 stays smooth without sharp background corner kink
+    {
+        std::array<float, FaceMeshFrame::kCoordCount> lm{};
+        makeCanonicalFace(kAspect, 0.50f, 0.50f, 0.40f, 0.0f, 0.0f, 0.0f, lm);
+        float m[FaceMeshFrame::kMetaSize]{};
+        EXPECT_TRUE(FaceMeshFrame::fillMeta(lm.data(), FaceMeshFrame::kCoordCount, kAspect, m));
+        FaceMeshDeformer def;
+        FaceMeshDeformer::Params p{};
+        p.faceSlim = 1.0f;
+        EXPECT_TRUE(def.deform(lm.data(), kAspect, m[2], m[3], m[4], m[5],
+                               m[7], m[8], m[9], 1.0f, 1.0f, 1.0f, p));
+        const float* vd = def.vertexData();
+        const auto& idx = FaceMeshTopology::kFullIndices;
+        float maxBufShearDeg = 0.0f;
+        // Outer buffer ring triangles start after kCanonicalTriangleCount + 2*kOvalVertexCount (inner oval->mid)
+        // Inspect the mid->outer buffer strip triangles:
+        for (int t = FaceMeshTopology::kCanonicalTriangleCount; t < FaceMeshTopology::kDeformableTriangleCount; ++t) {
+            const int a = idx[t * 3], b = idx[t * 3 + 1], c = idx[t * 3 + 2];
+            const bool touchesOuter = (a >= FaceMeshTopology::kBufferOffset ||
+                                       b >= FaceMeshTopology::kBufferOffset ||
+                                       c >= FaceMeshTopology::kBufferOffset);
+            if (!touchesOuter) continue;
+            auto getSrc = [&](int v, float& x, float& y) { x = vd[v * 4 + 2] * 720.0f; y = vd[v * 4 + 3] * 1280.0f; };
+            auto getDst = [&](int v, float& x, float& y) {
+                x = (vd[v * 4 + 0] * 0.5f + 0.5f) * 720.0f;
+                y = (vd[v * 4 + 1] * 0.5f + 0.5f) * 1280.0f;
+            };
+            float sx0, sy0, sx1, sy1, sx2, sy2;
+            float dx0, dy0, dx1, dy1, dx2, dy2;
+            getSrc(a, sx0, sy0); getSrc(b, sx1, sy1); getSrc(c, sx2, sy2);
+            getDst(a, dx0, dy0); getDst(b, dx1, dy1); getDst(c, dx2, dy2);
+            const float e1x = sx1 - sx0, e1y = sy1 - sy0;
+            const float e2x = sx2 - sx0, e2y = sy2 - sy0;
+            const float det = e1x * e2y - e1y * e2x;
+            if (std::fabs(det) < 16.0f) continue;
+            const float f1x = dx1 - dx0, f1y = dy1 - dy0;
+            const float f2x = dx2 - dx0, f2y = dy2 - dy0;
+            const float j01 = (-e2x * f1x + e1x * f2x) / det;
+            const float j11 = (-e2x * f1y + e1x * f2y) / det;
+            const float ang = std::atan2(std::fabs(j01), std::max(std::fabs(j11), 1e-4f)) * 57.2957795f;
+            maxBufShearDeg = std::max(maxBufShearDeg, ang);
+        }
+        EXPECT_TRUE(maxBufShearDeg <= 8.5f);
+    }
+
+    // 5. shape-14: Natural eye-enlarge aspect ratio (not over-stretched vertically) & iris tracks vertical eye stretch
+    {
+        std::array<float, FaceMeshFrame::kCoordCount> lm{};
+        makeCanonicalFace(kAspect, 0.50f, 0.50f, 0.40f, 0.0f, 0.0f, 0.0f, lm);
+        float m[FaceMeshFrame::kMetaSize]{};
+        EXPECT_TRUE(FaceMeshFrame::fillMeta(lm.data(), FaceMeshFrame::kCoordCount, kAspect, m));
+        FaceMeshDeformer def;
+        FaceMeshDeformer::Params p{};
+        p.eyeEnlarge = 0.80f;
+        EXPECT_TRUE(def.deform(lm.data(), kAspect, m[2], m[3], m[4], m[5],
+                               m[7], m[8], m[9], 1.0f, 1.0f, 1.0f, p));
+        const float* wl = def.warpedLandmarks();
+        const float oldW = std::hypot(lm[33 * 2] - lm[133 * 2], (lm[33 * 2 + 1] - lm[133 * 2 + 1]) / kAspect);
+        const float newW = std::hypot(wl[33 * 2] - wl[133 * 2], (wl[33 * 2 + 1] - wl[133 * 2 + 1]) / kAspect);
+        const float oldH = std::hypot(lm[159 * 2] - lm[145 * 2], (lm[159 * 2 + 1] - lm[145 * 2 + 1]) / kAspect);
+        const float newH = std::hypot(wl[159 * 2] - wl[145 * 2], (wl[159 * 2 + 1] - wl[145 * 2 + 1]) / kAspect);
+        const float oldIrisR = std::hypot(lm[469 * 2] - lm[468 * 2], (lm[469 * 2 + 1] - lm[468 * 2 + 1]) / kAspect);
+        const float newIrisR = std::hypot(wl[469 * 2] - wl[468 * 2], (wl[469 * 2 + 1] - wl[468 * 2 + 1]) / kAspect);
+        const float irisRatio = newIrisR / std::max(oldIrisR, 1e-6f);
+        const float widthRatio = newW / std::max(oldW, 1e-6f);
+        const float heightRatio = newH / std::max(oldH, 1e-6f);
+        EXPECT_TRUE(heightRatio > 1.08f && widthRatio > 1.04f);
+        // Vertical enlargement ratio relative to horizontal enlargement must stay balanced (<= 1.65x instead of ~1.9x bug-eye)
+        const float vhExpRatio = (heightRatio - 1.0f) / std::max(widthRatio - 1.0f, 1e-4f);
+        EXPECT_TRUE(vhExpRatio <= 1.65f);
+        // When eye opens more vertically than horizontally, iris scale must lie strictly above pure widthRatio (isotropic average)
+        if (heightRatio > widthRatio + 0.01f) {
+            EXPECT_TRUE(irisRatio > widthRatio + 0.004f);
+        }
+    }
+
+    // 6. shape-9: Steep-yaw rejection hysteresis — fresh face at |signedYaw| ~ 0.74 rejected, tracked face turning 0.65 -> 0.74 kept!
+    {
+        auto makeMpYaw = [&](float yawRad, std::array<float, FaceMeshFrame::kCoordCount>& mp) {
+            std::array<float, FaceMeshFrame::kCoordCount> gl{};
+            makeCanonicalFace(kAspect, 0.50f, 0.50f, 0.40f, yawRad, 0.0f, 0.0f, gl);
+            for (int i = 0; i < FaceMeshFrame::kLandmarkCount; ++i) {
+                mp[i * 2] = gl[i * 2];
+                mp[i * 2 + 1] = 1.0f - gl[i * 2 + 1];
+            }
+        };
+        // Find yawRad giving signedYaw ~ 0.745 (just past 0.72 kMaxYawRatio, below 0.78 keep hysteresis)
+        std::array<float, FaceMeshFrame::kCoordCount> mpMid{}, mpBorder{};
+        makeMpYaw(0.75f, mpMid);
+        float borderYawRad = 0.90f;
+        for (float yr = 0.80f; yr <= 1.25f; yr += 0.005f) {
+            std::array<float, FaceMeshFrame::kCoordCount> gl{};
+            makeCanonicalFace(kAspect, 0.50f, 0.50f, 0.40f, yr, 0.0f, 0.0f, gl);
+            auto mx = [&](int i) { return static_cast<double>(gl[i * 2]); };
+            auto my = [&](int i) { return static_cast<double>(gl[i * 2 + 1]) / kAspect; };
+            const double span = std::hypot(mx(132) - mx(361), my(132) - my(361));
+            const double fw = std::hypot(mx(454) - mx(234), my(454) - my(234));
+            const double ux = (mx(454) - mx(234)) / fw;
+            const double uy = (my(454) - my(234)) / fw;
+            const double sy = std::fabs(((mx(1) - 0.5 * (mx(132) + mx(361))) * ux +
+                                         (my(1) - 0.5 * (my(132) + my(361))) * uy) / span);
+            if (sy >= 0.735 && sy <= 0.755) {
+                borderYawRad = yr;
+                break;
+            }
+        }
+        makeMpYaw(borderYawRad, mpBorder);
+
+        // Fresh tracker must reject borderYaw (> 0.72)
+        MultiFaceTracker freshTr;
+        freshTr.setAspect(kAspect);
+        MultiFaceTracker::RawFaceInput rawBorder{mpBorder.data(), FaceMeshFrame::kLandmarkCount};
+        EXPECT_TRUE(freshTr.submitFaces(1000, &rawBorder, 1, 720, 1280, 1000) == 0);
+
+        // Already-tracked face turning 0.75 rad -> borderYaw must stay tracked (hysteresis)!
+        MultiFaceTracker trackedTr;
+        trackedTr.setAspect(kAspect);
+        MultiFaceTracker::RawFaceInput rawMid{mpMid.data(), FaceMeshFrame::kLandmarkCount};
+        EXPECT_TRUE(trackedTr.submitFaces(1000, &rawMid, 1, 720, 1280, 1000) == 1);
+        EXPECT_TRUE(trackedTr.submitFaces(1033, &rawBorder, 1, 720, 1280, 1033) == 1);
+    }
+
+    // 7. shape-5: BodyGeometrySmoother velocity-adaptive dt smoothing + bounded lead cuts moving-torso lag by >50%
+    {
+        BodyGeometrySmoother sm;
+        float target[BodyGeometry::kStateSize] = {0.30f, 0.45f, 0.0f, -1.0f, 0.35f, 0.14f, 1.0f};
+        sm.update(target, 1000, 1000, 0.9f, 0.9f);
+        // Move horizontally at 0.375/sec (0.025 per 67ms 15Hz pose sample) with 33ms display renders in between
+        float finalLag = 1.0f;
+        float midStepAdvance = 0.0f;
+        for (int step = 1; step <= 6; ++step) {
+            const int64_t sampleTs = 1000 + step * 67;
+            target[0] = 0.30f + 0.025f * static_cast<float>(step);
+            const float* sSample = sm.update(target, sampleTs, sampleTs, 0.9f, 0.9f);
+            EXPECT_TRUE(sSample != nullptr);
+            const float xAtSample = sSample[0];
+            // Intermediate display frame +33ms later (same pose timestamp): lead prediction should advance smoothly
+            const float* sMid = sm.update(target, sampleTs, sampleTs + 33, 0.9f, 0.9f);
+            EXPECT_TRUE(sMid != nullptr);
+            if (step == 6) {
+                finalLag = std::fabs(target[0] - xAtSample);
+                midStepAdvance = sMid[0] - xAtSample;
+            }
+        }
+        EXPECT_TRUE(finalLag < 0.015f);         // Old fixed kAlpha=0.45 lagged ~0.030!
+        EXPECT_TRUE(midStepAdvance > 0.002f);   // Smooth inter-sample lead motion
+        EXPECT_TRUE(midStepAdvance <= 0.026f);  // Strictly bounded lead
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2943,6 +3173,7 @@ int main() {
     testV395ReverificationFixesMath();
     testV396AuditFixesMath();
     testV397AuditFixesMath();
+    testV398Wave3AlgorithmFixesMath();
 
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty C++17 math core tests passed!\n";

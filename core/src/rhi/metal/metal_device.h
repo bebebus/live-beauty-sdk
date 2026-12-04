@@ -57,6 +57,9 @@ public:
         int indexOffset, int indexCount, VertexLayout layout,
         const TextureBindings& textures, const UniformBlock& uniforms) override;
     void endPass() override;
+    void beginFrameGpuTimer() override;
+    void endFrameGpuTimer() override;
+    int64_t lastGpuFrameTimeNs() const override;
     void flush() override;
 
 private:

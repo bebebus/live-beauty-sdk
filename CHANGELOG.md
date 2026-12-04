@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.9.8] - 2026-12-04
+
+### Fixed
+- **v3.9.7 Pipeline Continuity, Dual-Face Polygon Fade & Metal GPU Timing (`RenderPipeline`, `LiveBeautyEngine`, `MetalDevice`, `gles_shaders.cpp`, `metal_shaders.h`)**:
+  - Prevented long-absence reacquire snap by gating `bodyPriorPresence_` / `secBodyPriorPresence_` accumulation until `facePresence >= 0.5` (Task 2.1).
+  - Pre-weighted primary and secondary face polygon vertices independently (`polyWeight` in `rtSkinMask_.r` and `hiM`, keeping `exclM` unscaled) with sentinel `framePresence >= 7.5f`, eliminating dual-face single-scalar jump while preserving brief-miss lip/brow exclusion (Task 2.2).
+  - Deferred L2 `Standard -> Lite` capability shutoff in `LiveBeautyEngine` until `loadFades_.face() <= 1e-3f` and gated `aiResidual` on `loadFades_.body()` (Task 2.3).
+  - Added lazy persistent `rtVbgBlur_` cache for static virtual backgrounds (eliminating per-frame recompute) and smooth `loadFadeBody` transition instead of L1 hard-cut (`seg-11`, Task 2.4).
+  - Implemented `MTLCommandBuffer` `GPUEndTime - GPUStartTime` GPU frame timing in `MetalDevice` (`beginFrameGpuTimer`/`endFrameGpuTimer`/`lastGpuFrameTimeNs`, Task 2.5).
+- **Skin, Blemish & Portrait Hair Mask Refinements (`RenderPipeline`, `LiveBeautyEngine`, `gles_shaders.cpp`, `metal_shaders.h`)**:
+  - Kept outside-face high-confidence hair guard (`uU3.w > 1.5`, `smoothstep(0.72, 0.90, hair) * (1 - inFace) * (1 - beardShield)`) under background-blur-only hair mode so dark hair stays protected without forehead holes (`skin-d2`).
+  - Added `ShaderId::kSkinMaskBlurPerson` (Pass 2 of `blurSkinMask`, stage-disjoint `uU1.x`) and Stage 4 `kHairAlpha` `uU5.w` fallback to constrain outside-face skin alpha by 6-class `personMaskTex` at 0 extra passes (`skin-5`, `tone-v1`).
+  - Improved low-light fine hair-strand protection, softened `lowLightT` attenuation, and improved mid-high smoothing `detailKeep` to suppress waxy appearance (`skin-1`, `skin-2`).
+  - Upgraded `kBlemishHeal` to dual-scale `5.5px + 10.5px` outer rings with anisotropic line/stubble guard (`skin-6`).
+- **Makeup, Occlusion & 3D Relighting Accuracy (`FaceMakeupUv`, `FaceOcclusionSolver`, `FaceRelight`, `RenderPipeline`, `gles_shaders.cpp`, `metal_shaders.h`)**:
+  - Replaced `max()` implicit retouch blending with smooth probabilistic-OR `imp + (1 - imp) * explicit`, removing slider dead zones while preserving `0.0` baseline (`makeup-12`).
+  - Refined `kRightFoldArc` upper alar crease anchor (`(0.408, 0.526)`, `kRadius = 0.030f`) (`makeup-11`) and widened vascular dark-circle `coolCast` Cb/Cr neutralization clamp (`makeup-10`).
+  - Widened `restrictOccMaskToFaces` (`0.58w x 0.54h`, `cy = 0.48h`) and `FaceOcclusionSolver` ellipse (`0.52 x 0.50`) with bright/neutral foreign occluder detection (`makeup-1`).
+  - Subtracted frontal canonical baseline mean in `FaceRelight` so head turns do not brighten the front cheek (`makeup-13`).
+  - Calibrated lipstick alpha (`0.75 -> 0.84`), cool taupe contour `{0.36, 0.31, 0.28}`, luminance-normalized eyeshadow & lip rim gates, dark-skin highlight ceiling, brow-bone hair guard, steep-yaw far-cheek attenuation (`uU2.w`), 4-point asymmetric open-mouth cavity center, and pitch-linked glossy lip specular (`uU5.x`) (`makeup-2/3/4/v4/7/v3/14`).
+- **Face & Body Deformation Stability (`FaceMeshDeformer`, `FaceGeometry`, `MultiFaceTracker`, `BodyGeometry`, `gles_shaders.cpp`, `metal_shaders.h`)**:
+  - Widened deformer outer cushion ring (`padOuterBase`) with attenuated mid-ring carry and 3-tap tangential smoothing to eliminate background corner kinks (`shape-6`).
+  - Propagated post-clamped `relax_` and `bisectLambda` back into `relaxState_` (`shape-7`, `shape-n2`).
+  - Added yaw rejection hysteresis (`kMaxYawRatio = 0.72` fresh vs `kMaxYawKeepRatio = 0.78` tracked) (`shape-9`).
+  - Refined `eyeEnlargeDelta` vertical ratio (`ry = max(0.74*eyeW, 1.45*eyeH)`) and isotropic `transformIris` (`shape-14`).
+  - Widened leg (`1.35..3.80w`) and C1 swan-neck (`1.20..2.80w`) lateral falloff (`shape-10`) and added velocity-adaptive dt-aware body smoothing with bounded inter-sample lead (`<= 0.025`, `shape-5`).
+- **Tone, Bokeh Pyramid, Matting & Lazy RT Allocation (`BeautyTuning`, `HairMaskTuning`, `RenderPipeline`, `gles_shaders.cpp`, `metal_shaders.h`)**:
+  - Added deep-skin porcelain washout guard (`tone-7`), zero-mean organic film grain (`tone-6`), saturation `fitGamut` protection (`tone-12`), and removed dead `ambientSceneLift` (`tone-n4`).
+  - Added 1/8 downsample bokeh pyramid (`rtBgSmall_[2]`) for `bgBlur > 0.65` (`gpuperf-11`), tighter background-blur hair freshness (`240..420ms`) and symmetric matte edge motion release (`seg-8`, `seg-9`).
+  - Switched non-default `RenderPipeline` render targets to lazy on-demand allocation via `ensureRt(...)`, cutting basic-beauty VRAM footprint from 16 RTs to `<= 8` RTs (`gpuperf-8`).
+
 ## [3.9.7] - 2026-11-28
 
 ### Fixed

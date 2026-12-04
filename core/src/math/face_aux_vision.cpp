@@ -225,7 +225,7 @@ void FaceOcclusionSolver::compute(
     const float sinR = std::sin(-headRollRad);
 
     // 1. Sample adaptive skin YCbCr baseline from forehead & cheeks (roll-compensated)
-    float sumCb = 0.0f, sumCr = 0.0f;
+    float sumY = 0.0f, sumCb = 0.0f, sumCr = 0.0f;
     int skinSamples = 0;
     for (int i = 0; i < 16; i += 2) {
         const float dx = kSkinProbeUvs[i] - 0.5f;
@@ -240,20 +240,25 @@ void FaceOcclusionSolver::compute(
         float y, cb, cr;
         rgbToYCbCr(p[0], p[1], p[2], y, cb, cr);
         if (y >= 38.0f && y <= 242.0f && cb >= 72.0f && cb <= 132.0f && cr >= 130.0f && cr <= 182.0f) {
+            sumY += y;
             sumCb += cb;
             sumCr += cr;
             ++skinSamples;
         }
     }
     if (skinSamples < 3) {
+        sumY = 152.0f * 3.0f;
         sumCb = 108.0f * 3.0f;
         sumCr = 150.0f * 3.0f;
         skinSamples = 3;
     }
+    const float refY = sumY / static_cast<float>(skinSamples);
     const float refCb = sumCb / static_cast<float>(skinSamples);
     const float refCr = sumCr / static_cast<float>(skinSamples);
 
     // 2. Evaluate per-cell foreign occluder score inside roll-compensated face ellipse
+    //    v3.9.8 (makeup-1): Widen ellipse to cover outer cheeks/jawline (0.52 x 0.50) and catch bright/neutral
+    //    foreign objects (white cups, silver/grey phones) while keeping dark nostril shadows & beard visible (y < 70).
     rawOcc_.fill(0);
     const int x0 = std::clamp(static_cast<int>(fL * kMaskSize), 0, kMaskSize - 1);
     const int x1 = std::clamp(static_cast<int>(fR * kMaskSize), x0, kMaskSize - 1);
@@ -272,8 +277,8 @@ void FaceOcclusionSolver::compute(
             const float cy = rawRelY - 0.5f;
             const float relX = 0.5f + cx * cosR - cy * sinR;
             const float relY = 0.5f + cx * sinR + cy * cosR;
-            const float ex = (relX - 0.5f) / 0.48f;
-            const float ey = (relY - 0.50f) / 0.48f;
+            const float ex = (relX - 0.5f) / 0.52f;
+            const float ey = (relY - 0.50f) / 0.50f;
             if (ex * ex + ey * ey > 1.0f) continue;
 
             const bool inEyesBrow = (relY >= 0.24f && relY <= 0.46f && relX >= 0.16f && relX <= 0.84f);
@@ -288,9 +293,19 @@ void FaceOcclusionSolver::compute(
             const float chromaThr = (inEyesBrow || inMouth) ? 46.0f : 34.0f;
             const bool nonSkinChroma = (cb > 142.0f || cr < 114.0f) && chromaDist > chromaThr;
 
+            // Neutral non-skin occluders (white cups / grey phones) outside dark shadow/beard & eye/mouth regions
+            const float neutralDist = std::fabs(cb - 128.0f) + std::fabs(cr - 128.0f);
+            const bool neutralForeign = (!inEyesBrow && !inMouth) && (y >= 70.0f) &&
+                                        (neutralDist <= 14.0f) &&
+                                        ((chromaDist > 24.0f) || (y > refY + 48.0f && y > 215.0f && chromaDist > 16.0f));
+
             float foreignScore = 0.0f;
             if (nonSkinChroma) {
                 foreignScore = detail::clampf((chromaDist - chromaThr) / 22.0f, 0.0f, 1.0f);
+            }
+            if (neutralForeign) {
+                const float nScore = detail::clampf((chromaDist - 16.0f) / 18.0f, 0.0f, 1.0f);
+                foreignScore = std::max(foreignScore, nScore);
             }
             if (foreignScore > 0.25f) {
                 rawOcc_[rowOff + mx] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(foreignScore * 255.0f)), 0, 255));

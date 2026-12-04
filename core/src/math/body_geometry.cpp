@@ -87,6 +87,11 @@ void BodyGeometrySmoother::reset() {
     legsOn_ = false;
     legsDropCount_ = 0;
     legsWeight_ = 0.0f;
+    prevTargetX_ = 0.0f;
+    prevTargetY_ = 0.0f;
+    velX_ = 0.0f;
+    velY_ = 0.0f;
+    lastSampleIntervalMs_ = 67.0f;
     ts_ = kTimeInvalid;
     presence_ = 0.0f;
     missing_ = 0.0f;
@@ -101,8 +106,7 @@ const float* BodyGeometrySmoother::update(
     float kneeVis) {
     const float dt = (last_ == kTimeInvalid) ? 0.0f : static_cast<float>(std::clamp<int64_t>(nowMs - last_, 0, 100));
     last_ = nowMs;
-    // v3.9.4 (shape-v2): Stateful hysteresis for torso acquisition (kVisibilityAcquire=0.6 vs kVisibilityKeep=0.4)
-    // and knee visibility (acquire >=0.6, drop after 3 consecutive samples <0.35) + 300ms smooth legs ramp.
+    // v3.9.4 (shape-v2) + v3.9.8 (shape-5): Stateful hysteresis + dt-aware velocity-adaptive EMA & bounded lead.
     const bool acceptTarget = (targetState != nullptr) &&
         (hasState_ ? (torsoVis >= BodyGeometry::kVisibilityKeep) : (torsoVis >= BodyGeometry::kVisibilityAcquire));
     if (acceptTarget) {
@@ -110,14 +114,34 @@ const float* BodyGeometrySmoother::update(
         const bool newSample = !hasState_ || (sampleTimestampMs != ts_);
         if (!hasState_) {
             std::memcpy(state_.data(), targetState, sizeof(float) * BodyGeometry::kStateSize);
+            prevTargetX_ = targetState[0];
+            prevTargetY_ = targetState[1];
+            velX_ = 0.0f;
+            velY_ = 0.0f;
+            lastSampleIntervalMs_ = 67.0f;
             legsOn_ = (kneeVis >= 0.0f) ? (kneeVis >= 0.6f) : (targetState[6] > 0.5f);
             legsDropCount_ = 0;
             legsWeight_ = legsOn_ ? 1.0f : 0.0f;
             state_[6] = legsWeight_;
+            outState_ = state_;
             hasState_ = true;
         } else if (newSample) {
+            const float sampleDt = (ts_ != kTimeInvalid && sampleTimestampMs > ts_)
+                ? static_cast<float>(std::clamp<int64_t>(sampleTimestampMs - ts_, 16, 250))
+                : 67.0f;
+            lastSampleIntervalMs_ = lastSampleIntervalMs_ + 0.35f * (sampleDt - lastSampleIntervalMs_);
+            const float instVx = (targetState[0] - prevTargetX_) / sampleDt;
+            const float instVy = (targetState[1] - prevTargetY_) / sampleDt;
+            prevTargetX_ = targetState[0];
+            prevTargetY_ = targetState[1];
+            velX_ += 0.65f * (instVx - velX_);
+            velY_ += 0.65f * (instVy - velY_);
+            const float speedPerSec = std::hypot(velX_, velY_) * 1000.0f;
+            const float moveT = detail::smoothstep(0.08f, 0.35f, speedPerSec);
+            const float tauMs = kTauSteadyMs + moveT * (kTauFastMs - kTauSteadyMs);
+            const float alpha = 1.0f - std::exp(-sampleDt / tauMs);
             for (int i = 0; i < BodyGeometry::kStateSize - 1; ++i) {
-                state_[i] += (targetState[i] - state_[i]) * kAlpha;
+                state_[i] += (targetState[i] - state_[i]) * alpha;
             }
             const float len = std::hypot(state_[2], state_[3]);
             if (len > 1e-4f) {
@@ -165,14 +189,28 @@ const float* BodyGeometrySmoother::update(
         state_[6] = legsWeight_;
         ts_ = sampleTimestampMs;
         presence_ = std::min(presence_ + dt / kFadeInMs, 1.0f);
+
+        // Inter-sample bounded lead prediction eliminates 15Hz step lag during active motion
+        outState_ = state_;
+        const float speedPerSec = std::hypot(velX_, velY_) * 1000.0f;
+        const float moveGate = detail::smoothstep(0.08f, 0.35f, speedPerSec);
+        const float sinceSampleMs = (ts_ != kTimeInvalid && nowMs > ts_)
+            ? static_cast<float>(std::clamp<int64_t>(nowMs - ts_, 0, 80))
+            : 0.0f;
+        const float leadMs = std::min(sinceSampleMs + 0.35f * lastSampleIntervalMs_, 65.0f) * moveGate;
+        outState_[0] += detail::clampf(velX_ * leadMs, -kMaxLeadDisp, kMaxLeadDisp);
+        outState_[1] += detail::clampf(velY_ * leadMs, -kMaxLeadDisp, kMaxLeadDisp);
     } else if (hasState_) {
         missing_ += dt;
+        velX_ *= 0.5f;
+        velY_ *= 0.5f;
+        outState_ = state_;
         if (missing_ > kHoldMs) {
             presence_ = std::max(presence_ - dt / kFadeOutMs, 0.0f);
         }
         if (presence_ <= 0.0f) reset();
     }
-    return hasState_ ? state_.data() : nullptr;
+    return hasState_ ? outState_.data() : nullptr;
 }
 
 void NeckLift::applyFaceState(

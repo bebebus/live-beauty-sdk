@@ -23,13 +23,6 @@ float BeautyQualityTuning::coreThreshold(float lightLuma, float pressure) {
     return kCoreBase + kCoreDark * dark + kCorePressure * load;
 }
 
-float BeautyQualityTuning::ambientSceneLift(float lightLuma) {
-    if (!std::isfinite(lightLuma)) return 0.0f;
-    // v3.9.4 (A1/tone-1): Cap low-light ambient compensation strictly to genuinely dark scenes (L < 0.30)
-    // with <= 0.18 ceiling so AE-normalized indoor rooms (L ~ 0.45..0.55) never receive unrequested lift.
-    return 0.18f * (1.0f - detail::smoothstep(0.12f, 0.30f, lightLuma));
-}
-
 float BeautyQualityTuning::indoorTemporalDenoise(float lightLuma) {
     if (!std::isfinite(lightLuma)) return 0.0f;
     // v3.9.4 (A5/tone-2/gpuperf-4): Zero out sub-LSB indoor range (>= 0.12) where 8-bit temporal

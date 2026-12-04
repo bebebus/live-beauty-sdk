@@ -167,7 +167,9 @@ void FaceTimeline::add(int64_t sampleTs, const float* targetState41, const FaceM
         meshFilter_.filter(sampleTs, mesh->landmarks.data(), aspect_, meshCoords_[slot].data(), meshPose_[slot].data());
         if (meshFilter_.jumped() && count_ > 0) dropSamples();
         auto& meta = meshMeta_[slot];
-        if (!FaceMeshFrame::fillMeta(meshCoords_[slot].data(), FaceMeshFrame::kCoordCount, aspect_, meta.data())) {
+        if (!FaceMeshFrame::fillMeta(
+                meshCoords_[slot].data(), FaceMeshFrame::kCoordCount, aspect_, meta.data(),
+                FaceMeshFrame::kMaxYawKeepRatio)) {
             meta = mesh->meta;
         }
         meta[FaceMeshFrame::kMetaRightIrisGate] = meshFilter_.rightGate();

@@ -38,6 +38,8 @@ struct DrawCall {
     bool indexed;
     int indexOffset;
     int indexCount;
+    int vpW = 0;
+    int vpH = 0;
 };
 
 class MockRhiDevice final : public IRhiDevice {
@@ -46,6 +48,8 @@ public:
     std::vector<TextureFormat> createdRtFormats;
     bool feedbackLoopDetected = false;
     RenderTargetId activeRt = kInvalidRenderTarget;
+    int activeVpW = 0;
+    int activeVpH = 0;
 
     RenderTargetId createRenderTarget(int /*w*/, int /*h*/, TextureFormat fmt) override {
         createdRtFormats.push_back(fmt);
@@ -69,19 +73,23 @@ public:
     BufferId createStaticIndexBuffer(const uint16_t*, size_t) override { return nextId_++; }
     void destroyBuffer(BufferId) override {}
 
-    void beginPass(RenderTargetId rt, int, int, LoadOp, const Vec4&) override { activeRt = rt; }
+    void beginPass(RenderTargetId rt, int w, int h, LoadOp, const Vec4&) override {
+        activeRt = rt;
+        activeVpW = w;
+        activeVpH = h;
+    }
     void drawFullScreenQuad(ShaderId shader, const RenderState& st,
                             const TextureBindings& tb, const UniformBlock& ub) override {
         checkFeedback(tb);
-        calls.push_back({activeRt, shader, st, tb, ub, false, 0, 0});
+        calls.push_back({activeRt, shader, st, tb, ub, false, 0, 0, activeVpW, activeVpH});
     }
     void drawIndexed(ShaderId shader, const RenderState& st, BufferId, BufferId,
                      int indexOffset, int indexCount, VertexLayout,
                      const TextureBindings& tb, const UniformBlock& ub) override {
         checkFeedback(tb);
-        calls.push_back({activeRt, shader, st, tb, ub, true, indexOffset, indexCount});
+        calls.push_back({activeRt, shader, st, tb, ub, true, indexOffset, indexCount, activeVpW, activeVpH});
     }
-    void endPass() override { activeRt = kInvalidRenderTarget; }
+    void endPass() override { activeRt = kInvalidRenderTarget; activeVpW = 0; activeVpH = 0; }
 
 private:
     void checkFeedback(const TextureBindings& tb) {
@@ -2083,7 +2091,14 @@ void testV395ReverificationFixesPipeline() {
         }
         EXPECT_TRUE(blur54 == 6);
         EXPECT_TRUE(sawHairMerge);
-        EXPECT_TRUE((engine.stats().activePassesMask & kPassHairAlpha) == 0);  // seg-3: blur-only skips rtSkinMask_.a
+        // v3.9.8 (skin-d2): blurOnlyHair keeps strict outside-face hair guard (uU3.w > 1.5) active to protect dense hair
+        bool sawStrictGuard = false;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kHairAlpha && c.uniforms.count >= 4 && c.uniforms.v[3].w > 1.5f) {
+                sawStrictGuard = true;
+            }
+        }
+        EXPECT_TRUE(sawStrictGuard);
 
         cfg.backgroundBlur = 0.56f;
         engine.setConfig(cfg);
@@ -2715,6 +2730,484 @@ void testV397AuditFixesPipeline() {
     engine.releaseGpuResources();
 }
 
+void testV398Wave2BugFixesPipeline() {
+    MockRhiDevice dev;
+    LiveBeautyEngine engine(dev);
+    const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+    const TextureId personTex = dev.createTexture2D(160, 288, TextureFormat::kR8, nullptr);
+    const TextureId vbgTex = dev.createTexture2D(540, 960, TextureFormat::kRgba8, nullptr);
+    const TextureId vbgTex2 = dev.createTexture2D(540, 960, TextureFormat::kRgba8, nullptr);
+    const TextureId aiResTex = dev.createTexture2D(64, 64, TextureFormat::kRgba8, nullptr);
+    const TextureId arTex = dev.createTexture2D(256, 128, TextureFormat::kRgba8, nullptr);
+
+    auto makeFaceMp = [](float cx, float cy, float fw) {
+        std::array<float, 478 * 2> mp{};
+        for (int i = 0; i < 478; ++i) {
+            const float u = math::FaceMeshTopology::kCanonicalUv[i * 2];
+            const float v = math::FaceMeshTopology::kCanonicalUv[i * 2 + 1];
+            mp[i * 2 + 0] = cx + (u - 0.5f) * fw;
+            mp[i * 2 + 1] = cy + (v - 0.5f) * fw * 0.72f;
+        }
+        return mp;
+    };
+
+    // 1. Task 2.1: Long-absence reacquire MUST NOT pre-accumulate bodyPriorPresence_ while facePresence < 0.5f
+    //    (prevents single-frame ~0.35 snap when facePresence crosses 0.5f and uOval turns on).
+    {
+        MockRhiDevice pipeDev;
+        RenderPipeline pipe(pipeDev);
+        BeautyConfig cfg = BeautyConfig::naturalStudio();
+        cfg.whiten = 0.5f;
+        const auto mp = makeFaceMp(0.50f, 0.50f, 0.30f);
+        std::array<float, math::FaceMeshFrame::kCoordCount> glLm{};
+        for (int i = 0; i < 478; ++i) {
+            glLm[i * 2] = mp[i * 2];
+            glLm[i * 2 + 1] = 1.0f - mp[i * 2 + 1];
+        }
+        float meta[math::FaceMeshFrame::kMetaSize]{};
+        math::FaceMeshFrame::fillMeta(glLm.data(), math::FaceMeshFrame::kCoordCount, 720.0f / 1280.0f, meta);
+        float state41[math::FaceGeometryConstants::kStateSize]{};
+        state41[22] = 0.50f; state41[23] = 0.50f; state41[24] = 0.15f; state41[25] = 0.20f;
+        state41[26] = 1.0f;  state41[27] = 0.0f;
+
+        FrameInputs in{};
+        in.inputTexture = pipeDev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        in.width = 720; in.height = 1280;
+        in.hasFaceState = true; in.faceState41 = state41;
+        in.hasFaceMesh = true; in.landmarks478x2 = glLm.data(); in.faceMeta15 = meta;
+        in.facePresence = 1.0f;
+        in.tierCaps = math::DeviceTierPolicy::capabilitiesFor(math::PerformanceTier::kUltra);
+
+        // Cold start -> steady face
+        in.nowMs = 1000;
+        pipe.render(cfg, in);
+
+        // Long absence (>3s) -> bodyPriorPresence_ decays to 0 and lastValidOval_ clears
+        in.hasFaceState = false; in.faceState41 = nullptr;
+        in.hasFaceMesh = false; in.landmarks478x2 = nullptr; in.faceMeta15 = nullptr;
+        in.facePresence = 0.0f;
+        for (int f = 1; f <= 120; ++f) {
+            in.nowMs = 1000 + f * 33;
+            pipe.render(cfg, in);
+        }
+
+        // Reacquire frames with 0 < facePresence < 0.5f: bodyPriorMute (uU5.y) MUST stay 1.0 (0 pre-accumulation!)
+        in.hasFaceState = true; in.faceState41 = state41;
+        in.hasFaceMesh = true; in.landmarks478x2 = glLm.data(); in.faceMeta15 = meta;
+        const float subHalfPres[4] = {0.12f, 0.24f, 0.36f, 0.48f};
+        float prevPrior = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            in.nowMs = 5000 + k * 33;
+            in.facePresence = subHalfPres[k];
+            pipeDev.calls.clear();
+            pipe.render(cfg, in);
+            float mute = -1.0f;
+            for (const auto& c : pipeDev.calls) {
+                if (c.shader == ShaderId::kCompositePro && c.uniforms.count >= 6) mute = c.uniforms.v[5].y;
+            }
+            EXPECT_TRUE(mute >= 0.995f);  // bodyPriorPresence_ must stay 0 while uOval is empty!
+            prevPrior = 1.0f - mute;
+        }
+        // Crossing 0.5f: first visible frame must rise smoothly from 0 (<= 0.18, NOT snapping to ~0.35!)
+        in.nowMs = 5000 + 4 * 33;
+        in.facePresence = 0.60f;
+        pipeDev.calls.clear();
+        pipe.render(cfg, in);
+        float firstCrossMute = 1.0f;
+        for (const auto& c : pipeDev.calls) {
+            if (c.shader == ShaderId::kCompositePro && c.uniforms.count >= 6) firstCrossMute = c.uniforms.v[5].y;
+        }
+        const float firstCrossPrior = 1.0f - firstCrossMute;
+        EXPECT_TRUE(firstCrossPrior > 0.01f && (firstCrossPrior - prevPrior) <= 0.18f);
+    }
+
+    // 2. Task 2.2: Dual-face per-face polyWeight prevents single-frame snap on face 1 entry while face 0 is steady!
+    {
+        MockRhiDevice pipeDev;
+        RenderPipeline pipe(pipeDev);
+        BeautyConfig cfg = BeautyConfig::naturalStudio();
+        cfg.maxFaces = 2;
+        cfg.whiten = 0.5f;
+        auto makeGl = [&](float cx) {
+            auto mp = makeFaceMp(cx, 0.50f, 0.24f);
+            std::array<float, math::FaceMeshFrame::kCoordCount> gl{};
+            for (int i = 0; i < 478; ++i) { gl[i * 2] = mp[i * 2]; gl[i * 2 + 1] = 1.0f - mp[i * 2 + 1]; }
+            return gl;
+        };
+        auto gl0 = makeGl(0.28f);
+        auto gl1 = makeGl(0.72f);
+        float meta0[math::FaceMeshFrame::kMetaSize]{}, meta1[math::FaceMeshFrame::kMetaSize]{};
+        math::FaceMeshFrame::fillMeta(gl0.data(), math::FaceMeshFrame::kCoordCount, 720.0f / 1280.0f, meta0);
+        math::FaceMeshFrame::fillMeta(gl1.data(), math::FaceMeshFrame::kCoordCount, 720.0f / 1280.0f, meta1);
+        float st0[math::FaceGeometryConstants::kStateSize]{}, st1[math::FaceGeometryConstants::kStateSize]{};
+        st0[22] = 0.28f; st0[23] = 0.50f; st0[24] = 0.12f; st0[25] = 0.16f; st0[26] = 1.0f; st0[27] = 0.0f;
+        st1[22] = 0.72f; st1[23] = 0.50f; st1[24] = 0.12f; st1[25] = 0.16f; st1[26] = 1.0f; st1[27] = 0.0f;
+
+        FrameInputs in{};
+        in.inputTexture = pipeDev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        in.width = 720; in.height = 1280;
+        in.hasFaceState = true; in.faceState41 = st0;
+        in.hasFaceMesh = true; in.landmarks478x2 = gl0.data(); in.faceMeta15 = meta0;
+        in.facePresence = 1.0f;
+        in.tierCaps = math::DeviceTierPolicy::capabilitiesFor(math::PerformanceTier::kUltra);
+        in.nowMs = 1000;
+        pipe.render(cfg, in);
+
+        // Secondary face enters at presence = 0.55 on frame 2 -> secPolyPres ~ 0.12 while primary stays 1.0
+        in.secondaryFace.hasState = true; in.secondaryFace.state41 = st1;
+        in.secondaryFace.hasMesh = true; in.secondaryFace.landmarks478x2 = gl1.data(); in.secondaryFace.meta15 = meta1;
+        in.secondaryFace.presence = 0.55f;
+        in.nowMs = 1033;
+        pipeDev.calls.clear();
+        pipe.render(cfg, in);
+        float framePres = 0.0f;
+        for (const auto& c : pipeDev.calls) {
+            if (c.shader == ShaderId::kCompositePro && c.uniforms.count >= 1) framePres = c.uniforms.v[0].w;
+        }
+        // Dual-face mode MUST emit pre-weighted sentinel (>= 7.5f) so each face scales independently!
+        EXPECT_TRUE(framePres >= 7.5f);
+    }
+
+    // 3. Task 2.3: L2 Standard -> Lite downshift deferred until loadFadeFace <= 1e-3f & aiResidual fades with loadFadeBody!
+    {
+        engine.resetTracking();
+        engine.setHardwareProfile("Mali-G57 MC2", 8, 6144);
+        auto cfg = BeautyConfig::naturalStudio();
+        cfg.relight = 0.65f;
+        cfg.blemishRemove = 0.60f;
+        cfg.backgroundBlur = 0.50f;
+        engine.setConfig(cfg);
+        engine.setAiResidual(aiResTex, CropRect::full(), 0.70f);
+        math::Ar3dAccessoryConfig ar{};
+        ar.enabled = true; ar.texture = arTex; ar.opacity = 0.9f;
+        engine.setAr3dAccessory(0, ar);
+        const auto mp = makeFaceMp(0.50f, 0.50f, 0.30f);
+
+        engine.setHostLoadLevel(0);
+        for (int f = 0; f < 10; ++f) {
+            const int64_t ts = 20000 + f * 33;
+            engine.submitFaceLandmarks(ts, mp.data(), 478, 720, 1280, ts);
+            engine.processFrame(camTex, 720, 1280, ts, ts, personTex);
+        }
+        EXPECT_TRUE((engine.stats().activePassesMask & kPassRelight3d) != 0);
+        EXPECT_TRUE((engine.stats().activePassesMask & kPassAiResidual) != 0);
+        EXPECT_TRUE((engine.stats().activePassesMask & kPassAr3d) != 0);
+
+        // Switch immediately to L2: first frame MUST NOT hard-cut Standard -> Lite while loadFadeFace > 0.5!
+        engine.setHostLoadLevel(2);
+        dev.calls.clear();
+        const int64_t tsL2First = 20363;
+        engine.submitFaceLandmarks(tsL2First, mp.data(), 478, 720, 1280, tsL2First);
+        engine.processFrame(camTex, 720, 1280, tsL2First, tsL2First, personTex);
+        EXPECT_TRUE(engine.stats().resolvedTier == static_cast<int>(math::PerformanceTier::kStandard));
+        EXPECT_TRUE((engine.stats().activePassesMask & kPassRelight3d) != 0);
+        float aiStrengthFirst = 0.0f;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kAiResidualBlend && c.uniforms.count >= 2) {
+                aiStrengthFirst = c.uniforms.v[1].x;
+            }
+        }
+        EXPECT_TRUE(aiStrengthFirst > 0.35f);
+
+        // After loadFadeBody & loadFadeFace ramp down (~800ms), aiResidual fades out AND resolvedTier downshifts to Lite!
+        for (int f = 1; f <= 35; ++f) {
+            const int64_t ts = tsL2First + f * 33;
+            engine.submitFaceLandmarks(ts, mp.data(), 478, 720, 1280, ts);
+            engine.processFrame(camTex, 720, 1280, ts, ts, personTex);
+        }
+        EXPECT_TRUE(engine.stats().resolvedTier == static_cast<int>(math::PerformanceTier::kLite));
+        EXPECT_TRUE((engine.stats().activePassesMask & kPassAiResidual) == 0);
+
+        engine.clearAr3dAccessories();
+        engine.setAiResidual(kInvalidTexture, CropRect::full(), 0.0f);
+        engine.setHostLoadLevel(0);
+        engine.setHardwareProfile("Adreno (TM) 740", 8, 12288);
+    }
+
+    // 4. Task 2.4: kVirtualBlur caches static blurred VBG (0 kBgBlur on frame 2+, and no L1 0.5 hard-cut!)
+    {
+        MockRhiDevice pipeDev;
+        RenderPipeline pipe(pipeDev);
+        PipelineAssets pAssets{};
+        pAssets.virtualBgTex = vbgTex;
+        pAssets.virtualBgAspect = 9.0f / 16.0f;
+        pipe.setAssets(pAssets);
+
+        BeautyConfig pCfg{};
+        pCfg.enabled = true;
+        pCfg.backgroundMode = BackgroundMode::kVirtualBlur;
+        pCfg.virtualBgStrength = 1.0f;
+        pCfg.matteTemporal = 0.0f;
+
+        FrameInputs pIn{};
+        pIn.inputTexture = pipeDev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        pIn.personMaskTex = pipeDev.createTexture2D(160, 288, TextureFormat::kR8, nullptr);
+        pIn.width = 720; pIn.height = 1280;
+        pIn.loadFadeBody = 1.0f;
+
+        // Frame 1: populates static blur cache
+        pipeDev.calls.clear();
+        pipe.render(pCfg, pIn);
+        int blurCount1 = 0;
+        TextureId vbgBound1 = kInvalidTexture;
+        for (const auto& c : pipeDev.calls) {
+            if (c.shader == ShaderId::kBgBlur) ++blurCount1;
+            if (c.shader == ShaderId::kBgVirtualMix) vbgBound1 = c.textures.slots[1];
+        }
+        EXPECT_TRUE(blurCount1 > 0);
+        EXPECT_TRUE(vbgBound1 != kInvalidTexture && vbgBound1 != vbgTex);
+
+        // Frame 2: same static VBG -> 0 kBgBlur passes AND still binds cached blurred texture!
+        pipeDev.calls.clear();
+        pipe.render(pCfg, pIn);
+        int blurCount2 = 0;
+        TextureId vbgBound2 = kInvalidTexture;
+        for (const auto& c : pipeDev.calls) {
+            if (c.shader == ShaderId::kBgBlur) ++blurCount2;
+            if (c.shader == ShaderId::kBgVirtualMix) vbgBound2 = c.textures.slots[1];
+        }
+        EXPECT_TRUE(blurCount2 == 0);
+        EXPECT_TRUE(vbgBound2 == vbgBound1);
+
+        // Frame 3: loadFadeBody drops to 0.30 (below old 0.5 cliff) -> STILL binds cached blurred texture (zero pop)!
+        pIn.loadFadeBody = 0.30f;
+        pipeDev.calls.clear();
+        pipe.render(pCfg, pIn);
+        TextureId vbgBound3 = kInvalidTexture;
+        for (const auto& c : pipeDev.calls) {
+            if (c.shader == ShaderId::kBgVirtualMix) vbgBound3 = c.textures.slots[1];
+        }
+        EXPECT_TRUE(vbgBound3 == vbgBound1);
+
+        // Swapping virtualBgTex invalidates cache and re-blurs once
+        pAssets.virtualBgTex = vbgTex2;
+        pipe.setAssets(pAssets);
+        pIn.loadFadeBody = 1.0f;
+        pipeDev.calls.clear();
+        pipe.render(pCfg, pIn);
+        int blurCount4 = 0;
+        for (const auto& c : pipeDev.calls) {
+            if (c.shader == ShaderId::kBgBlur) ++blurCount4;
+        }
+        EXPECT_TRUE(blurCount4 > 0);
+    }
+
+    engine.releaseGpuResources();
+}
+
+void testV398Wave3PipelineFixes() {
+    // 1. gpuperf-8: Lazy RT allocation — basic beauty (smoothing+whiten with outputRt) must allocate <= 8 RTs (not 16)!
+    {
+        MockRhiDevice dev;
+        RenderPipeline pipe(dev);
+        const TextureId inTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        const RenderTargetId outRt = dev.createRenderTarget(720, 1280, TextureFormat::kRgba8);
+        const size_t baseRts = dev.createdRtFormats.size();
+
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.smoothing = 0.55f;
+        cfg.whiten = 0.40f;
+        FrameInputs in{};
+        in.inputTexture = inTex;
+        in.width = 720;
+        in.height = 1280;
+        in.nowMs = 1000;
+        in.outputRt = outRt;
+        in.tierCaps = math::DeviceTierPolicy::resolve(math::PerformanceTier::kUltra, math::PerformanceTier::kUltra, 0);
+        pipe.render(cfg, in);
+        const size_t allocated = dev.createdRtFormats.size() - baseRts;
+        EXPECT_TRUE(allocated <= 8);
+    }
+
+    // 2. makeup-12: Implicit retouch synergy has ZERO slider dead zone (darkCircles 0.0 -> 0.08 -> 0.20 strictly increases!)
+    {
+        MockRhiDevice dev;
+        RenderPipeline pipe(dev);
+        const TextureId inTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        std::array<float, math::FaceMeshFrame::kCoordCount> lm{};
+        const auto& xyz = math::FaceMeshTopology::kCanonicalXyz;
+        const float aspect = 720.0f / 1280.0f;
+        const float scale = 0.40f / math::FaceMeshFilter::canonicalFaceWidth();
+        for (int i = 0; i < math::FaceMeshTopology::kFaceVertexCount; ++i) {
+            lm[i * 2] = 0.50f + xyz[i * 3] * scale;
+            lm[i * 2 + 1] = 0.50f + xyz[i * 3 + 1] * scale * aspect;
+        }
+        math::FaceMeshFrame::synthesizeIris(lm.data(), 468, 33, 133, 159, 145, aspect);
+        math::FaceMeshFrame::synthesizeIris(lm.data(), 473, 362, 263, 386, 374, aspect);
+        float meta[math::FaceMeshFrame::kMetaSize]{};
+        EXPECT_TRUE(math::FaceMeshFrame::fillMeta(lm.data(), math::FaceMeshFrame::kCoordCount, aspect, meta));
+
+        FrameInputs in{};
+        in.inputTexture = inTex;
+        in.width = 720;
+        in.height = 1280;
+        in.nowMs = 1000;
+        in.hasFaceMesh = true;
+        in.landmarks478x2 = lm.data();
+        in.faceMeta15 = meta;
+        in.hasIris = true;
+        in.facePresence = 1.0f;
+        in.steadyFace = 1.0f;
+        in.steadyEye = 1.0f;
+        in.loadFadeFace = 1.0f;
+        in.loadFadeSmooth = 1.0f;
+        in.tierCaps = math::DeviceTierPolicy::resolve(math::PerformanceTier::kUltra, math::PerformanceTier::kUltra, 0);
+
+        auto probeDc = [&](float sliderDc) -> float {
+            BeautyConfig cfg{};
+            cfg.enabled = true;
+            cfg.smoothing = 0.60f;
+            cfg.darkCircles = sliderDc;
+            dev.calls.clear();
+            in.nowMs += 33;
+            pipe.render(cfg, in);
+            for (const auto& c : dev.calls) {
+                if (c.shader == ShaderId::kRetouchSkin && c.uniforms.count >= 1) return c.uniforms.v[0].x;
+            }
+            return -1.0f;
+        };
+        const float dc0 = probeDc(0.0f);
+        const float dc08 = probeDc(0.08f);
+        const float dc20 = probeDc(0.20f);
+        EXPECT_TRUE(std::fabs(dc0 - 0.21f) < 0.01f);
+        EXPECT_TRUE(dc08 > dc0 + 0.03f);
+        EXPECT_TRUE(dc20 > dc08 + 0.05f);
+    }
+
+    // 3. makeup-2 / makeup-4 / makeup-7 / makeup-14: calibrated lip alpha, cool-taupe contour, yaw blush uU2.w, lip pitch uU5
+    {
+        MockRhiDevice dev;
+        RenderPipeline pipe(dev);
+        PipelineAssets assets{};
+        assets.blushAtlas = dev.createTexture2D(64, 64, TextureFormat::kRgba8, nullptr);
+        assets.contourHighlightAtlas = dev.createTexture2D(64, 64, TextureFormat::kRgba8, nullptr);
+        pipe.setAssets(assets);
+        const TextureId inTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        std::array<float, math::FaceMeshFrame::kCoordCount> lm{};
+        const auto& xyz = math::FaceMeshTopology::kCanonicalXyz;
+        const float aspect = 720.0f / 1280.0f;
+        const float scale = 0.40f / math::FaceMeshFilter::canonicalFaceWidth();
+        for (int i = 0; i < math::FaceMeshTopology::kFaceVertexCount; ++i) {
+            lm[i * 2] = 0.50f + xyz[i * 3] * scale;
+            lm[i * 2 + 1] = 0.50f + xyz[i * 3 + 1] * scale * aspect;
+        }
+        math::FaceMeshFrame::synthesizeIris(lm.data(), 468, 33, 133, 159, 145, aspect);
+        math::FaceMeshFrame::synthesizeIris(lm.data(), 473, 362, 263, 386, 374, aspect);
+        float meta[math::FaceMeshFrame::kMetaSize]{};
+        EXPECT_TRUE(math::FaceMeshFrame::fillMeta(lm.data(), math::FaceMeshFrame::kCoordCount, aspect, meta));
+        meta[math::FaceMeshFrame::kMetaSignedYaw] = 0.55f;
+
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.blush = 0.50f;
+        cfg.contour = 0.60f;
+        cfg.lipstick = 0.50f;
+        cfg.lipstickFinish = LipstickFinish::kGlossy;
+        FrameInputs in{};
+        in.inputTexture = inTex;
+        in.width = 720;
+        in.height = 1280;
+        in.nowMs = 2000;
+        in.hasFaceMesh = true;
+        in.landmarks478x2 = lm.data();
+        in.faceMeta15 = meta;
+        in.hasIris = true;
+        in.facePresence = 1.0f;
+        in.steadyFace = 1.0f;
+        in.steadyEye = 1.0f;
+        in.loadFadeFace = 1.0f;
+        in.loadFadeSmooth = 1.0f;
+        in.tierCaps = math::DeviceTierPolicy::resolve(math::PerformanceTier::kUltra, math::PerformanceTier::kUltra, 0);
+
+        dev.calls.clear();
+        pipe.render(cfg, in);
+
+        bool sawCoolContour = false;
+        bool sawBlushYaw = false;
+        bool sawLipCalibratedAndPitch = false;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kMakeupLayer && c.uniforms.count >= 3) {
+                if (c.uniforms.v[2].x < 0.5f && std::fabs(c.uniforms.v[2].w) > 0.45f) {
+                    sawBlushYaw = true;
+                }
+                if (c.uniforms.v[2].z > 1.5f) {
+                    // Contour: cool taupe (r - b <= 0.10, old warm brown was 0.42 - 0.24 = 0.18!)
+                    sawCoolContour = (c.uniforms.v[0].x - c.uniforms.v[0].z <= 0.10f);
+                }
+            }
+            if (c.shader == ShaderId::kMakeupLip && c.uniforms.count >= 6) {
+                sawLipCalibratedAndPitch = (c.uniforms.v[0].w >= 0.40f);
+            }
+        }
+        EXPECT_TRUE(sawCoolContour);
+        EXPECT_TRUE(sawBlushYaw);
+        EXPECT_TRUE(sawLipCalibratedAndPitch);
+    }
+
+    // 4. skin-d2 + skin-5/tone-v1 + gpuperf-11:
+    //    - blurOnlyHair runs kHairAlpha in outside-face high-confidence guard mode (uU3.w > 1.5);
+    //    - personMaskTex constrains rtSkinMask_ outside face polygon (bound in skin mask pass before kCompositePro);
+    //    - high backgroundBlur=0.90 runs 1/8-res kBgBlur pass (vpW == 90, vpH == 160 for 720x1280).
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        const TextureId personTex = dev.createTexture2D(128, 128, TextureFormat::kR8, nullptr);
+        const TextureId hairTex = dev.createTexture2D(128, 128, TextureFormat::kR8, nullptr);
+
+        std::array<float, math::FaceMeshFrame::kCoordCount> mp{};
+        makeMediaPipeFace(720.0f / 1280.0f, mp);
+
+        // 4a. personMaskTex constrains skin mask even when backgroundBlur=0 && hairDye=0 (no kHairAlpha!)
+        BeautyConfig cfgBase{};
+        cfgBase.enabled = true;
+        cfgBase.performanceTier = math::PerformanceTier::kUltra;
+        cfgBase.smoothing = 0.55f;
+        cfgBase.whiten = 0.45f;
+        engine.setConfig(cfgBase);
+        for (int f = 0; f < 4; ++f) {
+            const int64_t ts = 3000 + f * 33;
+            dev.calls.clear();
+            engine.submitFaceLandmarks(ts, mp.data(), 478, 720, 1280, ts);
+            engine.processFrame(camTex, 720, 1280, ts, ts, personTex, 0.30f, 1.0f);
+        }
+        bool sawPersonBoundInSkinBlur = false;
+        for (const auto& c : dev.calls) {
+            if (c.textures.count >= 2 && c.textures.slots[1] == personTex && c.vpW == 180 && c.vpH == 320) {
+                sawPersonBoundInSkinBlur = true;
+            }
+        }
+        EXPECT_TRUE(sawPersonBoundInSkinBlur);
+        EXPECT_TRUE((engine.stats().activePassesMask & kPassHairAlpha) == 0);
+
+        // 4b. blurOnlyHair + high backgroundBlur=0.90 -> strict outside-face kHairAlpha guard + 1/8-res bokeh pass
+        BeautyConfig cfgBlur = cfgBase;
+        cfgBlur.backgroundBlur = 0.90f;
+        engine.setConfig(cfgBlur);
+        for (int f = 0; f < 4; ++f) {
+            const int64_t ts = 3200 + f * 33;
+            dev.calls.clear();
+            engine.submitFaceLandmarks(ts, mp.data(), 478, 720, 1280, ts);
+            engine.processFrame(camTex, 720, 1280, ts, ts, personTex, 0.30f, 1.0f, hairTex, ts);
+        }
+        bool sawBlurOnlyHairGuard = false;
+        bool sawEighthResBgBlur = false;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kHairAlpha && c.uniforms.count >= 4 &&
+                c.uniforms.v[0].w > 0.01f && c.uniforms.v[3].w > 1.5f) {
+                sawBlurOnlyHairGuard = true;
+            }
+            if (c.shader == ShaderId::kBgBlur && c.vpW == 90 && c.vpH == 160) {
+                sawEighthResBgBlur = true;
+            }
+        }
+        EXPECT_TRUE(sawBlurOnlyHairGuard);
+        EXPECT_TRUE(sawEighthResBgBlur);
+        engine.releaseGpuResources();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2738,6 +3231,8 @@ int main() {
     testV395ReverificationFixesPipeline();
     testV396AuditFixesPipeline();
     testV397AuditFixesPipeline();
+    testV398Wave2BugFixesPipeline();
+    testV398Wave3PipelineFixes();
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty RHI & RenderPipeline tests passed!\n";
         return 0;

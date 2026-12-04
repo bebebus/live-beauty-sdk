@@ -48,7 +48,7 @@ public:
 
     float presence() const { return presence_; }
     bool hasState() const { return hasState_; }
-    const float* state() const { return hasState_ ? state_.data() : nullptr; }
+    const float* state() const { return hasState_ ? outState_.data() : nullptr; }
 
     void reset();
     const float* update(
@@ -59,7 +59,9 @@ public:
         float kneeVis = -1.0f);
 
 private:
-    static constexpr float kAlpha = 0.45f;
+    static constexpr float kTauSteadyMs = 95.0f;
+    static constexpr float kTauFastMs = 28.0f;
+    static constexpr float kMaxLeadDisp = 0.025f;
     static constexpr float kFadeInMs = 200.0f;
 
     float presence_ = 0.0f;
@@ -68,6 +70,12 @@ private:
     int legsDropCount_ = 0;
     float legsWeight_ = 0.0f;
     std::array<float, BodyGeometry::kStateSize> state_{};
+    std::array<float, BodyGeometry::kStateSize> outState_{};
+    float prevTargetX_ = 0.0f;
+    float prevTargetY_ = 0.0f;
+    float velX_ = 0.0f;
+    float velY_ = 0.0f;
+    float lastSampleIntervalMs_ = 67.0f;
     int64_t ts_ = kTimeInvalid;
     float missing_ = 0.0f;
     int64_t last_ = kTimeInvalid;

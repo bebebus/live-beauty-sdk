@@ -181,6 +181,62 @@ def main() -> int:
     check(ls_spot_rim <= 0.15, f"Prototype B r=2 45lv spot diagonal rim lineScore={ls_spot_rim:.3f} <= 0.15 (skin-k2)")
     check(ls_blackhead <= 0.05, f"Prototype B sigma=0.8 40lv blackhead center lineScore={ls_blackhead:.3f} <= 0.05 (skin-k2)")
 
+    # 6. v3.9.8 Wave 2 (Task 2.2): Dual-face per-face pre-weighted polygon mask sentinel (>= 7.5) in GLES & Metal
+    g_dual_poly = ("uU0.w >= 7.5" in g_comp)
+    m_dual_poly = ("uFrame.w >= 7.5f" in m_comp)
+    check(g_dual_poly, "GLES kCompositePro handles dual-face pre-weighted polygon sentinel uU0.w >= 7.5 (v3.9.8 Task 2.2)")
+    check(m_dual_poly, "Metal fs_composite_pro handles dual-face pre-weighted polygon sentinel uFrame.w >= 7.5f (v3.9.8 Task 2.2)")
+
+    # 7. v3.9.8 Wave 2 (Task 2.5): MetalDevice implements GPU frame timing overrides
+    metal_dev_h = open(os.path.join(root, "src/rhi/metal/metal_device.h"), "r", encoding="utf-8").read()
+    metal_dev_mm = open(os.path.join(root, "src/rhi/metal/metal_device.mm"), "r", encoding="utf-8").read()
+    check("beginFrameGpuTimer() override" in metal_dev_h and "lastGpuFrameTimeNs() const override" in metal_dev_h,
+          "MetalDevice header declares GPU frame timer overrides (v3.9.8 Task 2.5)")
+    check("GPUEndTime" in metal_dev_mm and "GPUStartTime" in metal_dev_mm and "addCompletedHandler" in metal_dev_mm,
+          "MetalDevice implementation records MTLCommandBuffer GPUStartTime/GPUEndTime (v3.9.8 Task 2.5)")
+
+    # 8. v3.9.8 Wave 3 (Tasks 3.1..3.4): GLES + Metal shader parity for algorithm & quality fixes
+    g_blem = extract_body(gles, "kBlemishHealFrag", "kAiResidualBlendFrag")
+    m_blem = extract_body(metal, "fs_blemish_heal", "fs_ai_residual_blend")
+    g_ret = extract_body(gles, "kRetouchSkinFrag", "kRetouchEyeTeethFrag")
+    m_ret = extract_body(metal, "fs_retouch_skin", "fs_retouch_eye_teeth")
+    g_mkl = extract_body(gles, "kMakeupLayerFrag", "kMakeupLipFrag")
+    m_mkl = extract_body(metal, "fs_makeup_layer", "fs_makeup_lip")
+    g_lip = extract_body(gles, "kMakeupLipFrag", "kMakeupIrisFrag")
+    m_lip = extract_body(metal, "fs_makeup_lip", "fs_makeup_iris")
+    g_body = extract_body(gles, "kBodyWarpFrag", "kCompositeProFrag")
+    m_body = extract_body(metal, "fs_body_warp", "diag4Sample")
+    g_hair_a = extract_body(gles, "kHairAlphaFrag", "kBgHairMergeFrag")
+    m_hair_a = extract_body(metal, "fs_hair_alpha", "fs_bg_hair_merge")
+    g_post = extract_body(gles, "kPostAtmosphereFrag", "getShaderSources")
+    m_post = extract_body(metal, "fs_post_atmosphere", ")MSL")
+
+    check("10.5" in g_blem and "10.5f" in m_blem and "anisoGuard" in g_blem and "anisoGuard" in m_blem,
+          "Dual-scale 10.5px blemish ring + anisotropic stubble guard in GLES & Metal (skin-6)")
+    check("mix(0.85, 0.72, lowLightT)" in g_comp and "mix(0.85f, 0.72f, lowLightT)" in m_comp,
+          "Softened lowLightT smoothing boost preserves dark-light hair/detail in GLES & Metal (skin-1/skin-2)")
+    check("kSkinMaskBlurPersonFrag" in gles and "fs_skin_mask_blur_person" in metal,
+          "6-class person-constrained skin mask blur shader present in GLES & Metal (skin-5/tone-v1)")
+    check("uU3.w > 1.5" in g_hair_a and "uni.u[3].w > 1.5f" in m_hair_a,
+          "blurOnlyHair high-confidence outside-face hair guard in GLES & Metal (skin-d2)")
+    check("0.065" in g_ret and "0.065f" in m_ret,
+          "Expanded vascular dark-circle Cb/Cr clamp (0.065) in GLES & Metal (makeup-10)")
+    check("mix(0.32, 0.58" in g_mkl and "mix(0.32f, 0.58f" in m_mkl and "abs(uU2.w)" in g_mkl and "abs(uMode.w)" in m_mkl,
+          "Dark-skin highlight ceiling & steep-yaw cheek attenuation in GLES & Metal (makeup-4/makeup-7)")
+    check("relLipHue" in g_lip and "relLipHue" in m_lip and "uU5.x" in g_lip and "uni.u[5].x" in m_lip,
+          "Luminance-normalized lip rim gate & pitch-linked lip gloss in GLES & Metal (makeup-3/makeup-14)")
+    check("smoothstep(0.24, 0.58, y2)" in g_comp and "smoothstep(0.24f, 0.58f, y2)" in m_comp,
+          "Deep-skin porcelain washout guard smoothstep(0.24, 0.58, y2) in GLES & Metal (tone-7)")
+    check("(h - 0.5)" in g_comp and "(h - 0.5f)" in m_comp and "(h - 0.5)" in g_post and "(h - 0.5f)" in m_post,
+          "Zero-mean organic film grain in kCompositePro & kPostAtmosphere (GLES & Metal, tone-6)")
+    check("if (uU2.z > 1.0)" in g_comp and "if (uDetails.z > 1.0f)" in m_comp,
+          "Saturation gamut protection fitGamut in GLES & Metal (tone-12)")
+    check("0.26 * spatialGrad" in g_matte and "0.26f * spatialGrad" in m_matte and
+          "abs(pMask - guidedMask)" in g_matte and "abs(pMask - guidedMask)" in m_matte,
+          "Symmetric matte edge motion release in GLES & Metal (seg-9)")
+    check("2.80 * width" in g_body and "2.80f * width" in m_body and "3.80 * width" in g_body and "3.80f * width" in m_body,
+          "Widened C1 neck & leg lateral falloff in GLES & Metal (shape-10)")
+
     if failures:
         print(f"\nFAIL  {len(failures)} shader gate check(s) failed.")
         return 1

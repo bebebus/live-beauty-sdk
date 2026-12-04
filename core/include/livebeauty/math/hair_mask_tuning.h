@@ -19,6 +19,8 @@ struct HairMaskTuning {
 
     static constexpr int64_t kFreshMs = 650;
     static constexpr float kFreshFullMs = 420.0f;
+    static constexpr int64_t kBgBlurFreshMs = 420;
+    static constexpr float kBgBlurFreshFullMs = 240.0f;
     static constexpr float kPresenceFadeInMs = 120.0f;
     static constexpr float kPresenceHoldMs = 300.0f;
     static constexpr float kPresenceFadeOutMs = 400.0f;

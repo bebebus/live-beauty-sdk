@@ -267,37 +267,36 @@ void FaceRelightSolver::computeVertexRelight(
     }
 
     const float rl = detail::clampf(relightStrength, 0.0f, 1.0f);
-    // Smooth zero-mean 3D shading delta blended continuously by rl (eliminates the rl: 0->0.01 step jump
-    // and prevents flat +38/255 center over-brightening while preserving full directional 3D modeling).
+    // v3.9.8 (makeup-13): Subtract frontal canonical baseline mean instead of current-pose mean so turning
+    // the head sideways never pumps front-facing cheeks artificially brighter while staying exact at yaw=0.
     const float mirrorSign = mirrored ? -1.0f : 1.0f;
+    auto evalNormalShading = [&](const Vec3& n) -> float {
+        const float ndlKey = std::max(0.0f, dot3(n, keyDir));
+        const float wrapKey = (ndlKey * 0.65f + 0.35f);
+        const float keyLobe = wrapKey * wrapKey;
+        const float ndlFill = std::max(0.0f, dot3(n, fillDir));
+        const float overheadShadowLift = detail::clampf(-n.y * 0.5f + 0.5f, 0.0f, 1.0f) * 0.18f * rl;
+        const float facing = detail::clampf(n.z, 0.0f, 1.0f);
+        return detail::clampf(
+            (keyLobe * keyWeight + ndlFill * fillWeight + overheadShadowLift) * (0.45f + 0.55f * facing),
+            0.0f, 1.0f);
+    };
     std::array<float, FaceMeshTopology::kFaceVertexCount> rawShading{};
-    float sumShading = 0.0f;
+    float sumFrontalShading = 0.0f;
     for (int i = 0; i < FaceMeshTopology::kFaceVertexCount; ++i) {
         const Vec3 nLocal{
             canonicalNormals_[i * 3 + 0] * mirrorSign,
             canonicalNormals_[i * 3 + 1],
             canonicalNormals_[i * 3 + 2],
         };
+        sumFrontalShading += evalNormalShading(nLocal);
         const Vec3 nWorld = pose.valid ? normalize3(
             pose.rot[0] * nLocal.x + pose.rot[1] * nLocal.y + pose.rot[2] * nLocal.z,
             pose.rot[3] * nLocal.x + pose.rot[4] * nLocal.y + pose.rot[5] * nLocal.z,
             pose.rot[6] * nLocal.x + pose.rot[7] * nLocal.y + pose.rot[8] * nLocal.z) : nLocal;
-
-        const float ndlKey = std::max(0.0f, dot3(nWorld, keyDir));
-        const float wrapKey = (ndlKey * 0.65f + 0.35f);
-        const float keyLobe = wrapKey * wrapKey;
-
-        const float ndlFill = std::max(0.0f, dot3(nWorld, fillDir));
-        const float overheadShadowLift = detail::clampf(-nWorld.y * 0.5f + 0.5f, 0.0f, 1.0f) * 0.18f * rl;
-
-        const float facing = detail::clampf(nWorld.z, 0.0f, 1.0f);
-        const float shading3d = detail::clampf(
-            (keyLobe * keyWeight + ndlFill * fillWeight + overheadShadowLift) * (0.45f + 0.55f * facing),
-            0.0f, 1.0f);
-        rawShading[i] = shading3d;
-        sumShading += shading3d;
+        rawShading[i] = evalNormalShading(nWorld);
     }
-    const float meanShading = sumShading / static_cast<float>(FaceMeshTopology::kFaceVertexCount);
+    const float meanShading = sumFrontalShading / static_cast<float>(FaceMeshTopology::kFaceVertexCount);
     for (int i = 0; i < FaceMeshTopology::kFaceVertexCount; ++i) {
         const float accent = anatomicalAccent_[i];
         const float centered3d = detail::clampf(0.50f + (rawShading[i] - meanShading) * 1.45f, 0.0f, 1.0f);

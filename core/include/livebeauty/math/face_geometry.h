@@ -18,6 +18,7 @@ struct FaceMeshFrame {
     static constexpr int kLandmarkCount = 478;
     static constexpr int kCoordCount = kLandmarkCount * 2;
     static constexpr double kMaxYawRatio = 0.72;
+    static constexpr double kMaxYawKeepRatio = 0.78;
 
     static constexpr int kMetaCenterX = 0;
     static constexpr int kMetaCenterY = 1;
@@ -57,10 +58,14 @@ struct FaceMeshFrame {
     float leftIrisGate() const { return meta[kMetaLeftIrisGate]; }
 
     /** Extract 478-pt frame from MediaPipe image-normalized coordinates (y downward, pointCount >= 468). */
-    static bool fromMediaPipe(const float* mpXy, int pointCount, float aspect, FaceMeshFrame& out);
+    static bool fromMediaPipe(
+        const float* mpXy, int pointCount, float aspect, FaceMeshFrame& out,
+        double maxYawRatio = kMaxYawRatio);
 
     /** Compute scalar metadata from 468-pt GL texture coordinates (y upward). */
-    static bool fillMeta(const float* landmarks, int coordCount, float aspect, float* outMeta);
+    static bool fillMeta(
+        const float* landmarks, int coordCount, float aspect, float* outMeta,
+        double maxYawRatio = kMaxYawRatio);
 
     /** Check whether 468-pt GL texture coordinates have CW front winding (horizontally mirrored). */
     static bool isFrontFaceCw(const float* landmarks, int coordCount);

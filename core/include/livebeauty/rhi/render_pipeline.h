@@ -94,6 +94,7 @@ struct FrameInputs {
     TextureId occlusionMaskTex = kInvalidTexture;  // P2: R8 (255 = visible face/skin, 0 = occluded by hand/mic/bangs/glasses)
     float hairShown = 0.0f;     // Semantic alpha strength [0..1] (post neck-lift attenuation)
     float hairBgShown = 0.0f;   // Background hair-merge strength [0..1] (pre-warp coordinates)
+    bool hairBlurOnlyGuard = false;  // v3.9.8 (skin-d2): strict outside-face high-confidence hair guard during bokeh
     float occlusionShown = 1.0f; // Semantic occlusion strength [0..1] (motion & freshness gated)
     std::array<float, math::HairMaskTuning::kAffineSize> hairAffine = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
     std::array<float, math::HairMaskTuning::kAffineSize> occAffine = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
@@ -162,7 +163,13 @@ public:
     RenderPipeline(const RenderPipeline&) = delete;
     RenderPipeline& operator=(const RenderPipeline&) = delete;
 
-    void setAssets(const PipelineAssets& assets) { assets_ = assets; }
+    void setAssets(const PipelineAssets& assets) {
+        if (assets.virtualBgTex != assets_.virtualBgTex) {
+            vbgBlurValid_ = false;
+            cachedVbgTex_ = kInvalidTexture;
+        }
+        assets_ = assets;
+    }
     void resetTemporal();
     void resetPixelTemporal();
     void resetDeformerTemporal();
@@ -185,18 +192,21 @@ public:
 private:
     void ensureResources(int width, int height, bool useHalfFloat);
     void ensureStaticBuffers();
+    RenderTargetId ensureRt(RenderTargetId& rt, int w, int h, TextureFormat fmt);
     void renderGuidedFilter(TextureId srcTex, int width, int height, float eps, float evenness, float spread,
                             TextureId hairWeightTex = kInvalidTexture);
     void renderSkinMask(const float* landmarks478x2, float axisX, float axisY, float yawWeight,
                         bool frontFaceCw, int width, int height,
                         float relightStrength, math::RelightStyle relightStyle, bool useRelight3d,
                         float neckToneStrength, const float* bodyState7,
-                        bool clearFirst = true);
-    void blurSkinMask();
+                        bool clearFirst = true, float polyWeight = 1.0f);
+    void blurSkinMask(TextureId personMaskTex = kInvalidTexture, float personWeight = 0.0f);
     void renderHairAlpha(TextureId hairMaskTex, float hairShown, const float* hairAffine8,
                          TextureId occlusionMaskTex, float occlusionShown, const float* occAffine8,
                          const float* ovalState41, float aspect, bool clearRgbToZero,
-                         bool meshWarped, bool frontFaceCw);
+                         bool meshWarped, bool frontFaceCw,
+                         bool blurOnlyGuard = false,
+                         TextureId personMaskTex = kInvalidTexture, float personWeight = 0.0f);
     TextureId renderTemporalMatte(TextureId rawMaskTex, TextureId currentRgbTex, int srcW, int srcH,
                                   float matteTemporal, float matteSpatial);
     void renderMakeup(
@@ -228,6 +238,8 @@ private:
     int skinH_ = 0;
     int bgW_ = 0;
     int bgH_ = 0;
+    int bgSmallW_ = 0;
+    int bgSmallH_ = 0;
     bool halfFloatActive_ = false;
 
     // Full-res ping-pong render targets
@@ -246,8 +258,14 @@ private:
     RenderTargetId rtSkinMask_ = kInvalidRenderTarget;
     RenderTargetId rtSkinMaskTmp_ = kInvalidRenderTarget;
 
-    // Background bokeh / virtual background (1/4 res), temporal matte & merged person+hair mask
+    // Background bokeh / virtual background (1/4 res + optional 1/8 wide pyramid), temporal matte & merged person+hair mask
     RenderTargetId rtBg_[2] = {kInvalidRenderTarget, kInvalidRenderTarget};
+    RenderTargetId rtBgSmall_[2] = {kInvalidRenderTarget, kInvalidRenderTarget};
+    RenderTargetId rtVbgBlur_ = kInvalidRenderTarget;
+    TextureId cachedVbgTex_ = kInvalidTexture;
+    int cachedVbgW_ = 0;
+    int cachedVbgH_ = 0;
+    bool vbgBlurValid_ = false;
     RenderTargetId rtBgHair_ = kInvalidRenderTarget;
     RenderTargetId rtBgOut_ = kInvalidRenderTarget;
     RenderTargetId rtMatte_[2] = {kInvalidRenderTarget, kInvalidRenderTarget};

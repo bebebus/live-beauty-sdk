@@ -42,6 +42,7 @@ enum class ShaderId : uint8_t {
     kDownsample,
     kBlurRgb,
     kBlurAlpha,
+    kSkinMaskBlurPerson,
     kGuidedDiff,
     kGuidedCoeff,
     kGuidedWeightBlur,

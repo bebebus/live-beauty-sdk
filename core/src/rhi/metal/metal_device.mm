@@ -4,7 +4,9 @@
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -25,6 +27,9 @@ struct MetalDevice::Impl {
     id<MTLCommandBuffer> cmdBuf = nil;
     id<MTLRenderCommandEncoder> encoder = nil;
     MTLPixelFormat activeMtlFormat = MTLPixelFormatRGBA8Unorm;
+    bool gpuTimerArmed = false;
+    bool gpuTimerAttached = false;
+    std::shared_ptr<std::atomic<int64_t>> lastGpuNs = std::make_shared<std::atomic<int64_t>>(0);
 
     // Per-frame dynamic vertex buffer slab arena: prevents intra-frame VBO overwrites across
     // multi-pass / multi-slot / dual-face draws sharing one uncommitted MTLCommandBuffer.
@@ -89,8 +94,23 @@ struct MetalDevice::Impl {
     id<MTLCommandBuffer> ensureCmdBuf() {
         if (!cmdBuf) {
             cmdBuf = [queue commandBuffer];
+            gpuTimerAttached = false;
         }
         return cmdBuf;
+    }
+
+    void attachGpuTimerIfNeeded() {
+        if (!gpuTimerArmed || gpuTimerAttached || !cmdBuf) return;
+        gpuTimerAttached = true;
+        auto sink = lastGpuNs;
+        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            if (@available(iOS 10.3, macOS 10.15, *)) {
+                const CFTimeInterval dt = completed.GPUEndTime - completed.GPUStartTime;
+                if (dt > 0.0 && dt < 2.0) {
+                    sink->store(static_cast<int64_t>(dt * 1e9), std::memory_order_relaxed);
+                }
+            }
+        }];
     }
 
     MTLVertexDescriptor* vertexDescFor(VertexLayout layout) const {
@@ -161,6 +181,7 @@ struct MetalDevice::Impl {
             case ShaderId::kDownsample:      vsName = @"vs_down";      fsName = @"fs_down"; break;
             case ShaderId::kBlurRgb:         vsName = @"vs_blur";      fsName = @"fs_blur_rgb"; break;
             case ShaderId::kBlurAlpha:       vsName = @"vs_blur";      fsName = @"fs_blur_alpha"; break;
+            case ShaderId::kSkinMaskBlurPerson: vsName = @"vs_blur";   fsName = @"fs_skin_mask_blur_person"; break;
             case ShaderId::kGuidedDiff:         vsName = @"vs_blur";      fsName = @"fs_guided_diff"; break;
             case ShaderId::kGuidedCoeff:        vsName = @"vs_blur";      fsName = @"fs_guided_coeff"; break;
             case ShaderId::kGuidedWeightBlur:   vsName = @"vs_blur";      fsName = @"fs_guided_weight_blur"; break;
@@ -567,13 +588,40 @@ void MetalDevice::endPass() {
     impl_->activeMtlFormat = MTLPixelFormatRGBA8Unorm;
 }
 
+void MetalDevice::beginFrameGpuTimer() {
+    if (!impl_) return;
+    impl_->gpuTimerArmed = true;
+}
+
+void MetalDevice::endFrameGpuTimer() {
+    if (!impl_) return;
+    impl_->attachGpuTimerIfNeeded();
+    impl_->gpuTimerArmed = false;
+}
+
+int64_t MetalDevice::lastGpuFrameTimeNs() const {
+    return (impl_ && impl_->lastGpuNs) ? impl_->lastGpuNs->load(std::memory_order_relaxed) : 0;
+}
+
 void MetalDevice::flush() {
     if (!impl_) return;
     endPass();
     if (impl_->cmdBuf) {
-        [impl_->cmdBuf commit];
-        [impl_->cmdBuf waitUntilCompleted];
+        impl_->attachGpuTimerIfNeeded();
+        id<MTLCommandBuffer> cb = impl_->cmdBuf;
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (impl_->gpuTimerAttached) {
+            if (@available(iOS 10.3, macOS 10.15, *)) {
+                const CFTimeInterval dt = cb.GPUEndTime - cb.GPUStartTime;
+                if (dt > 0.0 && dt < 2.0) {
+                    impl_->lastGpuNs->store(static_cast<int64_t>(dt * 1e9), std::memory_order_relaxed);
+                }
+            }
+        }
         impl_->cmdBuf = nil;
+        impl_->gpuTimerAttached = false;
+        impl_->gpuTimerArmed = false;
     }
     impl_->activeSlab = 0;
     impl_->slabHead = 0;

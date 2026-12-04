@@ -42,7 +42,8 @@ void FaceMeshFrame::synthesizeIris(
     landmarks[(baseIdx + 4) * 2 + 1] = cy - r * aspect;
 }
 
-bool FaceMeshFrame::fillMeta(const float* landmarks, int coordCount, float aspect, float* outMeta) {
+bool FaceMeshFrame::fillMeta(
+    const float* landmarks, int coordCount, float aspect, float* outMeta, double maxYawRatio) {
     if (!landmarks || !outMeta || coordCount < kFaceCount * 2 || !std::isfinite(aspect) || aspect <= 0.0f) {
         return false;
     }
@@ -77,7 +78,7 @@ bool FaceMeshFrame::fillMeta(const float* landmarks, int coordCount, float aspec
     const double cheekMidX = 0.5 * (mx(132) + mx(361));
     const double cheekMidY = 0.5 * (my(132) + my(361));
     const double signedYaw = ((mx(1) - cheekMidX) * ux + (my(1) - cheekMidY) * uy) / span;
-    if (std::fabs(signedYaw) > kMaxYawRatio) return false;
+    if (std::fabs(signedYaw) > maxYawRatio) return false;
 
     const double rightWeight = 1.0 - detail::smoothstepd(0.36, 0.66, signedYaw);
     const double leftWeight = 1.0 - detail::smoothstepd(0.36, 0.66, -signedYaw);
@@ -118,7 +119,8 @@ bool FaceMeshFrame::fillMeta(const float* landmarks, int coordCount, float aspec
     return true;
 }
 
-bool FaceMeshFrame::fromMediaPipe(const float* mpXy, int pointCount, float aspect, FaceMeshFrame& out) {
+bool FaceMeshFrame::fromMediaPipe(
+    const float* mpXy, int pointCount, float aspect, FaceMeshFrame& out, double maxYawRatio) {
     if (!mpXy || pointCount < kFaceCount || !std::isfinite(aspect) || aspect <= 0.0f) return false;
     for (int idx : kRequiredCore) {
         if (!validPoint(mpXy, idx, -0.05f, 1.05f)) return false;
@@ -133,7 +135,7 @@ bool FaceMeshFrame::fromMediaPipe(const float* mpXy, int pointCount, float aspec
         out.landmarks[i * 2] = mpXy[i * 2];
         out.landmarks[i * 2 + 1] = 1.0f - mpXy[i * 2 + 1];
     }
-    if (!fillMeta(out.landmarks.data(), kCoordCount, aspect, out.meta.data())) return false;
+    if (!fillMeta(out.landmarks.data(), kCoordCount, aspect, out.meta.data(), maxYawRatio)) return false;
 
     bool hasIris = (pointCount >= kLandmarkCount);
     if (hasIris) {

@@ -647,8 +647,10 @@ bool FaceMeshDeformer::deform(
     }
 
     const auto& oval = FaceMeshTopology::kFaceOval;
+    // v3.9.8 (shape-6): Widen outer buffer transition ring and softly attenuate/smooth mid-ring contour carry
+    // so strong faceSlim/vFace never bends background doorframes into angular corner kinks.
     const float padMidBase = std::max(0.055f * fw, 0.048f * fh);
-    const float padOuterBase = std::max(0.185f * fw, 0.165f * fh);
+    const float padOuterBase = std::max(0.245f * fw, 0.220f * fh);
     for (int k = 0; k < FaceMeshTopology::kOvalVertexCount; ++k) {
         const int oi = oval[k];
         const float ox = srcMx_[oi], oy = srcMy_[oi];
@@ -692,8 +694,8 @@ bool FaceMeshDeformer::deform(
         dstMx_[mi] = midX; dstMy_[mi] = midY;
         if (faceMod > 0.0f || eyeMod > 0.0f) {
             const Vec2 mc = evalContour2D(midX, midY);
-            float mdx = mc.x + interiorMx_[oi] * kMidInteriorCarry;
-            float mdy = mc.y + interiorMy_[oi] * kMidInteriorCarry;
+            float mdx = mc.x * 0.52f + interiorMx_[oi] * (kMidInteriorCarry * 0.65f);
+            float mdy = mc.y * 0.52f + interiorMy_[oi] * (kMidInteriorCarry * 0.65f);
             if (sCranial > 1e-4f && (crownW > 0.0f || templeW > 0.0f)) {
                 const float liftV = sCranial * crownW * 0.072f * fh;
                 const float sideSgn = detail::smoothstep(-0.18f, 0.18f, cNu) * 2.0f - 1.0f;
@@ -706,13 +708,29 @@ bool FaceMeshDeformer::deform(
         }
 
         const float padOuter = std::max(padOuterBase + silExcess * 0.85f + outwardDisp * 1.50f,
-                                        padMid - cranialSpan + 0.115f * fw) +
+                                        padMid - cranialSpan + 0.165f * fw) +
                                sCranial * crownW * kCranialOuterPad * fh;
         const float bx = ox + rx * padOuter;
         const float by = oy + ry * padOuter;
         const int bi = FaceMeshTopology::kBufferOffset + k;
         srcMx_[bi] = bx; srcMy_[bi] = by;
         dstMx_[bi] = bx; dstMy_[bi] = by;
+    }
+    if (faceMod > 0.0f || eyeMod > 0.0f) {
+        std::array<float, FaceMeshTopology::kOvalVertexCount> smMidX{}, smMidY{};
+        constexpr int kN = FaceMeshTopology::kOvalVertexCount;
+        for (int k = 0; k < kN; ++k) {
+            const int prev = FaceMeshTopology::kMidBufferOffset + ((k + kN - 1) % kN);
+            const int curr = FaceMeshTopology::kMidBufferOffset + k;
+            const int next = FaceMeshTopology::kMidBufferOffset + ((k + 1) % kN);
+            smMidX[k] = 0.25f * dispMx_[prev] + 0.50f * dispMx_[curr] + 0.25f * dispMx_[next];
+            smMidY[k] = 0.25f * dispMy_[prev] + 0.50f * dispMy_[curr] + 0.25f * dispMy_[next];
+        }
+        for (int k = 0; k < kN; ++k) {
+            const int mi = FaceMeshTopology::kMidBufferOffset + k;
+            dispMx_[mi] = smMidX[k];
+            dispMy_[mi] = smMidY[k];
+        }
     }
 
     const float outerR = std::max(3.2f, std::max(fw, fh) * 5.0f);
@@ -888,6 +906,13 @@ bool FaceMeshDeformer::deform(
         if (targetLambda < 0.9999f || stillBad) {
             for (int i = 0; i < FaceMeshTopology::kFaceVertexCount; ++i) relax_[i] = savedRelax[i] * targetLambda;
             applyDisplacement();
+        }
+        // v3.9.8 (shape-7/shape-n2): Feed post-clamped relax_ back into relaxState_ so consecutive frames
+        // straddling a triangle-flip boundary recover smoothly over kRelaxTauUpMs instead of oscillating!
+        if (temporal) {
+            for (int i = 0; i < FaceMeshTopology::kFaceVertexCount; ++i) {
+                relaxState_[i] = std::min(relaxState_[i], relax_[i]);
+            }
         }
     }
 
@@ -1099,7 +1124,17 @@ void FaceMeshDeformer::transformIris(
     const float oldW = std::max(std::hypot(src[outer * 2] - src[inner * 2], (src[outer * 2 + 1] - src[inner * 2 + 1]) / aspect), 1e-4f);
     const float newW = std::max(std::hypot(warpedLandmarks_[outer * 2] - warpedLandmarks_[inner * 2],
                                            (warpedLandmarks_[outer * 2 + 1] - warpedLandmarks_[inner * 2 + 1]) / aspect), 1e-4f);
-    const float scale = detail::clampf(newW / oldW, 0.75f, 1.35f);
+    const float wScale = newW / oldW;
+    // v3.9.8 (shape-14): Isotropic iris scale blends horizontal & vertical eye enlargement (guarded against blinking).
+    const float oldH = std::hypot(src[top * 2] - src[bottom * 2], (src[top * 2 + 1] - src[bottom * 2 + 1]) / aspect);
+    float rawScale = wScale;
+    if (oldH >= 0.18f * oldW) {
+        const float newH = std::hypot(warpedLandmarks_[top * 2] - warpedLandmarks_[bottom * 2],
+                                      (warpedLandmarks_[top * 2 + 1] - warpedLandmarks_[bottom * 2 + 1]) / aspect);
+        const float hScale = detail::clampf(newH / oldH, 0.75f, 1.35f);
+        rawScale = 0.55f * wScale + 0.45f * hScale;
+    }
+    const float scale = detail::clampf(rawScale, 0.75f, 1.35f);
     for (int k = 0; k < 5; ++k) {
         const int idx = (baseIdx + k) * 2;
         warpedLandmarks_[idx] = newCx + (src[idx] - oldCx) * scale;
@@ -1115,7 +1150,7 @@ Vec2 FaceMeshDeformer::eyeEnlargeDelta(
     const float eDu = dx * ux + dy * uy;
     const float eDv = dx * vx + dy * vy;
     const float rx = 1.05f * eyeW;
-    const float ry = std::max(0.85f * eyeW, 1.6f * eyeH);
+    const float ry = std::max(0.74f * eyeW, 1.45f * eyeH);
     const float r = std::hypot(eDu / rx, eDv / ry);
     if (r >= 1.0f) return {0.0f, 0.0f};
     const float t = 1.0f - r * r;
@@ -1123,7 +1158,7 @@ Vec2 FaceMeshDeformer::eyeEnlargeDelta(
     if (eDv > 0.0f && browDistV > 0.005f) {
         w *= (1.0f - detail::smoothstep(0.50f * browDistV, 0.92f * browDistV, eDv));
     }
-    return {eDu * (strength * 0.28f * w), eDv * (strength * 0.36f * w)};
+    return {eDu * (strength * 0.26f * w), eDv * (strength * 0.29f * w)};
 }
 
 }  // namespace livebeauty::math
