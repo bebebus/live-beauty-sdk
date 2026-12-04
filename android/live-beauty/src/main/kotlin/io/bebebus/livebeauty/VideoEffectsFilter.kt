@@ -10,6 +10,7 @@ import android.os.Trace
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 /**
@@ -68,8 +69,8 @@ class VideoEffectsFilter(
      */
     @Volatile private var glThread: Thread? = null
     private val stale get() = released || Thread.currentThread() !== glThread
-    /** SET 已排队或已挂载；release 清除、initGlFilter 置位。见 claimAttach。 */
-    private val attachment = AtomicBoolean(false)
+    /** v3.9.14 (#10): 记录当前已排队/已挂载的宿主目标（GlInterface），跨目标或 release 后允许重新挂载。 */
+    private val attachedTarget = AtomicReference<Any?>(null)
     private var glContext: EGLContext? = null // 仅 GL 线程写；release 用它判断是否在本滤镜的活上下文里。
     private var originalRetried = false
     private var context: Context? = null
@@ -214,7 +215,7 @@ class VideoEffectsFilter(
      * GLHost.setFilter 只入队，filtersCount() 看不到排队中的 SET；同一实例 SET 两次会在活上下文里
      * release + initGl，重建全部 GL 对象并重启人脸跟踪。
      */
-    fun claimAttach(): Boolean = attachment.compareAndSet(false, true)
+    fun claimAttach(target: Any = this): Boolean = attachedTarget.getAndSet(target) !== target
     /** 人脸跟踪启用谓词（规格 4.2）；按住对比原画不算关闭（不重置代际），drawFilter 再经 TrackingGrace 决定启停。 */
     private fun wantsFace(value: VideoEffectsConfig) = faceHealthy && healthy && value.enabled &&
         (value.hasFaceReshape() || value.hasMakeup() || value.whiten > 0f ||
@@ -330,7 +331,6 @@ class VideoEffectsFilter(
         engine = null; engineHealthy = true; engineSync.reset(); engineStamps.reset()
         previousEngine?.let { try { it.onGlReleased(false) } catch (_: Exception) {} }
         released = false
-        attachment.set(true)
         glContext = EGL14.eglGetCurrentContext()
         this.context = context
         fallbackTexture = createFallbackTexture()
@@ -1282,7 +1282,7 @@ class VideoEffectsFilter(
      *   （submit 容忍已关闭）；旧 id 由下一次 initGlFilter 在新上下文里忘记，GL 对象随旧上下文销毁。
      */
     override fun release() {
-        attachment.set(false)
+        attachedTarget.set(null)
         val current = EGL14.eglGetCurrentContext()
         released = true
         if (current != EGL14.EGL_NO_CONTEXT && current == glContext) {

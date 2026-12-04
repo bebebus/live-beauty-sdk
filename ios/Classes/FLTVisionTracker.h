@@ -49,6 +49,9 @@ NS_ASSUME_NONNULL_BEGIN
 /** Notify tracker of app background/foreground transitions to halt Vision/ANE work safely. */
 - (void)setBackgrounded:(BOOL)backgrounded;
 
+/** v3.9.14 (#20): Synchronously drain any in-flight Vision/ANE work on the serial queue (call outside mutex). */
+- (void)waitUntilIdle;
+
 - (void)reset;
 
 @end

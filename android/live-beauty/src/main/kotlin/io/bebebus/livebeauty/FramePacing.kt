@@ -277,6 +277,12 @@ class FramePacing internal constructor(private val clock: PresentationClock) {
         audioLocked = false
     }
 
+    /** v3.9.14 (#25): 主线程，推流与录制均停止后解除音频锁定与待锁定标志，避免旧会话状态跨场残留。 */
+    fun markStreamStop() {
+        streamStartPending = false
+        audioLocked = false
+    }
+
     /**
      * 主线程：开预览、切镜头时声明新相机的时间戳来源（REALTIME 为 true，UNKNOWN 为 false，读不到为 null）。
      * 切镜头须在相机切换完成之后调用（旧相机已关、在途帧已画完），声明在下一个新相机帧上才消费（见 [decide]）。

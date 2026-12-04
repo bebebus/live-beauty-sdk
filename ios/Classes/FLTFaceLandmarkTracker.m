@@ -36,6 +36,9 @@
         _worker=dispatch_queue_create("io.bebebus.livebeauty.face-landmarks", attr);
         _lastSample=-1000; _lastSubmitted=-1;
 #if TARGET_OS_IOS
+        if ([NSThread isMainThread]) {
+            _inBackground = ([UIApplication sharedApplication].applicationState != UIApplicationStateActive);
+        }
         __weak typeof(self) weakSelf = self;
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         _resignObserver = [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification * _Nonnull note) {
@@ -64,6 +67,9 @@
     if (_bgObserver) [nc removeObserver:_bgObserver];
     if (_fgObserver) [nc removeObserver:_fgObserver];
 #endif
+}
+- (void)setBackgrounded:(BOOL)backgrounded {
+    @synchronized(self) { _inBackground = backgrounded; }
 }
 - (void)reset {
     @synchronized(self) { _epoch++; _geometry=nil; _lastSample=-1000; }

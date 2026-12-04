@@ -157,6 +157,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)resetTracking;
 
+/** v3.9.14 (#41): Explicitly propagate app background/foreground state when created off-main-thread. */
+- (void)setBackgrounded:(BOOL)backgrounded;
+
 /** Query live C++17 performance telemetry & resolved hardware tier. */
 - (NSDictionary<NSString *, NSNumber *> *)statsDictionary;
 

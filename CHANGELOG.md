@@ -18,6 +18,7 @@ Published release tags are immutable; any post-release fix is published as a new
   - Skipped redundant outer legacy `sampleLight` (`glReadPixels`) and legacy GLSL `warmup()` in `VideoEffectsFilter.render()` while the external C++ beauty engine is healthy (`#39`).
   - Added 2D sticker API (`setStickerAtSlot:` / `clearStickers`) to `FLTLiveBeautyMetalEngine`, updated `LiveBeautySdkPlugin.m` so 2D sticker calls never wipe 3D AR accessories (`#17`), and added modular `#if __has_include(<LiveBeautySDK/...>)` header imports to `LiveBeautySdkPlugin.h` (`#16`).
   - Released the previous `LiveBeautyProcessor` via `onGlReleased(false)` on Flutter Android `"dispose"` (`#18`).
+  - Synced Round 7 dual-platform host hardening: `FLTVisionTracker.waitUntilIdle` background queue draining (`#20`), Vision tracker reset on beauty disable (`#22`), main-thread `applicationState` background initialization & explicit `setBackgrounded:` (`#41`), per-target `VideoEffectsFilter.claimAttach(target)` (`#10`), and `FramePacing.markStreamStop()` (`#25`).
 
 ## [3.9.13] - 2026-12-04
 

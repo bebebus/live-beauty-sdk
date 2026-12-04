@@ -317,7 +317,13 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
         _lastLightSampleMs = INT64_MIN;
         _lightLuma = 0.30f;
         _explicitBlendshapes = false;
-        _inBackground.store(false);
+        bool initiallyBackgrounded = false;
+#if TARGET_OS_IOS
+        if ([NSThread isMainThread]) {
+            initiallyBackgrounded = ([UIApplication sharedApplication].applicationState != UIApplicationStateActive);
+        }
+#endif
+        _inBackground.store(initiallyBackgrounded, std::memory_order_release);
         _device = std::make_unique<livebeauty::rhi::metal::MetalDevice>();
         if (_device->isReady()) {
             _engine = std::make_shared<livebeauty::LiveBeautyEngine>(*_device);
@@ -328,6 +334,9 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
             _engine->setHardwareProfile(gpuName ? std::string(gpuName) : std::string("Apple GPU"), cores, ramMb);
             CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, _device->nativeDevice(), nullptr, &_textureCache);
             _visionTracker = [[FLTVisionTracker alloc] init];
+            if (initiallyBackgrounded) {
+                [_visionTracker setBackgrounded:YES];
+            }
         }
 #if TARGET_OS_IOS
         FLTLiveBeautyMetalEngine* __weak weakSelf = self;
@@ -343,6 +352,8 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
             if (!strong) return;
             strong->_inBackground.store(true, std::memory_order_release);
             [strong->_visionTracker setBackgrounded:YES];
+            // v3.9.14 (#20): Drain in-flight Vision/ANE requests outside _mutex before app suspends.
+            [strong->_visionTracker waitUntilIdle];
         }];
         _fgObserver = [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification* _Nonnull) {
             FLTLiveBeautyMetalEngine* strong = weakSelf;
@@ -415,6 +426,9 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
         if (!config[@"chromaKeySmoothness"]) parsed.chromaKeySmoothness = cur.chromaKeySmoothness;
         if (!config[@"chromaKeyDespill"]) parsed.chromaKeyDespill = cur.chromaKeyDespill;
         _engine->setConfig(parsed);
+        if (!parsed.enabled) {
+            [_visionTracker reset];
+        }
     }
 }
 
@@ -640,6 +654,11 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
     if (_engine) _engine->resetTracking();
     if (_textureCache) CVMetalTextureCacheFlush(_textureCache, 0);
     [_visionTracker reset];
+}
+
+- (void)setBackgrounded:(BOOL)backgrounded {
+    _inBackground.store(backgrounded == YES, std::memory_order_release);
+    [_visionTracker setBackgrounded:backgrounded];
 }
 
 - (void)setAmbientR:(float)r g:(float)g b:(float)b {

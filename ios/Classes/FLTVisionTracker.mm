@@ -102,6 +102,12 @@
     _inBackground.store(backgrounded == YES, std::memory_order_release);
 }
 
+- (void)waitUntilIdle {
+    if (_queue) {
+        dispatch_sync(_queue, ^{});
+    }
+}
+
 - (void)reset {
     _epoch.fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> guard(_lock);
