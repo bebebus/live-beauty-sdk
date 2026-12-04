@@ -2546,12 +2546,12 @@ void testV396AuditFixesMath() {
         MultiFaceTracker::RawFaceInput onlyB[1] = {{mpB.data(), 478}};
         EXPECT_TRUE(tracker.submitFaces(1000, onlyA, 1, 720, 1280, 1000, nullptr, nullptr, nullptr, /*maxFaces=*/1) == 1);
         tracker.update(1000);
-        // v3.9.7 (tracking-k1 P1): Single-face far jump requires 3 consecutive consistent frames to rewrite slot 0
-        // (prevents 1-2 frame background hijack while still never routing to unrendered slot 1!).
-        EXPECT_TRUE(tracker.submitFaces(1033, onlyB, 1, 720, 1280, 1033, nullptr, nullptr, nullptr, /*maxFaces=*/1) == 1);
+        // v3.9.11 (#13): Single-face far jump requires 3 consecutive consistent frames to rewrite slot 0;
+        // rejected frames 1..2 return 0 accepted faces so engine releases ROI & clears expressions cleanly.
+        EXPECT_TRUE(tracker.submitFaces(1033, onlyB, 1, 720, 1280, 1033, nullptr, nullptr, nullptr, /*maxFaces=*/1) == 0);
         EXPECT_TRUE(tracker.slot(0).latest() == 1000);
         EXPECT_TRUE(tracker.slot(1).latest() == kTimeInvalid);
-        EXPECT_TRUE(tracker.submitFaces(1066, onlyB, 1, 720, 1280, 1066, nullptr, nullptr, nullptr, /*maxFaces=*/1) == 1);
+        EXPECT_TRUE(tracker.submitFaces(1066, onlyB, 1, 720, 1280, 1066, nullptr, nullptr, nullptr, /*maxFaces=*/1) == 0);
         EXPECT_TRUE(tracker.slot(0).latest() == 1000);
         EXPECT_TRUE(tracker.submitFaces(1099, onlyB, 1, 720, 1280, 1099, nullptr, nullptr, nullptr, /*maxFaces=*/1) == 1);
         EXPECT_TRUE(tracker.slot(0).latest() == 1099);
@@ -3561,6 +3561,55 @@ void testV3910DeepAuditMathFixes() {
         // Output left edge (x=2) must map to x=56..58 => hair > 200; center (x=64) => background (hair == 0)
         EXPECT_TRUE(hair[64 * FaceParsingMapper::kOutSize + 2] > 200);
         EXPECT_TRUE(hair[64 * FaceParsingMapper::kOutSize + 64] == 0);
+    }
+    // v3.9.11 (#12, #13): mid-buffer local relaxation & single-face jump hysteresis returns 0 when rejected
+    {
+        // #13: In single-face mode, a lone far-away candidate rejected during hysteresis streak 1..2
+        // MUST return 0 (not 1), and only return 1 once accepted on streak == 3.
+        constexpr float kAspect = 9.0f / 16.0f;
+        auto makeMpAt = [&](float cx, float cy, float fw, std::array<float, FaceMeshFrame::kCoordCount>& mp) {
+            std::array<float, FaceMeshFrame::kCoordCount> gl{};
+            makeCanonicalFace(kAspect, cx, cy, fw, 0.0f, 0.0f, 0.0f, gl);
+            for (int i = 0; i < FaceMeshFrame::kLandmarkCount; ++i) {
+                mp[i * 2] = gl[i * 2];
+                mp[i * 2 + 1] = 1.0f - gl[i * 2 + 1];
+            }
+        };
+        std::array<float, FaceMeshFrame::kCoordCount> mpMain{}, mpPoster{};
+        makeMpAt(0.25f, 0.50f, 0.22f, mpMain);
+        makeMpAt(0.80f, 0.50f, 0.22f, mpPoster);
+
+        MultiFaceTracker tr;
+        tr.setAspect(kAspect);
+        MultiFaceTracker::RawFaceInput rMain{mpMain.data(), FaceMeshFrame::kLandmarkCount};
+        MultiFaceTracker::RawFaceInput rPoster{mpPoster.data(), FaceMeshFrame::kLandmarkCount};
+        EXPECT_TRUE(tr.submitFaces(1000, &rMain, 1, 720, 1280, 1000, nullptr, nullptr, nullptr, 1) == 1);
+        float outFw = -1.0f;
+        EXPECT_TRUE(tr.submitFaces(1033, &rPoster, 1, 720, 1280, 1033, nullptr, nullptr, &outFw, 1) == 0);
+        EXPECT_TRUE(tr.submitFaces(1066, &rPoster, 1, 720, 1280, 1066, nullptr, nullptr, &outFw, 1) == 0);
+        EXPECT_TRUE(tr.submitFaces(1099, &rPoster, 1, 720, 1280, 1099, nullptr, nullptr, &outFw, 1) == 1);
+        EXPECT_TRUE(outFw > 0.15f);
+    }
+    {
+        // #12: Outward forehead/chin deformation compressing outer-cushion triangles must still keep all
+        // deformable triangles valid and preserve inner eye/nose displacement without unnecessary global collapse.
+        constexpr float kAspect = 9.0f / 16.0f;
+        std::array<float, FaceMeshFrame::kCoordCount> lm{};
+        makeCanonicalFace(kAspect, 0.50f, 0.50f, 0.44f, 0.0f, 0.0f, 0.0f, lm);
+        float m[FaceMeshFrame::kMetaSize]{};
+        EXPECT_TRUE(FaceMeshFrame::fillMeta(lm.data(), FaceMeshFrame::kCoordCount, kAspect, m));
+        FaceMeshDeformer def;
+        FaceMeshDeformer::Params p{};
+        p.cranialTop = 1.0f;
+        p.foreheadShape = 1.0f;
+        p.chinShape = 1.0f;
+        p.eyeEnlarge = 0.70f;
+        EXPECT_TRUE(def.deform(lm.data(), kAspect, m[2], m[3], m[4], m[5],
+                               m[7], m[8], m[9], 1.0f, 1.0f, 1.0f, p));
+        const float* wl = def.warpedLandmarks();
+        const float oldH = std::hypot(lm[159 * 2] - lm[145 * 2], (lm[159 * 2 + 1] - lm[145 * 2 + 1]) / kAspect);
+        const float newH = std::hypot(wl[159 * 2] - wl[145 * 2], (wl[159 * 2 + 1] - wl[145 * 2 + 1]) / kAspect);
+        EXPECT_TRUE(newH > oldH * 1.05f);
     }
 }
 

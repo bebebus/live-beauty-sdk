@@ -298,6 +298,8 @@ object NativeBeautyBridge {
     ): Boolean
     /** 读取 C++17 内核实时性能遥测：[lastMs, emaMs, fps, loadLevel, facePresence, hairShown, activePassesMask, frameCount, activeFaces, displayTs, resolvedTier]。 */
     @JvmStatic external fun nativeGetStats(handle: Long, outStats: FloatArray)
+    /** v3.9.11 (#36): 以 64 位整型精确读取当前输出帧时间戳（避免 32 位 Float 尾数截断毫秒时钟）。 */
+    @JvmStatic external fun nativeGetDisplayedTimestampMs(handle: Long): Long
     /** v3.6: 配置演播室绿幕/蓝幕 YCbCr 色度抠像（keyColor: "green" / "blue"）与边缘抑色（despill）。 */
     @JvmStatic external fun nativeSetChromaKey(
         handle: Long,

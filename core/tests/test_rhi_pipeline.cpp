@@ -3961,6 +3961,113 @@ void testV3910Step2PipelineAndRhiFixes() {
 #endif
 }
 
+void testV3911AuditPipelineFixes() {
+    // 1. #10: FrameDelayRing resets cleanly across bypass/compareOriginal and timestamp pauses
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        engine.setHardwareProfile("Adreno (TM) 750", 8, 12288);
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.smoothing = 0.5f;
+        cfg.frameDelayFrames = 3;
+        engine.setConfig(cfg);
+
+        for (int f = 0; f < 5; ++f) {
+            const int64_t ts = 1000 + f * 33;
+            engine.processFrame(camTex, 720, 1280, ts, ts);
+        }
+        EXPECT_TRUE(engine.stats().displayedTimestampMs == 1000 + 1 * 33);
+
+        // Toggle compareOriginal (bypass) -> must clear stale delay ring
+        cfg.compareOriginal = true;
+        engine.setConfig(cfg);
+        engine.processFrame(camTex, 720, 1280, 5000, 5000);
+        EXPECT_TRUE(engine.stats().displayedTimestampMs == 5000);
+
+        // Resume beauty 1s later -> MUST emit fresh timestamp 6000, never stale pre-pause ~1066ms!
+        cfg.compareOriginal = false;
+        engine.setConfig(cfg);
+        engine.processFrame(camTex, 720, 1280, 6000, 6000);
+        EXPECT_TRUE(engine.stats().displayedTimestampMs == 6000);
+
+        // Also test >500ms pause gap without bypass (e.g. background suspension)
+        engine.processFrame(camTex, 720, 1280, 6033, 6033);
+        engine.processFrame(camTex, 720, 1280, 6066, 6066);
+        engine.processFrame(camTex, 720, 1280, 9000, 9000);
+        EXPECT_TRUE(engine.stats().displayedTimestampMs == 9000);
+        engine.releaseGpuResources();
+    }
+
+    // 2. #11: submitAuxRgbaSample(!hasBounds) MUST preserve externally submitted neural residual tensor
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        engine.setHardwareProfile("Adreno (TM) 750", 8, 12288);
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.smoothing = 0.4f;
+        engine.setConfig(cfg);
+
+        std::vector<float> tensor(16 * 16 * 4, 0.25f);
+        EXPECT_TRUE(engine.submitNeuralResidualTensor(tensor.data(), 4, 16, 16, CropRect{0.2f, 0.2f, 0.6f, 0.6f}, 0.8f));
+
+        // Call submitAuxRgbaSample while no face bounds exist -> must NOT wipe external residual!
+        std::vector<uint8_t> auxRgba(64 * 64 * 4, 128);
+        EXPECT_TRUE(!engine.submitAuxRgbaSample(auxRgba.data(), 64, 64, 0.5f));
+
+        dev.calls.clear();
+        engine.processFrame(camTex, 720, 1280, 1033, 1033);
+        bool sawResidual = false;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kAiResidualBlend) sawResidual = true;
+        }
+        EXPECT_TRUE(sawResidual);
+        engine.releaseGpuResources();
+    }
+
+    // 3. #14: naturalStudio (teethWhiten > 0, hasMakeup() == false) still gates teethWhiten via lowerMakeupKeep
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        engine.setHardwareProfile("Adreno (TM) 750", 8, 12288);
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        BeautyConfig cfg = BeautyConfig::naturalStudio();
+        cfg.enabled = true;
+        cfg.teethWhiten = 0.60f;
+        EXPECT_TRUE(!cfg.hasMakeup());
+        engine.setConfig(cfg);
+
+        std::array<float, FaceMeshFrame::kCoordCount> mpXy{};
+        makeMediaPipeFace(720.0f / 1280.0f, mpXy);
+        for (int f = 0; f < 4; ++f) {
+            const int64_t ts = 2000 + f * 33;
+            engine.submitFaceLandmarks(ts, mpXy.data(), 478, 720, 1280, ts);
+            engine.processFrame(camTex, 720, 1280, ts, ts);
+        }
+        // Submit 6-class logits with heavy lower-face foreign occlusion (class 5 = accessories/object everywhere)
+        std::vector<float> logits(16 * 16 * 6, -5.0f);
+        for (int i = 0; i < 16 * 16; ++i) logits[static_cast<size_t>(i * 6 + 5)] = 6.0f;
+        EXPECT_TRUE(engine.submitMulticlass6Logits(logits.data(), 16, 16, 2132));
+        engine.submitFaceLandmarks(2132, mpXy.data(), 478, 720, 1280, 2132);
+        dev.calls.clear();
+        engine.processFrame(camTex, 720, 1280, 2132, 2132);
+
+        float teethUniform = -1.0f;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kRetouchEyeTeeth && c.uniforms.count >= 1) {
+                teethUniform = c.uniforms.v[0].z;
+            }
+        }
+        // Lower-face occlusion must attenuate teethWhiten significantly below 0.60 (or skip pass entirely)
+        EXPECT_TRUE(teethUniform < 0.25f);
+        engine.releaseGpuResources();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3989,6 +4096,7 @@ int main() {
     testV399CodeReviewPipelineFixes();
     testV3910Step1PipelineFixes();
     testV3910Step2PipelineAndRhiFixes();
+    testV3911AuditPipelineFixes();
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty RHI & RenderPipeline tests passed!\n";
         return 0;

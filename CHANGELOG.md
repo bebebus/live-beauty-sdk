@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.9.11] - 2026-12-04
+
+### Fixed
+- **C++ Core, Math, RHI & JNI (`RenderPipeline`, `LiveBeautyEngine`, `FaceMeshDeformer`, `MultiFaceTracker`, `GlesDevice`, `MetalDevice`, `live_beauty_jni.cpp`, `NativeBeautyBridge.kt`)**:
+  - Added `RenderPipeline::resetFrameDelay()` and reset the delay ring buffer on bypass, `delayFrames == 0`, clock reversal, or `>500ms` gap so stale frames never resurface on delay re-enable (`#10`).
+  - Guarded external neural residual staging in `LiveBeautyEngine::submitNeuralResidualTensor` so `!hasBounds` never discards externally staged tensors (`#11`).
+  - Mapped mid-buffer vertices `[kMidBufferOffset, kBufferOffset)` to `kFaceOval[v - kMidBufferOffset]` during the 4-pass local relaxation loop in `FaceMeshDeformer`, eliminating radial shear distortion around the jawline buffer (`#12`).
+  - Fixed `MultiFaceTracker::submitFaces` to return the actual assigned face count (`0` + `submitAllMiss` when a lone jump-hysteresis candidate is rejected) instead of returning `1` with an unupdated stale slot (`#13`).
+  - Split `wantMakeupOcc` vs `wantLowerOccGate` (`hasMakeup() || teethWhiten > 1e-4f`) in `LiveBeautyEngine::processFrame` so teeth whitening without lip/cheek makeup still receives lower-face occlusion gating (`#14`).
+  - Hardened `nativeReleaseGpu` in `live_beauty_jni.cpp` to clear `handle->assets`, occlusion masks, AI residuals, stickers, and AR3D accessories across EGL context loss (`#15`).
+  - Added `GlesDevice::frameGpuWorkEncoded_` to reset `lastGpuFrameTimeNs_ = 0` on zero-draw passthrough frames (`#35`).
+  - Clamped `nativeGetStats` output length via `std::min<jsize>(len, 11)` and exposed `nativeGetDisplayedTimestampMs(handle: Long): Long` in JNI/Kotlin (`#36`).
+  - Added `MetalDevice::lastFlushSucceeded()` checking `MTLCommandBufferStatusCompleted` so hosts can detect and safely bypass background GPU submission failures (`#42`).
+- **Standalone iOS Bridge (`FLTLiveBeautyMetalEngine.mm`)**:
+  - Preserved active background mode, virtual background strength, and chroma key state when omitted in partial `setConfiguration:` updates (`#16`), and clamped `triggerRule` to `[0, 10]` (`#37`).
+
 ## [3.9.10] - 2026-12-04
 
 ### Fixed

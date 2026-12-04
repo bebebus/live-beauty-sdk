@@ -844,22 +844,29 @@ bool FaceMeshDeformer::deform(
     // including slender mouth-corner/lip-seam triangles on close-up big faces (fw capped at 0.45).
     const float fwCap = std::min(fw, 0.45f);
     const float minVerifyTriArea2 = 7.2e-5f * fwCap * fwCap;
+    // v3.9.11 (#12): Map mid-buffer vertices [kMidBufferOffset, kBufferOffset) to their controlling oval vertex
+    // so compressed inner/outer cushion triangles relax locally instead of falling into global bisection collapse.
+    auto ctrlIdx = [](int v) -> int {
+        if (v < FaceMeshTopology::kFaceVertexCount) return v;
+        if (v < FaceMeshTopology::kBufferOffset) return FaceMeshTopology::kFaceOval[v - FaceMeshTopology::kMidBufferOffset];
+        return -1;
+    };
     for (int k = 0; k < 4; ++k) {
         bool anyBad = false;
         for (int t = 0; t < FaceMeshTopology::kDeformableTriangleCount; ++t) {
             if (triFront_[t] <= 0.05f || std::fabs(triOrig_[t]) < minVerifyTriArea2) continue;
             if (areaRatio(t) < 0.05f) {
-                const int a = indices[t * 3];
-                const int b = indices[t * 3 + 1];
-                const int c = indices[t * 3 + 2];
+                const int ca = ctrlIdx(indices[t * 3]);
+                const int cb = ctrlIdx(indices[t * 3 + 1]);
+                const int cc = ctrlIdx(indices[t * 3 + 2]);
                 float m = 1.0f;
-                if (a < FaceMeshTopology::kFaceVertexCount) m = std::min(m, relax_[a]);
-                if (b < FaceMeshTopology::kFaceVertexCount) m = std::min(m, relax_[b]);
-                if (c < FaceMeshTopology::kFaceVertexCount) m = std::min(m, relax_[c]);
+                if (ca >= 0) m = std::min(m, relax_[ca]);
+                if (cb >= 0) m = std::min(m, relax_[cb]);
+                if (cc >= 0) m = std::min(m, relax_[cc]);
                 const float clamped = m * 0.7f;
-                if (a < FaceMeshTopology::kFaceVertexCount) relax_[a] = clamped;
-                if (b < FaceMeshTopology::kFaceVertexCount) relax_[b] = clamped;
-                if (c < FaceMeshTopology::kFaceVertexCount) relax_[c] = clamped;
+                if (ca >= 0) relax_[ca] = clamped;
+                if (cb >= 0) relax_[cb] = clamped;
+                if (cc >= 0) relax_[cc] = clamped;
                 anyBad = true;
             }
         }

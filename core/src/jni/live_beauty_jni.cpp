@@ -88,6 +88,14 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeReleaseGpu(JNIEnv*, jclass, 
     // Clear GlesDevice tables first (with glDelete* only if contextAlive), then reset Engine/RenderPipeline handles unconditionally
     handle->device.releaseAll(contextAlive == JNI_TRUE);
     handle->engine.releaseGpuResources();
+    // v3.9.11 (#15): Also clear external wrapped TextureId references so reusing this handle after EGL rebuild
+    // never samples unbound black GL texture 0 through stale handle->assets / stickers / AR3D slots.
+    handle->assets = livebeauty::rhi::PipelineAssets{};
+    handle->engine.setAssets(handle->assets);
+    handle->engine.setOcclusionMask(livebeauty::rhi::kInvalidTexture);
+    handle->engine.setAiResidual(livebeauty::rhi::kInvalidTexture, {}, 0.0f);
+    handle->engine.clearStickers();
+    handle->engine.clearAr3dAccessories();
 }
 
 JNIEXPORT void JNICALL
@@ -715,8 +723,16 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeGetStats(
         static_cast<float>(st.displayedTimestampMs >= 0 ? st.displayedTimestampMs : 0),
         static_cast<float>(st.resolvedTier),
     };
-    const jsize count = (len >= 11) ? 11 : ((len >= 10) ? 10 : 8);
+    const jsize count = std::min<jsize>(len, 11);
     env->SetFloatArrayRegion(outStats, 0, count, vals);
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeGetDisplayedTimestampMs(
+    JNIEnv*, jclass, jlong ptr) {
+    auto* handle = fromHandle(ptr);
+    if (!handle) return -1;
+    return static_cast<jlong>(handle->engine.stats().displayedTimestampMs);
 }
 
 JNIEXPORT void JNICALL

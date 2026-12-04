@@ -510,6 +510,7 @@ void GlesDevice::prewarmShader(ShaderId shader) {
 
 void GlesDevice::beginFrameGpuTimer() {
     ensureExtensionsProbed();
+    frameGpuWorkEncoded_ = false;
     if (!timerQuerySupported_) return;
     constexpr uint32_t kGlTimeElapsedExt = 0x88BF;
     constexpr uint32_t kGlQueryResultAvailableExt = 0x8867;
@@ -524,7 +525,7 @@ void GlesDevice::beginFrameGpuTimer() {
             glGetIntegerv(kGlGpuDisjointExt, &disjoint);
             uint64_t elapsedNs = 0;
             fnGetQueryObjectui64v_(timerQueries_[timerSlot_], kGlQueryResultExt, &elapsedNs);
-            if (!disjoint && elapsedNs > 0 && elapsedNs < 500000000ULL) {
+            if (!disjoint && elapsedNs < 500000000ULL) {
                 lastGpuFrameTimeNs_ = static_cast<int64_t>(elapsedNs);
             }
             timerPending_[timerSlot_] = false;
@@ -537,6 +538,11 @@ void GlesDevice::beginFrameGpuTimer() {
 }
 
 void GlesDevice::endFrameGpuTimer() {
+    if (!frameGpuWorkEncoded_) {
+        // v3.9.11 (#35): Zero-draw passthrough frames reset reported GPU frame time immediately
+        // instead of holding stale telemetry from the last active beauty frame.
+        lastGpuFrameTimeNs_ = 0;
+    }
     if (!timerActive_ || !timerQuerySupported_) return;
     constexpr uint32_t kGlTimeElapsedExt = 0x88BF;
     fnEndQuery_(kGlTimeElapsedExt);
@@ -547,6 +553,7 @@ void GlesDevice::endFrameGpuTimer() {
 
 void GlesDevice::beginPass(RenderTargetId rt, int viewportW, int viewportH, LoadOp loadOp, const Vec4& clearColor) {
     ensureExtensionsProbed();
+    frameGpuWorkEncoded_ = true;
     auto it = rts_.find(rt);
     const uint32_t fbo = (it != rts_.end()) ? it->second.fbo : 0u;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);

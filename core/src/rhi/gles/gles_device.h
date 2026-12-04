@@ -125,6 +125,7 @@ private:
     std::array<bool, kTimerRingSize> timerPending_{};
     int timerSlot_ = 0;
     bool timerActive_ = false;
+    bool frameGpuWorkEncoded_ = false;
     int64_t lastGpuFrameTimeNs_ = 0;
 
     std::array<ProgramCache, static_cast<size_t>(ShaderId::kCount)> programs_{};

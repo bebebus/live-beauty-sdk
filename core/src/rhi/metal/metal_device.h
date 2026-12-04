@@ -60,6 +60,7 @@ public:
     void beginFrameGpuTimer() override;
     void endFrameGpuTimer() override;
     int64_t lastGpuFrameTimeNs() const override;
+    bool lastFlushSucceeded() const;
     void flush() override;
 
 private:

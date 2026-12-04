@@ -357,11 +357,18 @@ void RenderPipeline::ensureResources(int width, int height, bool useHalfFloat) {
     }
 }
 
+void RenderPipeline::resetFrameDelay() {
+    delayWriteIdx_ = 0;
+    delayCount_ = 0;
+    for (int i = 0; i < kMaxDelaySlots; ++i) delayStamps_[i] = kTimeInvalid;
+}
+
 void RenderPipeline::pushFrameDelay(
     TextureId inputTex, int64_t inputTsMs, int delayFrames, int width, int height,
     TextureId& outTex, int64_t& outTsMs) {
     const int d = std::clamp(delayFrames, 0, kMaxDelaySlots - 1);
     if (d <= 0 || inputTex == kInvalidTexture || width <= 0 || height <= 0) {
+        resetFrameDelay();
         outTex = inputTex;
         outTsMs = inputTsMs;
         return;
@@ -376,6 +383,14 @@ void RenderPipeline::pushFrameDelay(
         delayH_ = height;
         delayWriteIdx_ = 0;
         delayCount_ = 0;
+    } else if (delayCount_ > 0) {
+        // v3.9.11 (#10): Reset ring across timestamp reversals or >500ms pauses/gaps so stale pre-pause
+        // frames and outdated timestamps are never emitted on resume.
+        const int prevSlot = (delayWriteIdx_ + kMaxDelaySlots - 1) % kMaxDelaySlots;
+        const int64_t prevStamp = delayStamps_[prevSlot];
+        if (prevStamp != kTimeInvalid && (inputTsMs < prevStamp || (inputTsMs - prevStamp) > 500)) {
+            resetFrameDelay();
+        }
     }
 
     const int writeSlot = delayWriteIdx_;

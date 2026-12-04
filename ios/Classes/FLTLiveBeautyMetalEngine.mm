@@ -327,9 +327,19 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
 
 - (void)setConfiguration:(NSDictionary<NSString*, id>*)config {
     if (!config) return;
-    const auto parsed = parseObjcConfig(config);
+    auto parsed = parseObjcConfig(config);
     std::lock_guard<std::mutex> lock(_mutex);
-    if (_engine) _engine->setConfig(parsed);
+    if (_engine) {
+        // v3.9.11 (#16): Preserve active virtual background / chroma key settings unless explicitly overridden.
+        const auto& cur = _engine->config();
+        if (!config[@"backgroundMode"]) parsed.backgroundMode = cur.backgroundMode;
+        if (!config[@"virtualBgStrength"]) parsed.virtualBgStrength = cur.virtualBgStrength;
+        if (!config[@"chromaKeyColor"]) parsed.chromaKeyColor = cur.chromaKeyColor;
+        if (!config[@"chromaKeySimilarity"]) parsed.chromaKeySimilarity = cur.chromaKeySimilarity;
+        if (!config[@"chromaKeySmoothness"]) parsed.chromaKeySmoothness = cur.chromaKeySmoothness;
+        if (!config[@"chromaKeyDespill"]) parsed.chromaKeyDespill = cur.chromaKeyDespill;
+        _engine->setConfig(parsed);
+    }
 }
 
 - (BOOL)setAssetImage:(nullable CGImageRef)image forSlot:(NSString*)slot {
@@ -653,7 +663,7 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
     cfg.springStiffness = springStiffness;
     cfg.springDamping = springDamping;
     cfg.headOcclusion = (headOcclusion == YES);
-    const auto trig = static_cast<livebeauty::bundle::BundleTriggerRule>(std::clamp(triggerRule, 0, 6));
+    const auto trig = static_cast<livebeauty::bundle::BundleTriggerRule>(std::clamp(triggerRule, 0, 10));
     _engine->setAr3dAccessory(slot, cfg, trig);
 }
 

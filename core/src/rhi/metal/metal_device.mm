@@ -33,6 +33,7 @@ struct MetalDevice::Impl {
     bool pendingFrameFlushMeasure = false;
     int64_t frameGpuAccumNs = 0;
     std::atomic<int64_t> lastGpuNs{0};
+    std::atomic<bool> lastFlushOk{true};
 
     // Per-frame dynamic vertex buffer slab arena: prevents intra-frame VBO overwrites across
     // multi-pass / multi-slot / dual-face draws sharing one uncommitted MTLCommandBuffer.
@@ -611,16 +612,23 @@ int64_t MetalDevice::lastGpuFrameTimeNs() const {
     return impl_ ? impl_->lastGpuNs.load(std::memory_order_relaxed) : 0;
 }
 
+bool MetalDevice::lastFlushSucceeded() const {
+    return impl_ ? impl_->lastFlushOk.load(std::memory_order_relaxed) : false;
+}
+
 void MetalDevice::flush() {
     if (!impl_) return;
     endPass();
+    bool flushOk = true;
     if (impl_->cmdBuf) {
         id<MTLCommandBuffer> cb = impl_->cmdBuf;
         [cb commit];
         [cb waitUntilCompleted];
+        // v3.9.11 (#42): Surface GPU command-buffer errors so host drops unwritten/corrupt output frames.
+        flushOk = (cb.status == MTLCommandBufferStatusCompleted);
         if (impl_->gpuTimerArmed || impl_->pendingFrameFlushMeasure) {
             if (@available(iOS 10.3, macOS 10.15, *)) {
-                if (cb.status == MTLCommandBufferStatusCompleted &&
+                if (flushOk &&
                     cb.GPUStartTime > 0.0 && cb.GPUEndTime > cb.GPUStartTime) {
                     const CFTimeInterval dt = cb.GPUEndTime - cb.GPUStartTime;
                     if (dt < 2.0) {
@@ -635,6 +643,7 @@ void MetalDevice::flush() {
         }
         impl_->cmdBuf = nil;
     }
+    impl_->lastFlushOk.store(flushOk, std::memory_order_relaxed);
     impl_->activeSlab = 0;
     impl_->slabHead = 0;
     for (auto it = impl_->textures.begin(); it != impl_->textures.end(); ) {

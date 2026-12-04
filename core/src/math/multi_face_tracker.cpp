@@ -260,19 +260,19 @@ int MultiFaceTracker::submitFaces(
 
     // Post-assignment per-slot hysteresis check: steep yaw (0.72..0.78) is ONLY valid when continuing that exact
     // actively-tracked slot within its spatial gate (never spawning into an empty/expired slot).
-    int rejectedYaw = 0;
     for (int s = 0; s < kMaxFaces; ++s) {
         if (assign[s] >= 0) {
             const auto& p = parsed[assign[s]];
             if (std::fabs(p.mesh.signedYaw()) > FaceMeshFrame::kMaxYawRatio &&
                 (!isSlotActivelyTracked(s) || !withinGate(s, p))) {
                 assign[s] = -1;
-                ++rejectedYaw;
             }
         }
     }
-    validCount = std::max(0, validCount - rejectedYaw);
-    if (validCount == 0) {
+    // v3.9.11 (#13): Count actually-assigned slots (covers both steep-yaw rejection and single-face jump hysteresis)
+    // so rejected lone candidates return 0 instead of falsely reporting 1 accepted face.
+    const int assignedCount = (assign[0] >= 0 ? 1 : 0) + (assign[1] >= 0 ? 1 : 0);
+    if (assignedCount == 0) {
         submitAllMiss(sampleTsMs);
         return 0;
     }
@@ -294,7 +294,7 @@ int MultiFaceTracker::submitFaces(
             timelines_[s].addMiss(sampleTsMs);
         }
     }
-    return validCount;
+    return assignedCount;
 }
 
 }  // namespace livebeauty::math

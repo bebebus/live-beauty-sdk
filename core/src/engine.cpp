@@ -352,8 +352,12 @@ bool LiveBeautyEngine::submitAuxRgbaSample(
         rollRad = latestFaceRollRad_;
         semanticAlive = semanticOccActive_;
         if (!hasBounds) {
-            stagedResidualActive_ = false;
-            stagedResidualDirty_ = true;
+            // v3.9.11 (#11): Never clear an externally-submitted neural residual tensor on temporary face loss.
+            if (!stagedResidualIsExternal_) {
+                stagedResidualActive_ = false;
+                stagedResidualStrength_ = 0.0f;
+                stagedResidualDirty_ = true;
+            }
             return false;
         }
     }
@@ -956,6 +960,8 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     const int delayFrames = processing ? std::clamp(config_.frameDelayFrames, 0, 4) : 0;
     if (delayFrames > 0) {
         pipeline_.pushFrameDelay(inputTexture, frameTimestampMs, delayFrames, width, height, displayTex, displayTsMs);
+    } else {
+        pipeline_.resetFrameDelay();
     }
 
     faces_.update(nowMs, displayTsMs);
@@ -1159,19 +1165,24 @@ rhi::TextureId LiveBeautyEngine::processFrame(
         }
         semanticOccAlive = semanticOccActive_;
     }
-    const bool wantAutoOcc = config_.enabled && !config_.compareOriginal && config_.hasMakeup();
+    const bool wantMakeupOcc = config_.enabled && !config_.compareOriginal && config_.hasMakeup();
+    const bool wantLowerOccGate = config_.enabled && !config_.compareOriginal &&
+                                  (config_.hasMakeup() || config_.teethWhiten > 1e-4f);
     if (occlusionMaskTex_ != rhi::kInvalidTexture) {
         in.occlusionMaskTex = occlusionMaskTex_;
         in.occlusionShown = 1.0f;
-    } else if (wantAutoOcc && (faceBoundsAlive || semanticOccAlive) && hasMesh && autoOccTex_ != rhi::kInvalidTexture) {
+    } else if (wantLowerOccGate && (faceBoundsAlive || semanticOccAlive) && hasMesh && autoOccTex_ != rhi::kInvalidTexture) {
         const float occFresh = (autoOccTsMs_ != kTimeInvalid)
             ? math::HairMaskTuning::fresh(static_cast<float>(autoOccTsMs_ - displayTsMs))
             : 1.0f;
         const float occMotionKeep = (occAffineValid ? 1.0f : 0.0f) * shakeGate * in.steadyFace;
-        in.occlusionShown = detail::clampf(occFresh * occMotionKeep, 0.0f, 1.0f);
-        in.occlusionMaskTex = (in.occlusionShown > 1e-4f) ? autoOccTex_ : rhi::kInvalidTexture;
-        if (in.occlusionShown > 1e-4f) {
-            in.lowerMakeupKeep = math::BeautyQualityTuning::lowerFaceMakeupKeep(lowerFaceOcc_ * in.occlusionShown);
+        const float occShown = detail::clampf(occFresh * occMotionKeep, 0.0f, 1.0f);
+        if (wantMakeupOcc) {
+            in.occlusionShown = occShown;
+            in.occlusionMaskTex = (occShown > 1e-4f) ? autoOccTex_ : rhi::kInvalidTexture;
+        }
+        if (occShown > 1e-4f) {
+            in.lowerMakeupKeep = math::BeautyQualityTuning::lowerFaceMakeupKeep(lowerFaceOcc_ * occShown);
             if (hasSecMesh && effectiveMaxFaces >= 2) {
                 const float secOccShown = detail::clampf(occFresh * shakeGate * in.secondaryFace.steadyFace, 0.0f, 1.0f);
                 in.secondaryFace.lowerMakeupKeep =

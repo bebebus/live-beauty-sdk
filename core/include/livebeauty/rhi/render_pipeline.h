@@ -176,6 +176,7 @@ public:
     void resetTemporal();
     void resetPixelTemporal();
     void resetDeformerTemporal();
+    void resetFrameDelay();
     void releaseGpuResources();
 
     /**
