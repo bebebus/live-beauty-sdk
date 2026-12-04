@@ -3139,6 +3139,258 @@ void testV398Wave3AlgorithmFixesMath() {
     }
 }
 
+void testV399CodeReviewMathFixes() {
+    constexpr float kAspect = 9.0f / 16.0f;
+
+    // 1. Critical #4 (FaceMeshDeformer shape-7/n2): Transient 1-frame bisect flip at 60/120fps must NOT
+    //    enter a multiplicative relaxState_ * bisectLambdaState_ collapse loop on subsequent clean frames.
+    {
+        std::array<float, FaceMeshFrame::kCoordCount> lmGood{}, lmFlip{};
+        makeCanonicalFace(kAspect, 0.50f, 0.50f, 0.40f, 0.0f, 0.0f, 0.0f, lmGood);
+        lmFlip = lmGood;
+        // Inject a localized severe landmark fold on frame 0 to trigger bisectLambda < 1.0
+        lmFlip[50 * 2] = lmGood[205 * 2] + 0.08f;
+        lmFlip[50 * 2 + 1] = lmGood[205 * 2 + 1] + 0.08f;
+        float mGood[FaceMeshFrame::kMetaSize]{}, mFlip[FaceMeshFrame::kMetaSize]{};
+        EXPECT_TRUE(FaceMeshFrame::fillMeta(lmGood.data(), FaceMeshFrame::kCoordCount, kAspect, mGood));
+        EXPECT_TRUE(FaceMeshFrame::fillMeta(lmFlip.data(), FaceMeshFrame::kCoordCount, kAspect, mFlip));
+
+        FaceMeshDeformer defRef, defDyn;
+        FaceMeshDeformer::Params p{};
+        p.faceSlim = 0.85f;
+        p.vFace = 0.70f;
+        // Measure steady reference cheek displacement at lm 132
+        EXPECT_TRUE(defRef.deform(lmGood.data(), kAspect, mGood[2], mGood[3], mGood[4], mGood[5],
+                                  mGood[7], mGood[8], mGood[9], 1.0f, 1.0f, 1.0f, p));
+        const float refDisp = std::hypot(defRef.warpedLandmarks()[132 * 2] - lmGood[132 * 2],
+                                         defRef.warpedLandmarks()[132 * 2 + 1] - lmGood[132 * 2 + 1]);
+        EXPECT_TRUE(refDisp > 0.004f);
+
+        // Drive 120fps (~8ms step): frame 0 flips, frames 1..36 are clean (~288ms)
+        EXPECT_TRUE(defDyn.deform(lmFlip.data(), kAspect, mFlip[2], mFlip[3], mFlip[4], mFlip[5],
+                                  mFlip[7], mFlip[8], mFlip[9], 1.0f, 1.0f, 1.0f, p, 1000));
+        const float disp0 = std::hypot(defDyn.warpedLandmarks()[132 * 2] - lmFlip[132 * 2],
+                                       defDyn.warpedLandmarks()[132 * 2 + 1] - lmFlip[132 * 2 + 1]);
+        float minCleanDisp = 1e9f;
+        float dispAt250ms = 0.0f;
+        for (int f = 1; f <= 36; ++f) {
+            const int64_t ts = 1000 + static_cast<int64_t>(f * 8);
+            EXPECT_TRUE(defDyn.deform(lmGood.data(), kAspect, mGood[2], mGood[3], mGood[4], mGood[5],
+                                      mGood[7], mGood[8], mGood[9], 1.0f, 1.0f, 1.0f, p, ts));
+            const float d = std::hypot(defDyn.warpedLandmarks()[132 * 2] - lmGood[132 * 2],
+                                       defDyn.warpedLandmarks()[132 * 2 + 1] - lmGood[132 * 2 + 1]);
+            minCleanDisp = std::min(minCleanDisp, d);
+            if (f == 30) dispAt250ms = d;
+        }
+        // Must never collapse below 75% of frame-0 displacement on clean frames, and must recover > 85% by 250ms
+        EXPECT_TRUE(minCleanDisp >= disp0 * 0.75f);
+        EXPECT_TRUE(dispAt250ms >= refDisp * 0.85f);
+    }
+
+    // 2. Important #4 (FaceMeshDeformer shape-6): Full buffer ring (BOTH inner oval->mid AND outer mid->outer,
+    //    all 144 triangles) must stay low-shear under strong faceSlim=1.0 + vFace=1.0 (no inner-ring 20.7 deg spike!)
+    {
+        std::array<float, FaceMeshFrame::kCoordCount> lm{};
+        makeCanonicalFace(kAspect, 0.50f, 0.50f, 0.40f, 0.0f, 0.0f, 0.0f, lm);
+        float m[FaceMeshFrame::kMetaSize]{};
+        EXPECT_TRUE(FaceMeshFrame::fillMeta(lm.data(), FaceMeshFrame::kCoordCount, kAspect, m));
+        FaceMeshDeformer def;
+        FaceMeshDeformer::Params p{};
+        p.faceSlim = 1.0f;
+        p.vFace = 1.0f;
+        EXPECT_TRUE(def.deform(lm.data(), kAspect, m[2], m[3], m[4], m[5],
+                               m[7], m[8], m[9], 1.0f, 1.0f, 1.0f, p));
+        const float* vd = def.vertexData();
+        const auto& idx = FaceMeshTopology::kFullIndices;
+        float maxInnerShearDeg = 0.0f;
+        float maxOuterShearDeg = 0.0f;
+        for (int t = FaceMeshTopology::kCanonicalTriangleCount; t < FaceMeshTopology::kDeformableTriangleCount; ++t) {
+            const int a = idx[t * 3], b = idx[t * 3 + 1], c = idx[t * 3 + 2];
+            const bool touchesOuter = (a >= FaceMeshTopology::kBufferOffset ||
+                                       b >= FaceMeshTopology::kBufferOffset ||
+                                       c >= FaceMeshTopology::kBufferOffset);
+            auto getSrc = [&](int v, float& x, float& y) { x = vd[v * 4 + 2] * 720.0f; y = vd[v * 4 + 3] * 1280.0f; };
+            auto getDst = [&](int v, float& x, float& y) {
+                x = (vd[v * 4 + 0] * 0.5f + 0.5f) * 720.0f;
+                y = (vd[v * 4 + 1] * 0.5f + 0.5f) * 1280.0f;
+            };
+            float sx0, sy0, sx1, sy1, sx2, sy2, dx0, dy0, dx1, dy1, dx2, dy2;
+            getSrc(a, sx0, sy0); getSrc(b, sx1, sy1); getSrc(c, sx2, sy2);
+            getDst(a, dx0, dy0); getDst(b, dx1, dy1); getDst(c, dx2, dy2);
+            const float e1x = sx1 - sx0, e1y = sy1 - sy0;
+            const float e2x = sx2 - sx0, e2y = sy2 - sy0;
+            const float det = e1x * e2y - e1y * e2x;
+            if (std::fabs(det) < 16.0f) continue;
+            const float f1x = dx1 - dx0, f1y = dy1 - dy0;
+            const float f2x = dx2 - dx0, f2y = dy2 - dy0;
+            const float j01 = (-e2x * f1x + e1x * f2x) / det;
+            const float j11 = (-e2x * f1y + e1x * f2y) / det;
+            const float ang = std::atan2(std::fabs(j01), std::max(std::fabs(j11), 1e-4f)) * 57.2957795f;
+            if (touchesOuter) maxOuterShearDeg = std::max(maxOuterShearDeg, ang);
+            else maxInnerShearDeg = std::max(maxInnerShearDeg, ang);
+        }
+        EXPECT_TRUE(maxInnerShearDeg <= 13.5f);  // v3.9.8 regressed to 20.71 deg!
+        EXPECT_TRUE(maxOuterShearDeg <= 12.0f);
+    }
+
+    // 3. Important #5 (BodyGeometrySmoother shape-5): No sudden-stop overshoot, no >250ms pause 4x velocity spike,
+    //    out-of-order sample rejected, NaN guarded without poisoning.
+    {
+        BodyGeometrySmoother sm;
+        float target[BodyGeometry::kStateSize] = {0.30f, 0.45f, 0.0f, -1.0f, 0.35f, 0.14f, 1.0f};
+        sm.update(target, 1000, 1000, 0.9f, 0.9f);
+        // Move at 0.50/s then stop dead at x=0.50
+        for (int step = 1; step <= 6; ++step) {
+            target[0] = 0.30f + 0.0335f * static_cast<float>(step);
+            sm.update(target, 1000 + step * 67, 1000 + step * 67, 0.9f, 0.9f);
+        }
+        const float stopX = target[0];
+        // FrameDelay displayTsMs == sampleTs while wall-clock nowMs is +100ms ahead must NOT over-lead!
+        const float* sDelayed = sm.update(target, 1402, 1502, 0.9f, 0.9f, /*displayTsMs=*/1402);
+        EXPECT_TRUE(sDelayed != nullptr);
+        EXPECT_TRUE(sDelayed[0] - stopX <= 0.008f);
+        const float* sStop = sm.update(target, 1469, 1535, 0.9f, 0.9f, /*displayTsMs=*/1469);
+        EXPECT_TRUE(sStop != nullptr);
+        EXPECT_TRUE(sStop[0] - stopX <= 0.008f);  // v3.9.8 overshot by +0.0218!
+
+        // Out-of-order older sample must be ignored and must not corrupt velocity or ts_
+        float oldTarget[BodyGeometry::kStateSize] = {0.10f, 0.45f, 0.0f, -1.0f, 0.35f, 0.14f, 1.0f};
+        const float* sOld = sm.update(oldTarget, 1200, 1502, 0.9f, 0.9f);
+        EXPECT_TRUE(sOld != nullptr && std::fabs(sOld[0] - stopX) < 0.02f);
+
+        // Long 1000ms pause recovery must reset velocity rather than magnifying displacement / 250ms by 4x
+        target[0] = stopX + 0.12f;
+        const float* sResume = sm.update(target, 2500, 2500, 0.9f, 0.9f);
+        EXPECT_TRUE(sResume != nullptr && sResume[0] <= target[0] + 0.003f);
+
+        // Non-finite NaN sample must not poison state
+        float nanTarget[BodyGeometry::kStateSize] = {std::numeric_limits<float>::quiet_NaN(), 0.45f, 0.0f, -1.0f, 0.35f, 0.14f, 1.0f};
+        const float* sNan = sm.update(nanTarget, 2567, 2567, 0.9f, 0.9f);
+        EXPECT_TRUE(sNan != nullptr && std::isfinite(sNan[0]));
+    }
+
+    // 4. Important #6 (FaceOcclusionSolver makeup-1): Ring-light specular highlight, overexposed bright skin,
+    //    cool-light shadowed cheek, and white wall outside narrow jaw must NOT trigger false occlusion!
+    {
+        const int w = 128, h = 128;
+        CropRect bounds{0.15f, 0.15f, 0.70f, 0.70f};
+        auto evalCell = [&](const std::vector<uint8_t>& rgba, float rx, float ry) -> int {
+            FaceOcclusionSolver occ;
+            std::array<uint8_t, FaceOcclusionSolver::kMaskPixels> mask{};
+            occ.compute(rgba.data(), w, h, &bounds, mask.data());
+            const int mx = std::clamp(static_cast<int>((bounds.left + rx * bounds.width) * 64.0f), 0, 63);
+            const int my = std::clamp(static_cast<int>((bounds.top + ry * bounds.height) * 64.0f), 0, 63);
+            return mask[my * 64 + mx];
+        };
+
+        // 4a. Ring-light specular highlight (255,244,235) & clipped (255,252,248) on warm skin cheek
+        std::vector<uint8_t> specRgba(w * h * 4, 255);
+        for (int y = 0; y < h; ++y) {
+            const float relY = ((static_cast<float>(y) + 0.5f) / h - bounds.top) / bounds.height;
+            for (int x = 0; x < w; ++x) {
+                const float relX = ((static_cast<float>(x) + 0.5f) / w - bounds.left) / bounds.width;
+                const int off = (y * w + x) * 4;
+                if (relX >= 0.55f && relX <= 0.78f && relY >= 0.50f && relY <= 0.68f) {
+                    specRgba[off] = 255; specRgba[off + 1] = 244; specRgba[off + 2] = 235;
+                } else if (relX >= 0.22f && relX <= 0.42f && relY >= 0.50f && relY <= 0.68f) {
+                    // Cool-light shadowed cheek
+                    specRgba[off] = 92; specRgba[off + 1] = 80; specRgba[off + 2] = 74;
+                } else {
+                    specRgba[off] = 185; specRgba[off + 1] = 148; specRgba[off + 2] = 128;
+                }
+            }
+        }
+        EXPECT_TRUE(evalCell(specRgba, 0.66f, 0.59f) >= 240);  // ring-light specular NOT occluded
+        EXPECT_TRUE(evalCell(specRgba, 0.32f, 0.59f) >= 240);  // shadowed cheek NOT occluded
+
+        // 4b. Overexposed bright skin (248,242,238) across whole face must NOT wipe lower-face makeup
+        std::vector<uint8_t> brightRgba(w * h * 4, 255);
+        for (int i = 0; i < w * h; ++i) {
+            brightRgba[i * 4] = 248; brightRgba[i * 4 + 1] = 242; brightRgba[i * 4 + 2] = 238;
+        }
+        FaceOcclusionSolver brightOcc;
+        std::array<uint8_t, FaceOcclusionSolver::kMaskPixels> brightMask{};
+        brightOcc.compute(brightRgba.data(), w, h, &bounds, brightMask.data());
+        EXPECT_TRUE(brightOcc.lowerFaceOcclusion() < 0.05f);
+    }
+
+    // 5. Important #7 (MultiFaceTracker shape-9): Expired track (>220ms miss) must NOT retain 0.78 yaw hysteresis,
+    //    and a brand-new steep-yaw face next to slot 0 must NOT enter empty slot 1.
+    {
+        auto makeMpYawAt = [&](float cx, float cy, float fw, float yawRad, std::array<float, FaceMeshFrame::kCoordCount>& mp) {
+            std::array<float, FaceMeshFrame::kCoordCount> gl{};
+            makeCanonicalFace(kAspect, cx, cy, fw, yawRad, 0.0f, 0.0f, gl);
+            for (int i = 0; i < FaceMeshFrame::kLandmarkCount; ++i) {
+                mp[i * 2] = gl[i * 2];
+                mp[i * 2 + 1] = 1.0f - gl[i * 2 + 1];
+            }
+        };
+        float borderYawRad = 0.90f;
+        for (float yr = 0.80f; yr <= 1.25f; yr += 0.005f) {
+            std::array<float, FaceMeshFrame::kCoordCount> gl{};
+            makeCanonicalFace(kAspect, 0.50f, 0.50f, 0.30f, yr, 0.0f, 0.0f, gl);
+            auto mx = [&](int i) { return static_cast<double>(gl[i * 2]); };
+            auto my = [&](int i) { return static_cast<double>(gl[i * 2 + 1]) / kAspect; };
+            const double span = std::hypot(mx(132) - mx(361), my(132) - my(361));
+            const double fw = std::hypot(mx(454) - mx(234), my(454) - my(234));
+            const double ux = (mx(454) - mx(234)) / fw;
+            const double uy = (my(454) - my(234)) / fw;
+            const double sy = std::fabs(((mx(1) - 0.5 * (mx(132) + mx(361))) * ux +
+                                         (my(1) - 0.5 * (my(132) + my(361))) * uy) / span);
+            if (sy >= 0.735 && sy <= 0.755) { borderYawRad = yr; break; }
+        }
+        std::array<float, FaceMeshFrame::kCoordCount> mpA{}, mpBorderA{}, mpBorderB{};
+        makeMpYawAt(0.45f, 0.50f, 0.30f, 0.0f, mpA);
+        makeMpYawAt(0.45f, 0.50f, 0.30f, borderYawRad, mpBorderA);
+        makeMpYawAt(0.66f, 0.50f, 0.30f, borderYawRad, mpBorderB);  // dist=0.21 <= 0.85*0.30
+
+        // 5a. Tracked face misses for 300ms -> hysteresis must expire so borderYaw is rejected!
+        MultiFaceTracker trMiss;
+        trMiss.setAspect(kAspect);
+        MultiFaceTracker::RawFaceInput rawA{mpA.data(), FaceMeshFrame::kLandmarkCount};
+        MultiFaceTracker::RawFaceInput rawBorderA{mpBorderA.data(), FaceMeshFrame::kLandmarkCount};
+        EXPECT_TRUE(trMiss.submitFaces(1000, &rawA, 1, 720, 1280, 1000) == 1);
+        for (int t = 1033; t <= 1300; t += 33) trMiss.submitAllMiss(t);
+        EXPECT_TRUE(trMiss.submitFaces(1333, &rawBorderA, 1, 720, 1280, 1333) == 0);
+
+        // 5b. Dual-face: slot 0 tracks A, slot 1 is empty; brand-new steep-yaw B beside A must NOT spawn in slot 1!
+        MultiFaceTracker trDual;
+        trDual.setAspect(kAspect);
+        EXPECT_TRUE(trDual.submitFaces(1000, &rawA, 1, 720, 1280, 1000, nullptr, nullptr, nullptr, 2) == 1);
+        MultiFaceTracker::RawFaceInput pairAB[2] = {
+            {mpA.data(), FaceMeshFrame::kLandmarkCount},
+            {mpBorderB.data(), FaceMeshFrame::kLandmarkCount},
+        };
+        EXPECT_TRUE(trDual.submitFaces(1033, pairAB, 2, 720, 1280, 1033, nullptr, nullptr, nullptr, 2) == 1);
+    }
+
+    // 6. Minor #3 (FaceMeshDeformer::transformIris): Smooth iris scale across oldH/oldW = 0.175 -> 0.185 (no 5.7% jump!)
+    {
+        auto irisScaleForEyeOpen = [&](float openRatio) -> float {
+            std::array<float, FaceMeshFrame::kCoordCount> lm{};
+            makeCanonicalFace(kAspect, 0.50f, 0.50f, 0.40f, 0.0f, 0.0f, 0.0f, lm);
+            const float eyeW = std::hypot(lm[33 * 2] - lm[133 * 2], (lm[33 * 2 + 1] - lm[133 * 2 + 1]) / kAspect);
+            const float midY = 0.5f * (lm[159 * 2 + 1] + lm[145 * 2 + 1]);
+            const float halfDy = 0.5f * openRatio * eyeW * kAspect;
+            lm[159 * 2 + 1] = midY + halfDy;
+            lm[145 * 2 + 1] = midY - halfDy;
+            float m[FaceMeshFrame::kMetaSize]{};
+            FaceMeshFrame::fillMeta(lm.data(), FaceMeshFrame::kCoordCount, kAspect, m);
+            FaceMeshDeformer def;
+            FaceMeshDeformer::Params p{};
+            p.eyeEnlarge = 1.0f;
+            def.deform(lm.data(), kAspect, m[2], m[3], m[4], m[5], m[7], m[8], m[9], 1.0f, 1.0f, 1.0f, p);
+            const float* wl = def.warpedLandmarks();
+            const float oldR = std::hypot(lm[469 * 2] - lm[468 * 2], (lm[469 * 2 + 1] - lm[468 * 2 + 1]) / kAspect);
+            const float newR = std::hypot(wl[469 * 2] - wl[468 * 2], (wl[469 * 2 + 1] - wl[468 * 2 + 1]) / kAspect);
+            return newR / std::max(oldR, 1e-6f);
+        };
+        const float rLo = irisScaleForEyeOpen(0.175f);
+        const float rHi = irisScaleForEyeOpen(0.185f);
+        EXPECT_TRUE(std::fabs(rHi - rLo) < 0.015f);  // v3.9.8 jumped ~0.057!
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3174,6 +3426,7 @@ int main() {
     testV396AuditFixesMath();
     testV397AuditFixesMath();
     testV398Wave3AlgorithmFixesMath();
+    testV399CodeReviewMathFixes();
 
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty C++17 math core tests passed!\n";

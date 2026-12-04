@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.9.9] - 2026-12-04
+
+### Fixed
+- **C++ Pipeline, Shaders & Metal GPU Timer (`RenderPipeline`, `LiveBeautyEngine`, `MetalDevice`, `gles_shaders.cpp`, `metal_shaders.h`, `live_beauty_jni.cpp`)**:
+  - Added `PipelineAssets::virtualBgGeneration` (incremented on in-place VBG updates in JNI/iOS) and resolution-change invalidation of `rtVbgBlur_`, plus removed `loadFadeBody > 1e-3f` gating on 1-shot static virtual background blur so dynamic/replaced virtual backgrounds never stay frozen on stale pixels or pop sharp->blur on L1 recovery.
+  - Protected facial exclusion features (`max(s.r, s.g)`) in `kSkinMaskBlurPerson` / `fs_skin_mask_blur_person`, forwarded `shakeGate` into `personPriorWeight`, and passed the secondary face oval (`uU6`/`uU7`) into `kHairAlpha` / `fs_hair_alpha` so dual-face co-streams retain face & beard protection on both faces.
+  - Decoupled `wantHairStyle` vs `wantAutoHairForBlur` in `LiveBeautyEngine` so 6-class multiclass hair masks still drive `kBgHairMerge` and `blurOnlyGuard` `kHairAlpha` when makeup + background blur run without hair styling.
+  - Encoded exact `primaryPolyPres` (`uU0.w - 8.0`) and `secPolyPres` (`uU9.w` / `uEyeMask1.w`) for dual-face polygon decode (`uU0.w >= 7.5`), selecting per-pixel `localPres` via nearest normalized face ellipse instead of dividing by `portraitPrior`.
+  - Upgraded `kBlemishHeal` / `fs_blemish_heal` 10.5px outer ring to 8-tap 4-axis anisotropy (`aniso2`) with `innerIsotropic` and `largeBody` extent guards to prevent diagonal stubble/hair/mole false triggers.
+  - Replaced async `addCompletedHandler` in `MetalDevice` with race-free synchronous `flush()` GPU timing (`MTLCommandBufferStatusCompleted && GPUStartTime > 0.0`), multi-command-buffer accumulation, and zero-render/passthrough reset to `0`.
+  - Eliminated `bgBlur > 0.65` L1 transition bounce (`steps[2] > 0.02f`) and switched `rtComposite_` to lazy allocation (saving ~8.3MB VRAM on direct `outputRt` frames).
+- **C++ Math & Tracking (`FaceMeshDeformer`, `BodyGeometry`, `FaceOcclusionSolver`, `MultiFaceTracker`)**:
+  - Broke `FaceMeshDeformer` multiplicative 60/120fps decay feedback loop by feeding back pre-`bisectLambdaState_` `savedRelax` into `relaxState_`, widened `padMidBase` to keep both inner and outer buffer rings low-shear (`<= 13.5°`), and replaced `transformIris` hard aspect branch with smooth `smoothstep(0.13, 0.24, oldH / oldW)` + clamped `wScale`.
+  - Hardened `BodyGeometrySmoother` against non-finite inputs, duplicate/non-monotonic timestamps, >250ms gaps, runaway velocities (`kMaxVelPerMs = 0.0020f`), display-time over-extrapolation (residual EMA lag `<= 10ms` only), and dt-independent miss decay.
+  - Extended `FaceOcclusionSolver` bright skin probes (`y <= 250`), gated `neutralForeign` on measured skin baseline & cool-neutral achromatic bounds, and added anatomical jaw taper.
+  - Added `isSlotActivelyTracked(s)` and post-assignment per-slot steep-yaw rejection in `MultiFaceTracker` so yaw hysteresis cannot leak to inactive slots or accept fresh steep-yaw faces.
+
 ## [3.9.8] - 2026-12-04
 
 ### Fixed

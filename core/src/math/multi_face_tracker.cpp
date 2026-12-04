@@ -98,11 +98,27 @@ int MultiFaceTracker::submitFaces(
     const float aspect = static_cast<float>(frameWidth) / static_cast<float>(frameHeight);
     if (std::fabs(aspect - aspect_) > 1e-5f) setAspect(aspect);
 
-    // v3.9.8 (shape-9): Yaw rejection hysteresis — allow already-tracked faces up to kMaxYawKeepRatio (0.78)
-    // while requiring brand-new faces (or faces far from active tracks) to stay within kMaxYawRatio (0.72).
-    const bool anySlotActive =
-        (hasLastCenter_[0] && timelines_[0].latest() != kTimeInvalid) ||
-        (hasLastCenter_[1] && timelines_[1].latest() != kTimeInvalid);
+    // v3.9.8/v3.9.9 (shape-9): Yaw rejection hysteresis tied strictly to active in-window slot association
+    // (sampleTsMs - latest <= kMaxGapMs, miss < 80ms, s < effectiveMaxFaces, and unified withinGate).
+    const auto isSlotActivelyTracked = [&](int s) -> bool {
+        if (s < 0 || s >= effectiveMaxFaces || !hasLastCenter_[s]) return false;
+        const int64_t lastTs = timelines_[s].latest();
+        if (lastTs == kTimeInvalid || sampleTsMs < lastTs) return false;
+        if ((sampleTsMs - lastTs) > FaceTimeline::kMaxGapMs) return false;
+        const int64_t missTs = timelines_[s].missSince();
+        if (missTs != kTimeInvalid && (sampleTsMs - missTs) >= 80) return false;
+        return true;
+    };
+    const auto withinGate = [&](int slotIdx, const ParsedFace& p) -> bool {
+        const float refFw = std::max(std::max(lastFw_[slotIdx], p.fw), 0.08f);
+        const int64_t lastTs = timelines_[slotIdx].latest();
+        const float dtMissSec = (lastTs != kTimeInvalid && sampleTsMs > lastTs)
+            ? std::min(static_cast<float>(sampleTsMs - lastTs) * 0.001f, 0.50f)
+            : 0.0f;
+        const float maxD = (0.80f + 3.0f * dtMissSec) * refFw;
+        return distSq(p.cx, p.cy, lastCx_[slotIdx], lastCy_[slotIdx], aspect) <= maxD * maxD;
+    };
+    const bool anySlotActive = isSlotActivelyTracked(0) || isSlotActivelyTracked(1);
     const double parseMaxYaw = anySlotActive ? FaceMeshFrame::kMaxYawKeepRatio : FaceMeshFrame::kMaxYawRatio;
 
     const int nRaw = (faces && faceCount > 0) ? std::min(faceCount, effectiveMaxFaces) : 0;
@@ -112,13 +128,11 @@ int MultiFaceTracker::submitFaces(
         ParsedFace cand{};
         if (!parseOne(faces[i], aspect, cand, parseMaxYaw)) continue;
         if (std::fabs(cand.mesh.signedYaw()) > FaceMeshFrame::kMaxYawRatio) {
-            // Only keep hysteresis-zone yaw (0.72..0.78) when near an already-tracked slot
+            // Pre-filter hysteresis-zone yaw (0.72..0.78) against active in-window slots within effectiveMaxFaces;
+            // final per-slot validation runs again after slot assignment so a steep-yaw stranger cannot enter an empty slot.
             bool nearActive = false;
-            for (int s = 0; s < kMaxFaces; ++s) {
-                if (!hasLastCenter_[s] || timelines_[s].latest() == kTimeInvalid) continue;
-                const float refFw = std::max(std::max(lastFw_[s], cand.fw), 0.08f);
-                const float maxD = 0.85f * refFw;
-                if (distSq(cand.cx, cand.cy, lastCx_[s], lastCy_[s], aspect) <= maxD * maxD) {
+            for (int s = 0; s < effectiveMaxFaces; ++s) {
+                if (isSlotActivelyTracked(s) && withinGate(s, cand)) {
                     nearActive = true;
                     break;
                 }
@@ -155,16 +169,6 @@ int MultiFaceTracker::submitFaces(
     if (validCount == 1) {
         const bool s0 = hasLastCenter_[0] && timelines_[0].latest() != kTimeInvalid;
         const bool s1 = hasLastCenter_[1] && timelines_[1].latest() != kTimeInvalid;
-        // Distance gate starts at 0.80*fw and relaxes linearly with elapsed miss duration (+3.0*dtMissSec*fw).
-        const auto withinGate = [&](int slotIdx, const ParsedFace& p) -> bool {
-            const float refFw = std::max(std::max(lastFw_[slotIdx], p.fw), 0.08f);
-            const int64_t lastTs = timelines_[slotIdx].latest();
-            const float dtMissSec = (lastTs != kTimeInvalid && sampleTsMs > lastTs)
-                ? std::min(static_cast<float>(sampleTsMs - lastTs) * 0.001f, 0.50f)
-                : 0.0f;
-            const float maxD = (0.80f + 3.0f * dtMissSec) * refFw;
-            return distSq(p.cx, p.cy, lastCx_[slotIdx], lastCy_[slotIdx], aspect) <= maxD * maxD;
-        };
         if (effectiveMaxFaces < 2) {
             // v3.9.7 (tracking-k1 P1): Second line of defense in single-face mode — if slot 0 is active and
             // a lone face appears outside the relaxed gate (e.g., background poster on ROI fallback), require
@@ -252,6 +256,25 @@ int MultiFaceTracker::submitFaces(
                 assign[1] = 0;
             }
         }
+    }
+
+    // Post-assignment per-slot hysteresis check: steep yaw (0.72..0.78) is ONLY valid when continuing that exact
+    // actively-tracked slot within its spatial gate (never spawning into an empty/expired slot).
+    int rejectedYaw = 0;
+    for (int s = 0; s < kMaxFaces; ++s) {
+        if (assign[s] >= 0) {
+            const auto& p = parsed[assign[s]];
+            if (std::fabs(p.mesh.signedYaw()) > FaceMeshFrame::kMaxYawRatio &&
+                (!isSlotActivelyTracked(s) || !withinGate(s, p))) {
+                assign[s] = -1;
+                ++rejectedYaw;
+            }
+        }
+    }
+    validCount = std::max(0, validCount - rejectedYaw);
+    if (validCount == 0) {
+        submitAllMiss(sampleTsMs);
+        return 0;
     }
 
     for (int s = 0; s < kMaxFaces; ++s) {

@@ -58,6 +58,7 @@ struct PipelineAssets {
     TextureId whiteAlphaFallbackTex = kInvalidTexture;  // 1x1 RGBA(0,0,0,255) for nonHair=1
     TextureId virtualBgTex = kInvalidTexture;           // Optional virtual background image (RGBA)
     float virtualBgAspect = 0.0f;                       // <=0 means match frame aspect
+    uint64_t virtualBgGeneration = 0;                   // Incremented on in-place dynamic update or texture reuse
 };
 
 struct FrameInputs {
@@ -145,6 +146,7 @@ struct FrameInputs {
     float loadFadeBody = 1.0f;
     float loadFadeFace = 1.0f;
     float loadFadeSmooth = 1.0f;
+    float shakeGate = 1.0f;
     float guidedSpread = 1.25f;
     float lightLuma = 0.30f;
     float bitratePressure = 0.0f;
@@ -164,7 +166,8 @@ public:
     RenderPipeline& operator=(const RenderPipeline&) = delete;
 
     void setAssets(const PipelineAssets& assets) {
-        if (assets.virtualBgTex != assets_.virtualBgTex) {
+        if (assets.virtualBgTex != assets_.virtualBgTex ||
+            assets.virtualBgGeneration != assets_.virtualBgGeneration) {
             vbgBlurValid_ = false;
             cachedVbgTex_ = kInvalidTexture;
         }
@@ -206,7 +209,8 @@ private:
                          const float* ovalState41, float aspect, bool clearRgbToZero,
                          bool meshWarped, bool frontFaceCw,
                          bool blurOnlyGuard = false,
-                         TextureId personMaskTex = kInvalidTexture, float personWeight = 0.0f);
+                         TextureId personMaskTex = kInvalidTexture, float personWeight = 0.0f,
+                         const float* secOvalState41 = nullptr);
     TextureId renderTemporalMatte(TextureId rawMaskTex, TextureId currentRgbTex, int srcW, int srcH,
                                   float matteTemporal, float matteSpatial);
     void renderMakeup(
@@ -263,6 +267,7 @@ private:
     RenderTargetId rtBgSmall_[2] = {kInvalidRenderTarget, kInvalidRenderTarget};
     RenderTargetId rtVbgBlur_ = kInvalidRenderTarget;
     TextureId cachedVbgTex_ = kInvalidTexture;
+    uint64_t cachedVbgGen_ = 0;
     int cachedVbgW_ = 0;
     int cachedVbgH_ = 0;
     bool vbgBlurValid_ = false;

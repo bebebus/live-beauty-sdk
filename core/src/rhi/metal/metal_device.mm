@@ -27,9 +27,12 @@ struct MetalDevice::Impl {
     id<MTLCommandBuffer> cmdBuf = nil;
     id<MTLRenderCommandEncoder> encoder = nil;
     MTLPixelFormat activeMtlFormat = MTLPixelFormatRGBA8Unorm;
+    // v3.9.9: Race-free synchronous frame GPU timer (no async completion handler race; resets to 0 on passthrough).
     bool gpuTimerArmed = false;
-    bool gpuTimerAttached = false;
-    std::shared_ptr<std::atomic<int64_t>> lastGpuNs = std::make_shared<std::atomic<int64_t>>(0);
+    bool frameGpuWorkEncoded = false;
+    bool pendingFrameFlushMeasure = false;
+    int64_t frameGpuAccumNs = 0;
+    std::atomic<int64_t> lastGpuNs{0};
 
     // Per-frame dynamic vertex buffer slab arena: prevents intra-frame VBO overwrites across
     // multi-pass / multi-slot / dual-face draws sharing one uncommitted MTLCommandBuffer.
@@ -94,23 +97,8 @@ struct MetalDevice::Impl {
     id<MTLCommandBuffer> ensureCmdBuf() {
         if (!cmdBuf) {
             cmdBuf = [queue commandBuffer];
-            gpuTimerAttached = false;
         }
         return cmdBuf;
-    }
-
-    void attachGpuTimerIfNeeded() {
-        if (!gpuTimerArmed || gpuTimerAttached || !cmdBuf) return;
-        gpuTimerAttached = true;
-        auto sink = lastGpuNs;
-        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-            if (@available(iOS 10.3, macOS 10.15, *)) {
-                const CFTimeInterval dt = completed.GPUEndTime - completed.GPUStartTime;
-                if (dt > 0.0 && dt < 2.0) {
-                    sink->store(static_cast<int64_t>(dt * 1e9), std::memory_order_relaxed);
-                }
-            }
-        }];
     }
 
     MTLVertexDescriptor* vertexDescFor(VertexLayout layout) const {
@@ -378,6 +366,9 @@ bool MetalDevice::renderToExternalTexture(TextureId srcTex, id<MTLTexture> dstTe
         impl_->activeMtlFormat = MTLPixelFormatRGBA8Unorm;
         return false;
     }
+    if (impl_->gpuTimerArmed) {
+        impl_->frameGpuWorkEncoded = true;
+    }
     MTLViewport vp{
         0.0, 0.0,
         static_cast<double>(dstTex.width),
@@ -541,6 +532,9 @@ void MetalDevice::beginPass(RenderTargetId rt, int viewportW, int viewportH, Loa
     }
     passDesc.colorAttachments[0].storeAction = MTLStoreActionStore;
     impl_->encoder = [cb renderCommandEncoderWithDescriptor:passDesc];
+    if (impl_->encoder && impl_->gpuTimerArmed) {
+        impl_->frameGpuWorkEncoded = true;
+    }
     MTLViewport vp{0.0, 0.0, static_cast<double>(viewportW), static_cast<double>(viewportH), 0.0, 1.0};
     [impl_->encoder setViewport:vp];
 }
@@ -591,37 +585,52 @@ void MetalDevice::endPass() {
 void MetalDevice::beginFrameGpuTimer() {
     if (!impl_) return;
     impl_->gpuTimerArmed = true;
+    impl_->frameGpuWorkEncoded = false;
+    impl_->pendingFrameFlushMeasure = false;
+    impl_->frameGpuAccumNs = 0;
 }
 
 void MetalDevice::endFrameGpuTimer() {
     if (!impl_) return;
-    impl_->attachGpuTimerIfNeeded();
+    if (!impl_->frameGpuWorkEncoded) {
+        impl_->lastGpuNs.store(0, std::memory_order_relaxed);
+        impl_->pendingFrameFlushMeasure = false;
+    } else if (!impl_->cmdBuf) {
+        impl_->lastGpuNs.store(impl_->frameGpuAccumNs, std::memory_order_relaxed);
+        impl_->pendingFrameFlushMeasure = false;
+    } else {
+        impl_->pendingFrameFlushMeasure = true;
+    }
     impl_->gpuTimerArmed = false;
 }
 
 int64_t MetalDevice::lastGpuFrameTimeNs() const {
-    return (impl_ && impl_->lastGpuNs) ? impl_->lastGpuNs->load(std::memory_order_relaxed) : 0;
+    return impl_ ? impl_->lastGpuNs.load(std::memory_order_relaxed) : 0;
 }
 
 void MetalDevice::flush() {
     if (!impl_) return;
     endPass();
     if (impl_->cmdBuf) {
-        impl_->attachGpuTimerIfNeeded();
         id<MTLCommandBuffer> cb = impl_->cmdBuf;
         [cb commit];
         [cb waitUntilCompleted];
-        if (impl_->gpuTimerAttached) {
+        if (impl_->gpuTimerArmed || impl_->pendingFrameFlushMeasure) {
             if (@available(iOS 10.3, macOS 10.15, *)) {
-                const CFTimeInterval dt = cb.GPUEndTime - cb.GPUStartTime;
-                if (dt > 0.0 && dt < 2.0) {
-                    impl_->lastGpuNs->store(static_cast<int64_t>(dt * 1e9), std::memory_order_relaxed);
+                if (cb.status == MTLCommandBufferStatusCompleted &&
+                    cb.GPUStartTime > 0.0 && cb.GPUEndTime > cb.GPUStartTime) {
+                    const CFTimeInterval dt = cb.GPUEndTime - cb.GPUStartTime;
+                    if (dt < 2.0) {
+                        impl_->frameGpuAccumNs += static_cast<int64_t>(dt * 1e9);
+                    }
                 }
+            }
+            if (!impl_->gpuTimerArmed && impl_->pendingFrameFlushMeasure) {
+                impl_->lastGpuNs.store(impl_->frameGpuAccumNs, std::memory_order_relaxed);
+                impl_->pendingFrameFlushMeasure = false;
             }
         }
         impl_->cmdBuf = nil;
-        impl_->gpuTimerAttached = false;
-        impl_->gpuTimerArmed = false;
     }
     impl_->activeSlab = 0;
     impl_->slabHead = 0;

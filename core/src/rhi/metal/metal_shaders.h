@@ -279,7 +279,7 @@ fragment float4 fs_skin_mask_blur_person(BlurOut in [[stage_in]],
                                          constant Uniforms& uni [[buffer(1)]]) {
     float4 s = blur5Sample(tex0, in);
     float person = tex1.sample(kLinearClamp, toMtlUv(in.c)).r;
-    float personKeep = max(smoothstep(0.02f, 0.20f, s.r), smoothstep(0.12f, 0.45f, person));
+    float personKeep = max(smoothstep(0.02f, 0.20f, max(s.r, s.g)), smoothstep(0.12f, 0.45f, person));
     return float4(s.rgb, s.a * mix(1.0f, personKeep, clamp(uni.u[1].x, 0.0f, 1.0f)));
 }
 
@@ -825,10 +825,17 @@ fragment float4 fs_composite_pro(QuadOut in [[stage_in]],
     }
     float faceM = 0.0f, rawPoly = 0.0f, exclM = 0.0f, hiM = 0.0f, pres = 0.0f;
     if (uFrame.w >= 7.5f) {
-        pres = clamp(uFrame.w - 8.0f, 0.0f, 1.0f);
+        float priPres = clamp(uFrame.w - 8.0f, 0.0f, 1.0f);
+        float secPres = (uEye1.z > 0.5f) ? clamp(uEyeMask1.w, 0.0f, 1.0f) : 0.0f;
+        float dPri = (uOval.z > 0.001f && uOval.w > 0.001f)
+            ? ellipseE(uv, uOval, float2(uEye0.w, uEye1.w), max(uFrame.z, 0.0001f)) : 1e6f;
+        float dSec = (uEye1.z > 0.5f && uEyeMask0.z > 0.001f && uEyeMask0.w > 0.001f)
+            ? ellipseE(uv, uEyeMask0, uEyeMask1.xy, max(uFrame.z, 0.0001f)) : 1e6f;
+        float localPres = (dSec < dPri) ? secPres : priPres;
+        pres = localPres;
         faceM = sem.r;
-        rawPoly = max(faceM, clamp(sem.r / max(portraitPrior, 0.005f), 0.0f, 1.0f));
-        exclM = sem.g;
+        rawPoly = (localPres > 0.01f) ? clamp(sem.r / localPres, 0.0f, 1.0f) : 0.0f;
+        exclM = sem.g * smoothstep(0.0f, 0.02f, localPres);
         hiM = sem.b;
     } else if (uFrame.w >= 3.5f) {
         pres = clamp(uFrame.w - 4.0f, 0.0f, 1.0f);
@@ -1172,6 +1179,15 @@ fragment float4 fs_hair_alpha(SemanticOut in [[stage_in]],
         beardShield = (1.0f - smoothstep(0.62f, 0.90f, abs(fa))) *
                       (1.0f - smoothstep(0.05f, 0.34f, fb));
     }
+    if (uni.u[7].z > 0.5f) {
+        float asp = max(uni.u[3].z, 0.0001f);
+        float2 df2 = float2(in.dst.x - uni.u[6].x, (in.dst.y - uni.u[6].y) / asp);
+        float fa2 = clamp(dot(df2, uni.u[7].xy) / max(uni.u[6].z, 0.0001f), -4.0f, 4.0f);
+        float fb2 = clamp(dot(df2, float2(-uni.u[7].y, uni.u[7].x)) / max(uni.u[6].w, 0.0001f), -4.0f, 4.0f);
+        inFace = max(inFace, 1.0f - smoothstep(0.50f, 1.0f, fa2 * fa2 + fb2 * fb2));
+        beardShield = max(beardShield, (1.0f - smoothstep(0.62f, 0.90f, abs(fa2))) *
+                                       (1.0f - smoothstep(0.05f, 0.34f, fb2)));
+    }
     if (uni.u[0].w > 0.001f) {
         float2 muv = float2(uni.u[0].x * in.src.x + uni.u[0].y * in.src.y + uni.u[0].z,
                             uni.u[1].x * in.src.x + uni.u[1].y * in.src.y + uni.u[1].z);
@@ -1400,11 +1416,16 @@ fragment float4 fs_blemish_heal(QuadOut in [[stage_in]],
                   uniformRing * anisoGuard;
 
     float2 r2 = uni.u[0].xy * 10.5f;
+    float2 rd2 = r2 * 0.7071f;
     float3 o0 = tex0.sample(kLinearClamp, toMtlUv(clamp(uv + float2( r2.x, 0.0f), 0.0f, 1.0f))).rgb;
     float3 o1 = tex0.sample(kLinearClamp, toMtlUv(clamp(uv + float2(-r2.x, 0.0f), 0.0f, 1.0f))).rgb;
     float3 o2 = tex0.sample(kLinearClamp, toMtlUv(clamp(uv + float2(0.0f,  r2.y), 0.0f, 1.0f))).rgb;
     float3 o3 = tex0.sample(kLinearClamp, toMtlUv(clamp(uv + float2(0.0f, -r2.y), 0.0f, 1.0f))).rgb;
-    float3 ringAvg2 = (o0 + o1 + o2 + o3) * 0.25f;
+    float3 o4 = tex0.sample(kLinearClamp, toMtlUv(clamp(uv + float2( rd2.x,  rd2.y), 0.0f, 1.0f))).rgb;
+    float3 o5 = tex0.sample(kLinearClamp, toMtlUv(clamp(uv + float2(-rd2.x,  rd2.y), 0.0f, 1.0f))).rgb;
+    float3 o6 = tex0.sample(kLinearClamp, toMtlUv(clamp(uv + float2( rd2.x, -rd2.y), 0.0f, 1.0f))).rgb;
+    float3 o7 = tex0.sample(kLinearClamp, toMtlUv(clamp(uv + float2(-rd2.x, -rd2.y), 0.0f, 1.0f))).rgb;
+    float3 ringAvg2 = (o0 + o1 + o2 + o3 + o4 + o5 + o6 + o7) * 0.125f;
     float3 od0 = o0 - ringAvg2; float3 od1 = o1 - ringAvg2;
     float3 od2 = o2 - ringAvg2; float3 od3 = o3 - ringAvg2;
     float spread2 = 0.25f * (
@@ -1413,14 +1434,23 @@ fragment float4 fs_blemish_heal(QuadOut in [[stage_in]],
         sqrt(0.24f * od2.r * od2.r + 0.58f * od2.g * od2.g + 0.18f * od2.b * od2.b) +
         sqrt(0.24f * od3.r * od3.r + 0.58f * od3.g * od3.g + 0.18f * od3.b * od3.b)
     ) * 1.73205f;
-    float darkDef2 = max(luma709(ringAvg2) - yC, 0.0f);
-    float redEx2 = max(redC - (ringAvg2.r - 0.5f * (ringAvg2.g + ringAvg2.b)), 0.0f);
+    float yR2 = luma709(ringAvg2);
+    float redR2 = ringAvg2.r - 0.5f * (ringAvg2.g + ringAvg2.b);
+    float darkDef2 = max(yR2 - yC, 0.0f);
+    float redEx2 = max(redC - redR2, 0.0f);
     float oH = max(0.5f * (luma709(o0) + luma709(o1)) - yC, 0.0f);
     float oV = max(0.5f * (luma709(o2) + luma709(o3)) - yC, 0.0f);
-    float aniso2 = mix(1.0f, smoothstep(0.08f, 0.40f, min(oH, oV) / max(max(oH, oV), 0.005f)),
+    float oD1 = max(0.5f * (luma709(o4) + luma709(o7)) - yC, 0.0f);
+    float oD2 = max(0.5f * (luma709(o5) + luma709(o6)) - yC, 0.0f);
+    float oMinAxis = min(min(oH, oV), min(oD1, oD2));
+    float oMaxAxis = max(max(oH, oV), max(oD1, oD2));
+    float aniso2 = mix(1.0f, smoothstep(0.08f, 0.40f, oMinAxis / max(oMaxAxis, 0.005f)),
                        smoothstep(0.025f, 0.070f, darkDef2));
+    // v3.9.9: Reject diagonal stubble/hairs & small dots on the 10.5px ring via inner isotropy & body extent.
+    float innerIsotropic = 1.0f - smoothstep(0.06f, 0.16f, maxAxis - minAxis);
+    float largeBody = smoothstep(0.015f, 0.055f, max(yR2 - yR, redR - redR2));
     float spot2 = max(smoothstep(0.036f, 0.120f, darkDef2), smoothstep(0.032f, 0.105f, redEx2)) *
-                  (1.0f - smoothstep(0.055f, 0.140f, spread2)) * aniso2;
+                  (1.0f - smoothstep(0.055f, 0.140f, spread2)) * aniso2 * innerIsotropic * largeBody;
 
     float spot = max(spot1, spot2);
     float outerW = smoothstep(0.05f, 0.35f, spot2 - spot1 * 0.65f);

@@ -153,7 +153,7 @@ uniform vec4 uU1;
 void main() {
     vec4 s = blur5();
     float person = texture2D(uTex1, vec2(vC.x, 1.0 - vC.y)).r;
-    float personKeep = max(smoothstep(0.02, 0.20, s.r), smoothstep(0.12, 0.45, person));
+    float personKeep = max(smoothstep(0.02, 0.20, max(s.r, s.g)), smoothstep(0.12, 0.45, person));
     gl_FragColor = vec4(s.rgb, s.a * mix(1.0, personKeep, clamp(uU1.x, 0.0, 1.0)));
 }
 )";
@@ -798,10 +798,17 @@ void main() {
     }
     float faceM = 0.0; float rawPoly = 0.0; float exclM = 0.0; float hiM = 0.0; float pres = 0.0;
     if (uU0.w >= 7.5) {
-        pres = clamp(uU0.w - 8.0, 0.0, 1.0);
+        float priPres = clamp(uU0.w - 8.0, 0.0, 1.0);
+        float secPres = (uU5.z > 0.5) ? clamp(uU9.w, 0.0, 1.0) : 0.0;
+        float dPri = (uU6.z > 0.001 && uU6.w > 0.001)
+            ? ellipseE(uv, uU6, vec2(uU4.w, uU5.w), max(uU0.z, 0.0001)) : 1e6;
+        float dSec = (uU5.z > 0.5 && uU8.z > 0.001 && uU8.w > 0.001)
+            ? ellipseE(uv, uU8, uU9.xy, max(uU0.z, 0.0001)) : 1e6;
+        float localPres = (dSec < dPri) ? secPres : priPres;
+        pres = localPres;
         faceM = sem.r;
-        rawPoly = max(faceM, clamp(sem.r / max(portraitPrior, 0.005), 0.0, 1.0));
-        exclM = sem.g;
+        rawPoly = (localPres > 0.01) ? clamp(sem.r / localPres, 0.0, 1.0) : 0.0;
+        exclM = sem.g * smoothstep(0.0, 0.02, localPres);
         hiM = sem.b;
     } else if (uU0.w >= 3.5) {
         pres = clamp(uU0.w - 4.0, 0.0, 1.0);
@@ -1165,7 +1172,7 @@ void main() {
 )";
 
 // uU0=(h00, h01, h02, hairShown), uU1=(h10, h11, h12, occShown), uU2=oval, uU3=(ax,ay,aspect,hasFace),
-// uU4=(o00, o01, o02, hasSepOccAffine), uU5=(o10, o11, o12, 0)
+// uU4=(o00, o01, o02, hasSepOccAffine), uU5=(o10, o11, o12, personWeight), uU6=secOval, uU7=(secAx,secAy,hasSec,0)
 constexpr const char* kHairAlphaFrag = LB_GLSL_PREC R"(
 varying vec2 vSrc;
 varying vec2 vDst;
@@ -1177,6 +1184,8 @@ uniform vec4 uU2;
 uniform vec4 uU3;
 uniform vec4 uU4;
 uniform vec4 uU5;
+uniform vec4 uU6;
+uniform vec4 uU7;
 float ellipseE(vec2 p, vec4 o, vec2 a, float aspect) {
     vec2 d = vec2(p.x - o.x, (p.y - o.y) / aspect);
     float u = clamp(dot(d, a) / max(o.z, 0.0001), -4.0, 4.0);
@@ -1197,6 +1206,15 @@ void main() {
         inFace = 1.0 - smoothstep(0.50, 1.0, fa * fa + fb * fb);
         beardShield = (1.0 - smoothstep(0.62, 0.90, abs(fa))) *
                       (1.0 - smoothstep(0.05, 0.34, fb));
+    }
+    if (uU7.z > 0.5) {
+        float asp = max(uU3.z, 0.0001);
+        vec2 df2 = vec2(vDst.x - uU6.x, (vDst.y - uU6.y) / asp);
+        float fa2 = clamp(dot(df2, uU7.xy) / max(uU6.z, 0.0001), -4.0, 4.0);
+        float fb2 = clamp(dot(df2, vec2(-uU7.y, uU7.x)) / max(uU6.w, 0.0001), -4.0, 4.0);
+        inFace = max(inFace, 1.0 - smoothstep(0.50, 1.0, fa2 * fa2 + fb2 * fb2));
+        beardShield = max(beardShield, (1.0 - smoothstep(0.62, 0.90, abs(fa2))) *
+                                       (1.0 - smoothstep(0.05, 0.34, fb2)));
     }
     if (uU0.w > 0.001) {
         vec2 muv = vec2(uU0.x * vSrc.x + uU0.y * vSrc.y + uU0.z,
@@ -1517,11 +1535,16 @@ void main() {
                   uniformRing * anisoGuard;
 
     vec2 r2 = uU0.xy * 10.5;
+    vec2 rd2 = r2 * 0.7071;
     vec3 o0 = texture2D(uTex0, clamp(uv + vec2( r2.x, 0.0), 0.0, 1.0)).rgb;
     vec3 o1 = texture2D(uTex0, clamp(uv + vec2(-r2.x, 0.0), 0.0, 1.0)).rgb;
     vec3 o2 = texture2D(uTex0, clamp(uv + vec2(0.0,  r2.y), 0.0, 1.0)).rgb;
     vec3 o3 = texture2D(uTex0, clamp(uv + vec2(0.0, -r2.y), 0.0, 1.0)).rgb;
-    vec3 ringAvg2 = (o0 + o1 + o2 + o3) * 0.25;
+    vec3 o4 = texture2D(uTex0, clamp(uv + vec2( rd2.x,  rd2.y), 0.0, 1.0)).rgb;
+    vec3 o5 = texture2D(uTex0, clamp(uv + vec2(-rd2.x,  rd2.y), 0.0, 1.0)).rgb;
+    vec3 o6 = texture2D(uTex0, clamp(uv + vec2( rd2.x, -rd2.y), 0.0, 1.0)).rgb;
+    vec3 o7 = texture2D(uTex0, clamp(uv + vec2(-rd2.x, -rd2.y), 0.0, 1.0)).rgb;
+    vec3 ringAvg2 = (o0 + o1 + o2 + o3 + o4 + o5 + o6 + o7) * 0.125;
     vec3 od0 = o0 - ringAvg2; vec3 od1 = o1 - ringAvg2;
     vec3 od2 = o2 - ringAvg2; vec3 od3 = o3 - ringAvg2;
     float spread2 = 0.25 * (
@@ -1530,14 +1553,23 @@ void main() {
         sqrt(0.24 * od2.r * od2.r + 0.58 * od2.g * od2.g + 0.18 * od2.b * od2.b) +
         sqrt(0.24 * od3.r * od3.r + 0.58 * od3.g * od3.g + 0.18 * od3.b * od3.b)
     ) * 1.73205;
-    float darkDef2 = max(luma7(ringAvg2) - yC, 0.0);
-    float redEx2 = max(redC - (ringAvg2.r - 0.5 * (ringAvg2.g + ringAvg2.b)), 0.0);
+    float yR2 = luma7(ringAvg2);
+    float redR2 = ringAvg2.r - 0.5 * (ringAvg2.g + ringAvg2.b);
+    float darkDef2 = max(yR2 - yC, 0.0);
+    float redEx2 = max(redC - redR2, 0.0);
     float oH = max(0.5 * (luma7(o0) + luma7(o1)) - yC, 0.0);
     float oV = max(0.5 * (luma7(o2) + luma7(o3)) - yC, 0.0);
-    float aniso2 = mix(1.0, smoothstep(0.08, 0.40, min(oH, oV) / max(max(oH, oV), 0.005)),
+    float oD1 = max(0.5 * (luma7(o4) + luma7(o7)) - yC, 0.0);
+    float oD2 = max(0.5 * (luma7(o5) + luma7(o6)) - yC, 0.0);
+    float oMinAxis = min(min(oH, oV), min(oD1, oD2));
+    float oMaxAxis = max(max(oH, oV), max(oD1, oD2));
+    float aniso2 = mix(1.0, smoothstep(0.08, 0.40, oMinAxis / max(oMaxAxis, 0.005)),
                        smoothstep(0.025, 0.070, darkDef2));
+    // v3.9.9: Reject diagonal stubble/hairs & small dots on the 10.5px ring via inner isotropy & body extent.
+    float innerIsotropic = 1.0 - smoothstep(0.06, 0.16, maxAxis - minAxis);
+    float largeBody = smoothstep(0.015, 0.055, max(yR2 - yR, redR - redR2));
     float spot2 = max(smoothstep(0.036, 0.120, darkDef2), smoothstep(0.032, 0.105, redEx2)) *
-                  (1.0 - smoothstep(0.055, 0.140, spread2)) * aniso2;
+                  (1.0 - smoothstep(0.055, 0.140, spread2)) * aniso2 * innerIsotropic * largeBody;
 
     float spot = max(spot1, spot2);
     float outerW = smoothstep(0.05, 0.35, spot2 - spot1 * 0.65);

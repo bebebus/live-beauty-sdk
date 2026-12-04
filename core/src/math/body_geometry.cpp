@@ -91,6 +91,9 @@ void BodyGeometrySmoother::reset() {
     prevTargetY_ = 0.0f;
     velX_ = 0.0f;
     velY_ = 0.0f;
+    lastLeadX_ = 0.0f;
+    lastLeadY_ = 0.0f;
+    lastAlpha_ = 0.5f;
     lastSampleIntervalMs_ = 67.0f;
     ts_ = kTimeInvalid;
     presence_ = 0.0f;
@@ -103,43 +106,69 @@ const float* BodyGeometrySmoother::update(
     int64_t sampleTimestampMs,
     int64_t nowMs,
     float torsoVis,
-    float kneeVis) {
+    float kneeVis,
+    int64_t displayTsMs) {
     const float dt = (last_ == kTimeInvalid) ? 0.0f : static_cast<float>(std::clamp<int64_t>(nowMs - last_, 0, 100));
     last_ = nowMs;
-    // v3.9.4 (shape-v2) + v3.9.8 (shape-5): Stateful hysteresis + dt-aware velocity-adaptive EMA & bounded lead.
-    const bool acceptTarget = (targetState != nullptr) &&
+    bool targetFinite = (targetState != nullptr) && std::isfinite(torsoVis);
+    if (targetFinite) {
+        for (int i = 0; i < BodyGeometry::kStateSize; ++i) {
+            if (!std::isfinite(targetState[i])) {
+                targetFinite = false;
+                break;
+            }
+        }
+    }
+    // v3.9.4 (shape-v2) + v3.9.8/v3.9.9 (shape-5): Finite guard, monotonic timestamping, gap velocity reset,
+    // velocity clamping, displayTsMs alignment (FrameDelay-safe), and residual-EMA-lag lead without sudden-stop overshoot.
+    const bool acceptTarget = targetFinite &&
         (hasState_ ? (torsoVis >= BodyGeometry::kVisibilityKeep) : (torsoVis >= BodyGeometry::kVisibilityAcquire));
     if (acceptTarget) {
         missing_ = 0.0f;
-        const bool newSample = !hasState_ || (sampleTimestampMs != ts_);
+        const bool isOutOfOrder = hasState_ && ts_ != kTimeInvalid && sampleTimestampMs < ts_;
+        const bool newSample = !hasState_ || ts_ == kTimeInvalid || sampleTimestampMs > ts_;
         if (!hasState_) {
             std::memcpy(state_.data(), targetState, sizeof(float) * BodyGeometry::kStateSize);
             prevTargetX_ = targetState[0];
             prevTargetY_ = targetState[1];
             velX_ = 0.0f;
             velY_ = 0.0f;
+            lastLeadX_ = 0.0f;
+            lastLeadY_ = 0.0f;
+            lastAlpha_ = 0.5f;
             lastSampleIntervalMs_ = 67.0f;
             legsOn_ = (kneeVis >= 0.0f) ? (kneeVis >= 0.6f) : (targetState[6] > 0.5f);
             legsDropCount_ = 0;
             legsWeight_ = legsOn_ ? 1.0f : 0.0f;
             state_[6] = legsWeight_;
             outState_ = state_;
+            ts_ = sampleTimestampMs;
             hasState_ = true;
-        } else if (newSample) {
-            const float sampleDt = (ts_ != kTimeInvalid && sampleTimestampMs > ts_)
-                ? static_cast<float>(std::clamp<int64_t>(sampleTimestampMs - ts_, 16, 250))
-                : 67.0f;
-            lastSampleIntervalMs_ = lastSampleIntervalMs_ + 0.35f * (sampleDt - lastSampleIntervalMs_);
-            const float instVx = (targetState[0] - prevTargetX_) / sampleDt;
-            const float instVy = (targetState[1] - prevTargetY_) / sampleDt;
-            prevTargetX_ = targetState[0];
-            prevTargetY_ = targetState[1];
-            velX_ += 0.65f * (instVx - velX_);
-            velY_ += 0.65f * (instVy - velY_);
+        } else if (newSample && !isOutOfOrder) {
+            const int64_t rawGapMs = (ts_ != kTimeInvalid) ? (sampleTimestampMs - ts_) : 67;
+            const bool longPause = (rawGapMs > 250);
+            const float sampleDt = longPause
+                ? 250.0f
+                : static_cast<float>(std::clamp<int64_t>(rawGapMs, 16, 250));
+            if (longPause) {
+                velX_ = 0.0f;
+                velY_ = 0.0f;
+                prevTargetX_ = targetState[0];
+                prevTargetY_ = targetState[1];
+            } else {
+                lastSampleIntervalMs_ = lastSampleIntervalMs_ + 0.35f * (sampleDt - lastSampleIntervalMs_);
+                const float instVx = detail::clampf((targetState[0] - prevTargetX_) / sampleDt, -kMaxVelPerMs, kMaxVelPerMs);
+                const float instVy = detail::clampf((targetState[1] - prevTargetY_) / sampleDt, -kMaxVelPerMs, kMaxVelPerMs);
+                prevTargetX_ = targetState[0];
+                prevTargetY_ = targetState[1];
+                velX_ = detail::clampf(velX_ + 0.65f * (instVx - velX_), -kMaxVelPerMs, kMaxVelPerMs);
+                velY_ = detail::clampf(velY_ + 0.65f * (instVy - velY_), -kMaxVelPerMs, kMaxVelPerMs);
+            }
             const float speedPerSec = std::hypot(velX_, velY_) * 1000.0f;
             const float moveT = detail::smoothstep(0.08f, 0.35f, speedPerSec);
             const float tauMs = kTauSteadyMs + moveT * (kTauFastMs - kTauSteadyMs);
             const float alpha = 1.0f - std::exp(-sampleDt / tauMs);
+            lastAlpha_ = alpha;
             for (int i = 0; i < BodyGeometry::kStateSize - 1; ++i) {
                 state_[i] += (targetState[i] - state_[i]) * alpha;
             }
@@ -181,30 +210,40 @@ const float* BodyGeometrySmoother::update(
                     }
                 }
             }
+            ts_ = sampleTimestampMs;
         }
         const float legsStep = dt / kLegsRampMs;
         legsWeight_ = legsOn_
             ? std::min(legsWeight_ + legsStep, 1.0f)
             : std::max(legsWeight_ - legsStep, 0.0f);
         state_[6] = legsWeight_;
-        ts_ = sampleTimestampMs;
         presence_ = std::min(presence_ + dt / kFadeInMs, 1.0f);
 
-        // Inter-sample bounded lead prediction eliminates 15Hz step lag during active motion
+        // Inter-sample bounded lead aligned to displayTsMs (when provided) with residual-EMA-lag compensation only
         outState_ = state_;
         const float speedPerSec = std::hypot(velX_, velY_) * 1000.0f;
         const float moveGate = detail::smoothstep(0.08f, 0.35f, speedPerSec);
-        const float sinceSampleMs = (ts_ != kTimeInvalid && nowMs > ts_)
-            ? static_cast<float>(std::clamp<int64_t>(nowMs - ts_, 0, 80))
+        const int64_t evalTsMs = (displayTsMs != kTimeInvalid) ? displayTsMs : nowMs;
+        const float sinceSampleMs = (ts_ != kTimeInvalid && evalTsMs > ts_)
+            ? static_cast<float>(std::clamp<int64_t>(evalTsMs - ts_, 0, 55))
             : 0.0f;
-        const float leadMs = std::min(sinceSampleMs + 0.35f * lastSampleIntervalMs_, 65.0f) * moveGate;
-        outState_[0] += detail::clampf(velX_ * leadMs, -kMaxLeadDisp, kMaxLeadDisp);
-        outState_[1] += detail::clampf(velY_ * leadMs, -kMaxLeadDisp, kMaxLeadDisp);
+        const float emaResidualLagMs = std::min(
+            ((1.0f - lastAlpha_) / std::max(lastAlpha_, 0.25f)) * lastSampleIntervalMs_, 10.0f);
+        const float leadMs = std::min(sinceSampleMs + emaResidualLagMs, 55.0f) * moveGate;
+        lastLeadX_ = detail::clampf(velX_ * leadMs, -kMaxLeadDisp, kMaxLeadDisp);
+        lastLeadY_ = detail::clampf(velY_ * leadMs, -kMaxLeadDisp, kMaxLeadDisp);
+        outState_[0] += lastLeadX_;
+        outState_[1] += lastLeadY_;
     } else if (hasState_) {
         missing_ += dt;
-        velX_ *= 0.5f;
-        velY_ *= 0.5f;
+        const float decay = (dt > 0.0f) ? std::exp(-dt / 45.0f) : 1.0f;
+        velX_ *= decay;
+        velY_ *= decay;
+        lastLeadX_ *= decay;
+        lastLeadY_ *= decay;
         outState_ = state_;
+        outState_[0] += lastLeadX_;
+        outState_[1] += lastLeadY_;
         if (missing_ > kHoldMs) {
             presence_ = std::max(presence_ - dt / kFadeOutMs, 0.0f);
         }

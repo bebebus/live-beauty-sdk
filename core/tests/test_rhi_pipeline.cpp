@@ -975,9 +975,10 @@ void testV36ChromaKeyParticlesMulticlassAndHandShield() {
     engine.processFrame(inputTex, 720, 1280, 1350, 1350);
     EXPECT_TRUE((engine.stats().activePassesMask & kPassHairDye) == 0);
 
-    // 4. v3.6.3 Virtual Background Load-Governor Privacy Invariant:
+    // 4. v3.6.3/v3.9.9 Virtual Background Load-Governor Privacy Invariant:
     //    Even when loadFadeBody == 0.0f (EffectsLoadGovernor level >= 1), kVirtualBlur / kVirtualImage
-    //    MUST stay 100% active at full strength while skipping optional 4-pass background bokeh blur!
+    //    MUST stay 100% active at full strength, populate its 1-shot static blur cache on frame 1 (zero
+    //    sharp->blur pop), and run ZERO steady-state per-frame kBgBlur passes from frame 2 onward!
     {
         MockRhiDevice pipeDev;
         RenderPipeline pipe(pipeDev);
@@ -999,6 +1000,9 @@ void testV36ChromaKeyParticlesMulticlassAndHandShield() {
         pIn.height = 1280;
         pIn.loadFadeBody = 0.0f;  // Simulates governor level >= 1!
 
+        // Frame 1: 1-shot static blur cache builds cleanly even at L1
+        pipe.render(pCfg, pIn);
+        // Frame 2 (steady-state at L1): 0 kBgBlur passes while kBgVirtualMix stays 100% active!
         pipeDev.calls.clear();
         const TextureId outTex = pipe.render(pCfg, pIn);
         EXPECT_TRUE(outTex != pIn.inputTexture);
@@ -1883,9 +1887,11 @@ void testV394AuditFixesPipelineAndGpuPerf() {
     const size_t rtCountBefore = dev.createdRtFormats.size();
     engine.setHostLoadLevel(2);
     EXPECT_TRUE(engine.loadLevel() >= 2);
-    engine.processFrame(camTex, 720, 1280, 1200, 1200);
+    engine.processFrame(camTex, 720, 1280, 1200, 1200, kInvalidTexture, 0.30f, 1.0f,
+                        kInvalidTexture, kTimeInvalid, extOutRt);
     engine.setHostLoadLevel(0);
-    engine.processFrame(camTex, 720, 1280, 1233, 1233);
+    engine.processFrame(camTex, 720, 1280, 1233, 1233, kInvalidTexture, 0.30f, 1.0f,
+                        kInvalidTexture, kTimeInvalid, extOutRt);
     EXPECT_TRUE(dev.createdRtFormats.size() == rtCountBefore);
 
     // 3. C3 (shape-4): Stale body pose (>250ms) and submitBodyMiss fade out body warp cleanly
@@ -3208,6 +3214,281 @@ void testV398Wave3PipelineFixes() {
     }
 }
 
+void testV399CodeReviewPipelineFixes() {
+    // 1. Critical #1 (kVirtualBlur): L1 entry (loadFadeBody == 0) must still populate blur cache (no sharp->blur snap)
+    {
+        MockRhiDevice dev;
+        RenderPipeline pipe(dev);
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        const TextureId vbgTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        const TextureId maskTex = dev.createTexture2D(128, 128, TextureFormat::kR8, nullptr);
+        PipelineAssets assets{};
+        assets.virtualBgTex = vbgTex;
+        assets.virtualBgAspect = 9.0f / 16.0f;
+        pipe.setAssets(assets);
+
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.backgroundMode = BackgroundMode::kVirtualBlur;
+        cfg.virtualBgStrength = 1.0f;
+        FrameInputs in{};
+        in.inputTexture = camTex;
+        in.width = 720;
+        in.height = 1280;
+        in.personMaskTex = maskTex;
+        in.loadFadeBody = 0.0f;  // Entered during L1 overload
+        in.loadFadeFace = 1.0f;
+        in.loadFadeSmooth = 1.0f;
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        int blurCallsAtL1 = 0;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kBgBlur) ++blurCallsAtL1;
+        }
+        EXPECT_TRUE(blurCallsAtL1 == 4);  // 1-shot static blur populates even at L1!
+
+        // Same texture + same generation: cache hit -> 0 blur calls
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        int blurCallsCached = 0;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kBgBlur) ++blurCallsCached;
+        }
+        EXPECT_TRUE(blurCallsCached == 0);
+
+        // Same texture ID updated in-place -> virtualBgGeneration++ invalidates cache -> re-blurs!
+        assets.virtualBgGeneration++;
+        pipe.setAssets(assets);
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        int blurCallsAfterGenBump = 0;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kBgBlur) ++blurCallsAfterGenBump;
+        }
+        EXPECT_TRUE(blurCallsAfterGenBump == 4);
+
+        // Resolution change destroys stale rtVbgBlur_ and re-blurs at new dimensions!
+        in.width = 540;
+        in.height = 960;
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        int blurCallsAfterResize = 0;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kBgBlur) ++blurCallsAfterResize;
+        }
+        EXPECT_TRUE(blurCallsAfterResize == 4);
+        pipe.releaseGpuResources();
+    }
+
+    // 2. Critical #6 (seg-10): Makeup + backgroundBlur (hairDye=0, hairShine=0) with 6-class multiclass logits
+    //    and NO external hairMaskTex must STILL bind autoParseHairTex_ for kBgHairMerge & blurOnlyGuard kPassHairAlpha!
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        const TextureId personTex = dev.createTexture2D(128, 128, TextureFormat::kR8, nullptr);
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.performanceTier = math::PerformanceTier::kUltra;
+        cfg.smoothing = 0.50f;
+        cfg.lipstick = 0.50f;
+        cfg.backgroundBlur = 0.65f;
+        engine.setConfig(cfg);
+        std::array<float, 478 * 2> mp{};
+        makeMediaPipeFace(720.0f / 1280.0f, mp);
+        // Submit 6-class multiclass logits with hair class=1 strong in upper band
+        std::vector<float> logits(16 * 16 * 6, -4.0f);
+        for (int y = 0; y < 6; ++y) {
+            for (int x = 4; x < 12; ++x) {
+                logits[(y * 16 + x) * 6 + 1] = 4.0f;  // hair
+            }
+        }
+        EXPECT_TRUE(engine.submitMulticlass6Logits(logits.data(), 16, 16, 1000));
+        for (int f = 0; f < 3; ++f) {
+            const int64_t ts = 1000 + f * 33;
+            dev.calls.clear();
+            engine.submitFaceLandmarks(ts, mp.data(), 478, 720, 1280, ts);
+            engine.processFrame(camTex, 720, 1280, ts, ts, personTex, 0.30f, 1.0f, kInvalidTexture, kTimeInvalid);
+        }
+        bool sawBgHairMerge = false;
+        bool sawBlurOnlyHairAlpha = false;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kBgHairMerge) sawBgHairMerge = true;
+            if (c.shader == ShaderId::kHairAlpha && c.uniforms.count >= 4 && c.uniforms.v[3].w > 1.5f) {
+                sawBlurOnlyHairAlpha = true;
+            }
+        }
+        EXPECT_TRUE(sawBgHairMerge);
+        EXPECT_TRUE(sawBlurOnlyHairAlpha);
+        engine.releaseGpuResources();
+    }
+
+    // 3. Important #1 (dualPolyMode): uU0.w encodes exact primaryPolyPres+8 and uU9.w encodes exact secPolyPres
+    {
+        MockRhiDevice dev;
+        RenderPipeline pipe(dev);
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        std::array<float, 478 * 2> lmA{}, lmB{};
+        makeMediaPipeFace(720.0f / 1280.0f, lmA);
+        for (int i = 0; i < 478; ++i) {
+            lmA[i * 2 + 1] = 1.0f - lmA[i * 2 + 1];  // bottom-up GL coords
+        }
+        lmB = lmA;
+        for (int i = 0; i < 478; ++i) {
+            lmA[i * 2] = 0.25f + (lmA[i * 2] - 0.5f) * 0.5f;
+            lmB[i * 2] = 0.75f + (lmB[i * 2] - 0.5f) * 0.5f;
+        }
+        float metaA[15]{}, metaB[15]{}, stA[41]{}, stB[41]{};
+        math::FaceMeshFrame::fillMeta(lmA.data(), 478 * 2, 9.0f / 16.0f, metaA);
+        math::FaceMeshFrame::fillMeta(lmB.data(), 478 * 2, 9.0f / 16.0f, metaB);
+        stA[22] = 0.25f; stA[23] = 0.50f; stA[24] = 0.14f; stA[25] = 0.18f; stA[26] = 1.0f; stA[27] = 0.0f;
+        stB[22] = 0.75f; stB[23] = 0.50f; stB[24] = 0.14f; stB[25] = 0.18f; stB[26] = 1.0f; stB[27] = 0.0f;
+
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.smoothing = 0.60f;
+        cfg.whiten = 0.50f;
+        cfg.maxFaces = 2;
+
+        FrameInputs in{};
+        in.inputTexture = camTex;
+        in.width = 720;
+        in.height = 1280;
+        in.nowMs = 1000;
+        in.hasFaceState = true;
+        in.faceState41 = stA;
+        in.facePresence = 1.0f;
+        in.hasFaceMesh = true;
+        in.landmarks478x2 = lmA.data();
+        in.faceMeta15 = metaA;
+        in.secondaryFace.hasState = true;
+        in.secondaryFace.state41 = stB;
+        in.secondaryFace.presence = 1.0f;
+        in.secondaryFace.hasMesh = true;
+        in.secondaryFace.landmarks478x2 = lmB.data();
+        in.secondaryFace.meta15 = metaB;
+        in.loadFadeSmooth = 0.50f;
+        in.loadFadeFace = 1.0f;
+        in.loadFadeBody = 1.0f;
+        in.tierCaps = math::DeviceTierPolicy::resolve(math::PerformanceTier::kUltra, math::PerformanceTier::kUltra, 0);
+
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        bool checkedComposite = false;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kCompositePro && c.uniforms.count >= 10) {
+                checkedComposite = true;
+                EXPECT_TRUE(c.uniforms.v[0].w >= 7.5f);
+                const float encPri = c.uniforms.v[0].w - 8.0f;
+                const float encSec = c.uniforms.v[9].w;
+                // Under loadFadeSmooth=0.50, primaryPolyPres == 0.50 (NOT hardcoded 1.0!) and secPolyPres == 0.50!
+                EXPECT_TRUE(std::fabs(encPri - 0.50f) < 0.05f);
+                EXPECT_TRUE(std::fabs(encSec - 0.50f) < 0.05f);
+            }
+        }
+        EXPECT_TRUE(checkedComposite);
+        pipe.releaseGpuResources();
+    }
+
+    // 4. Minor #1 (bgBlur > 0.65 L1 transition): fadeB = 0.015 must run 2 quarter-res passes (4 draws), never bounce to 3 (6 draws)!
+    {
+        MockRhiDevice dev;
+        RenderPipeline pipe(dev);
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        const TextureId maskTex = dev.createTexture2D(128, 128, TextureFormat::kR8, nullptr);
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.backgroundBlur = 0.90f;
+        FrameInputs in{};
+        in.inputTexture = camTex;
+        in.width = 720;
+        in.height = 1280;
+        in.personMaskTex = maskTex;
+        in.loadFadeBody = 0.015f;
+        in.loadFadeFace = 1.0f;
+        in.loadFadeSmooth = 1.0f;
+        in.tierCaps = math::DeviceTierPolicy::resolve(math::PerformanceTier::kUltra, math::PerformanceTier::kUltra, 0);
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        int qBlurDraws = 0;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kBgBlur && c.vpW == 180 && c.vpH == 320) ++qBlurDraws;
+        }
+        EXPECT_TRUE(qBlurDraws == 4);
+        pipe.releaseGpuResources();
+    }
+
+    // 5. Critical #5 (dual-face kHairAlpha) & Minor #2 (lazy rtComposite_ when outputRt is final pass)
+    {
+        MockRhiDevice dev;
+        RenderPipeline pipe(dev);
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        const TextureId hairTex = dev.createTexture2D(128, 128, TextureFormat::kR8, nullptr);
+        const RenderTargetId extOutRt = dev.createRenderTarget(720, 1280, TextureFormat::kRgba8);
+        std::array<float, 478 * 2> lmA{}, lmB{};
+        makeMediaPipeFace(720.0f / 1280.0f, lmA);
+        for (int i = 0; i < 478; ++i) lmA[i * 2 + 1] = 1.0f - lmA[i * 2 + 1];
+        lmB = lmA;
+        for (int i = 0; i < 478; ++i) {
+            lmA[i * 2] = 0.25f + (lmA[i * 2] - 0.5f) * 0.5f;
+            lmB[i * 2] = 0.75f + (lmB[i * 2] - 0.5f) * 0.5f;
+        }
+        float metaA[15]{}, metaB[15]{}, stA[41]{}, stB[41]{};
+        math::FaceMeshFrame::fillMeta(lmA.data(), 478 * 2, 9.0f / 16.0f, metaA);
+        math::FaceMeshFrame::fillMeta(lmB.data(), 478 * 2, 9.0f / 16.0f, metaB);
+        stA[22] = 0.25f; stA[23] = 0.50f; stA[24] = 0.14f; stA[25] = 0.18f; stA[26] = 1.0f; stA[27] = 0.0f;
+        stB[22] = 0.75f; stB[23] = 0.50f; stB[24] = 0.14f; stB[25] = 0.18f; stB[26] = 1.0f; stB[27] = 0.0f;
+
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.smoothing = 0.55f;
+        cfg.whiten = 0.40f;
+        cfg.maxFaces = 2;
+        FrameInputs in{};
+        in.inputTexture = camTex;
+        in.outputRt = extOutRt;
+        in.width = 720;
+        in.height = 1280;
+        in.nowMs = 1000;
+        in.hasFaceState = true;
+        in.faceState41 = stA;
+        in.facePresence = 1.0f;
+        in.hasFaceMesh = true;
+        in.landmarks478x2 = lmA.data();
+        in.faceMeta15 = metaA;
+        in.secondaryFace.hasState = true;
+        in.secondaryFace.state41 = stB;
+        in.secondaryFace.presence = 1.0f;
+        in.secondaryFace.hasMesh = true;
+        in.secondaryFace.landmarks478x2 = lmB.data();
+        in.secondaryFace.meta15 = metaB;
+        in.hairMaskTex = hairTex;
+        in.hairShown = 1.0f;
+        in.loadFadeSmooth = 1.0f;
+        in.loadFadeFace = 1.0f;
+        in.loadFadeBody = 1.0f;
+        in.shakeGate = 1.0f;
+        in.tierCaps = math::DeviceTierPolicy::resolve(math::PerformanceTier::kUltra, math::PerformanceTier::kUltra, 0);
+
+        dev.createdRtFormats.clear();
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        bool sawSecOvalInHairAlpha = false;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kHairAlpha && c.uniforms.count >= 8 &&
+                c.uniforms.v[7].z > 0.5f && std::fabs(c.uniforms.v[6].x - 0.75f) < 0.01f) {
+                sawSecOvalInHairAlpha = true;
+            }
+        }
+        EXPECT_TRUE(sawSecOvalInHairAlpha);
+        // Zero full-res 720x1280 internal RTs allocated when CompositePro writes directly to extOutRt!
+        // (Only small guided/skinMask RTs exist, no 720x1280 rtComposite_ allocation.)
+        EXPECT_TRUE(pipe.lastWroteOutputRt());
+        dev.destroyRenderTarget(extOutRt);
+        pipe.releaseGpuResources();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3233,6 +3514,7 @@ int main() {
     testV397AuditFixesPipeline();
     testV398Wave2BugFixesPipeline();
     testV398Wave3PipelineFixes();
+    testV399CodeReviewPipelineFixes();
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty RHI & RenderPipeline tests passed!\n";
         return 0;

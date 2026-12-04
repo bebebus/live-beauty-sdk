@@ -955,13 +955,21 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     }
     const float* bodyState = bodySmoother_.update(
         hasPendingBody_ ? pendingBodyState_.data() : nullptr, pendingBodyTs_, nowMs,
-        pendingBodyVis_, pendingKneeVis_);
+        pendingBodyVis_, pendingKneeVis_, displayTsMs);
 
     // Hair semantic temporal gate & rigid head-motion compensation affine (using aligned displayTsMs).
-    // Internal 11Hz multiclass hair mask only binds when hairDye / hairShine is active so dynamic-INT8
-    // hairline fluctuations never punch jumping nonHair holes into forehead/face-contour whitening.
-    const bool wantAutoHair = config_.enabled && !config_.compareOriginal &&
-                              (config_.hairDye > 1e-4f || config_.hairShine > 1e-4f);
+    // v3.9.9 (seg-10): Bind internal 6-class autoParseHairTex_ for BOTH hair dye/shine AND background blur
+    // (so Android can skip running legacy 512^2 CPU HairSegmenter alongside healthy multiclass). When only
+    // blur is active (no dye/shine), hairLoadKeep stays on loadFades_.body() and hairBlurOnlyGuard activates
+    // strict outside-face protection so 11Hz INT8 hairline fluctuations never punch forehead holes.
+    const bool wantHairStyle = config_.enabled && !config_.compareOriginal &&
+                               (config_.hairDye > 1e-4f || config_.hairShine > 1e-4f);
+    const bool wantAutoHairForBlur = config_.enabled && !config_.compareOriginal &&
+                                     config_.backgroundBlur > 1e-4f &&
+                                     config_.backgroundMode != BackgroundMode::kVirtualImage &&
+                                     config_.backgroundMode != BackgroundMode::kVirtualBlur &&
+                                     config_.backgroundMode != BackgroundMode::kChromaKey;
+    const bool wantAutoHair = wantHairStyle || wantAutoHairForBlur;
     const rhi::TextureId resolvedHairTex = (hairMaskTex != rhi::kInvalidTexture)
         ? hairMaskTex
         : ((autoParseHairValid_ && wantAutoHair) ? autoParseHairTex_ : rhi::kInvalidTexture);
@@ -970,7 +978,7 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     const int64_t effHairStamp = (resolvedHairStampArg != kTimeInvalid) ? resolvedHairStampArg : displayTsMs;
     // Active hair dye / shine is a core user-visible feature (not optional body warp): follow loadFades_.smooth()
     // so mild thermal loadLevel == 1 never silently switches hair coloring off.
-    const float hairLoadKeep = wantAutoHair ? loadFades_.smooth() : loadFades_.body();
+    const float hairLoadKeep = wantHairStyle ? loadFades_.smooth() : loadFades_.body();
     const float hairLevel = hairGate_.update(
         hasHairTex, effHairStamp, displayTsMs,
         hairLoadKeep, primaryTl.latest(), primaryTl.missSince(), nowMs);
@@ -1064,10 +1072,10 @@ rhi::TextureId LiveBeautyEngine::processFrame(
               math::HairMaskTuning::kBgBlurFreshFullMs,
               static_cast<float>(math::HairMaskTuning::kBgBlurFreshMs))
         : 1.0f;
-    const bool blurOnlyHair = !wantAutoHair && bgBlurActive;
+    const bool blurOnlyHair = !wantHairStyle && bgBlurActive;
     const float effHairShown = blurOnlyHair
         ? (hairShown * asyncMaskKeep * bgBlurFresh)
-        : (hairShown * (wantAutoHair ? hairMotionKeep : asyncMaskKeep));
+        : (hairShown * (wantHairStyle ? hairMotionKeep : asyncMaskKeep));
     const float effHairBgShown = hairBgShown * hairMotionKeep * bgBlurFresh;
     in.hairBlurOnlyGuard = blurOnlyHair;
 
@@ -1204,6 +1212,7 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     in.loadFadeBody = loadFades_.body();
     in.loadFadeFace = loadFades_.face();
     in.loadFadeSmooth = loadFades_.smooth();
+    in.shakeGate = shakeGate;
     in.guidedSpread = guidedSpread_.value();
     in.lightLuma = lightLuma;
     in.bitratePressure = math::BitrateEffectsTuning::pressure(bitrateRatio);

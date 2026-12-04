@@ -114,6 +114,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetVirtualBackground(
     if (!handle) return;
     handle->assets.virtualBgTex = handle->device.wrapExternalTexture(static_cast<uint32_t>(bgGlTex));
     handle->assets.virtualBgAspect = bgAspect;
+    ++handle->assets.virtualBgGeneration;
     handle->engine.setAssets(handle->assets);
 
     handle->bgModeOverride = livebeauty::parseBackgroundMode(toStdString(env, modeStr));

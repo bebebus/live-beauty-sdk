@@ -56,12 +56,14 @@ public:
         int64_t sampleTimestampMs,
         int64_t nowMs,
         float torsoVis = 1.0f,
-        float kneeVis = -1.0f);
+        float kneeVis = -1.0f,
+        int64_t displayTsMs = kTimeInvalid);
 
 private:
     static constexpr float kTauSteadyMs = 95.0f;
     static constexpr float kTauFastMs = 28.0f;
     static constexpr float kMaxLeadDisp = 0.025f;
+    static constexpr float kMaxVelPerMs = 0.0020f;
     static constexpr float kFadeInMs = 200.0f;
 
     float presence_ = 0.0f;
@@ -75,6 +77,9 @@ private:
     float prevTargetY_ = 0.0f;
     float velX_ = 0.0f;
     float velY_ = 0.0f;
+    float lastLeadX_ = 0.0f;
+    float lastLeadY_ = 0.0f;
+    float lastAlpha_ = 0.5f;
     float lastSampleIntervalMs_ = 67.0f;
     int64_t ts_ = kTimeInvalid;
     float missing_ = 0.0f;

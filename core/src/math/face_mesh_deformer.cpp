@@ -647,9 +647,10 @@ bool FaceMeshDeformer::deform(
     }
 
     const auto& oval = FaceMeshTopology::kFaceOval;
-    // v3.9.8 (shape-6): Widen outer buffer transition ring and softly attenuate/smooth mid-ring contour carry
-    // so strong faceSlim/vFace never bends background doorframes into angular corner kinks.
-    const float padMidBase = std::max(0.055f * fw, 0.048f * fh);
+    // v3.9.8/v3.9.9 (shape-6): Widen BOTH mid & outer buffer rings proportionally (mid ~48% of outer, matching
+    // 0.52 contour carry) and smooth mid-ring tangentially so inner and outer rings share a C1-balanced slope
+    // without pushing shear into the inner jawline buffer strip.
+    const float padMidBase = std::max(0.118f * fw, 0.106f * fh);
     const float padOuterBase = std::max(0.245f * fw, 0.220f * fh);
     for (int k = 0; k < FaceMeshTopology::kOvalVertexCount; ++k) {
         const int oi = oval[k];
@@ -708,7 +709,7 @@ bool FaceMeshDeformer::deform(
         }
 
         const float padOuter = std::max(padOuterBase + silExcess * 0.85f + outwardDisp * 1.50f,
-                                        padMid - cranialSpan + 0.165f * fw) +
+                                        padMid - cranialSpan + 0.125f * fw) +
                                sCranial * crownW * kCranialOuterPad * fh;
         const float bx = ox + rx * padOuter;
         const float by = oy + ry * padOuter;
@@ -907,11 +908,12 @@ bool FaceMeshDeformer::deform(
             for (int i = 0; i < FaceMeshTopology::kFaceVertexCount; ++i) relax_[i] = savedRelax[i] * targetLambda;
             applyDisplacement();
         }
-        // v3.9.8 (shape-7/shape-n2): Feed post-clamped relax_ back into relaxState_ so consecutive frames
-        // straddling a triangle-flip boundary recover smoothly over kRelaxTauUpMs instead of oscillating!
+        // v3.9.8/v3.9.9 (shape-7/shape-n2): Feed ONLY per-vertex local-verify savedRelax (BEFORE bisectLambdaState_
+        // scaling) back into relaxState_. bisectLambdaState_ already tracks its own independent recovery; feeding
+        // back the post-bisect product creates a multiplicative decay feedback loop that collapses reshape at 60/120fps.
         if (temporal) {
             for (int i = 0; i < FaceMeshTopology::kFaceVertexCount; ++i) {
-                relaxState_[i] = std::min(relaxState_[i], relax_[i]);
+                relaxState_[i] = std::min(relaxState_[i], savedRelax[i]);
             }
         }
     }
@@ -1124,15 +1126,17 @@ void FaceMeshDeformer::transformIris(
     const float oldW = std::max(std::hypot(src[outer * 2] - src[inner * 2], (src[outer * 2 + 1] - src[inner * 2 + 1]) / aspect), 1e-4f);
     const float newW = std::max(std::hypot(warpedLandmarks_[outer * 2] - warpedLandmarks_[inner * 2],
                                            (warpedLandmarks_[outer * 2 + 1] - warpedLandmarks_[inner * 2 + 1]) / aspect), 1e-4f);
-    const float wScale = newW / oldW;
-    // v3.9.8 (shape-14): Isotropic iris scale blends horizontal & vertical eye enlargement (guarded against blinking).
+    const float wScale = detail::clampf(newW / oldW, 0.75f, 1.35f);
+    // v3.9.8/v3.9.9 (shape-14): Smoothly blend horizontal & vertical eye enlargement across open ratios [0.13, 0.24]
+    // so squinting/blinking never triggers a sudden iris radius jump at 0.18 while lenses are opaque.
     const float oldH = std::hypot(src[top * 2] - src[bottom * 2], (src[top * 2 + 1] - src[bottom * 2 + 1]) / aspect);
+    const float hWeight = 0.45f * detail::smoothstep(0.13f, 0.24f, oldH / oldW);
     float rawScale = wScale;
-    if (oldH >= 0.18f * oldW) {
+    if (hWeight > 1e-4f && oldH > 1e-4f) {
         const float newH = std::hypot(warpedLandmarks_[top * 2] - warpedLandmarks_[bottom * 2],
                                       (warpedLandmarks_[top * 2 + 1] - warpedLandmarks_[bottom * 2 + 1]) / aspect);
         const float hScale = detail::clampf(newH / oldH, 0.75f, 1.35f);
-        rawScale = 0.55f * wScale + 0.45f * hScale;
+        rawScale = (1.0f - hWeight) * wScale + hWeight * hScale;
     }
     const float scale = detail::clampf(rawScale, 0.75f, 1.35f);
     for (int k = 0; k < 5; ++k) {

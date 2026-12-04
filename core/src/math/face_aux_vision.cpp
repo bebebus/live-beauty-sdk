@@ -225,7 +225,7 @@ void FaceOcclusionSolver::compute(
     const float sinR = std::sin(-headRollRad);
 
     // 1. Sample adaptive skin YCbCr baseline from forehead & cheeks (roll-compensated)
-    float sumY = 0.0f, sumCb = 0.0f, sumCr = 0.0f;
+    float sumCb = 0.0f, sumCr = 0.0f;
     int skinSamples = 0;
     for (int i = 0; i < 16; i += 2) {
         const float dx = kSkinProbeUvs[i] - 0.5f;
@@ -239,26 +239,28 @@ void FaceOcclusionSolver::compute(
         const uint8_t* p = rgbaTopDown + (sy * srcWidth + sx) * 4;
         float y, cb, cr;
         rgbToYCbCr(p[0], p[1], p[2], y, cb, cr);
-        if (y >= 38.0f && y <= 242.0f && cb >= 72.0f && cb <= 132.0f && cr >= 130.0f && cr <= 182.0f) {
-            sumY += y;
+        const bool normalSkin = (y >= 38.0f && y <= 242.0f && cb >= 72.0f && cb <= 132.0f && cr >= 130.0f && cr <= 182.0f);
+        const bool brightSkin = (y > 242.0f && y <= 250.0f && cb >= 96.0f && cb <= 134.0f && cr >= 126.0f && cr <= 168.0f);
+        if (normalSkin || brightSkin) {
             sumCb += cb;
             sumCr += cr;
             ++skinSamples;
         }
     }
-    if (skinSamples < 3) {
-        sumY = 152.0f * 3.0f;
+    const bool hasMeasuredSkinBaseline = (skinSamples >= 3);
+    if (!hasMeasuredSkinBaseline) {
         sumCb = 108.0f * 3.0f;
         sumCr = 150.0f * 3.0f;
         skinSamples = 3;
     }
-    const float refY = sumY / static_cast<float>(skinSamples);
     const float refCb = sumCb / static_cast<float>(skinSamples);
     const float refCr = sumCr / static_cast<float>(skinSamples);
+    const float refChroma = std::fabs(refCb - 128.0f) + std::fabs(refCr - 128.0f);
 
     // 2. Evaluate per-cell foreign occluder score inside roll-compensated face ellipse
-    //    v3.9.8 (makeup-1): Widen ellipse to cover outer cheeks/jawline (0.52 x 0.50) and catch bright/neutral
-    //    foreign objects (white cups, silver/grey phones) while keeping dark nostril shadows & beard visible (y < 70).
+    //    v3.9.8/v3.9.9 (makeup-1): Cover outer cheeks (0.52) with anatomical jaw taper below relY=0.62 so narrow chins
+    //    do not swallow white walls; require measured skin baseline & strictly achromatic cool-neutral chroma for
+    //    neutralForeign so ring-light specular highlights, overexposed bright skin, and shadowed cheeks never false-fire.
     rawOcc_.fill(0);
     const int x0 = std::clamp(static_cast<int>(fL * kMaskSize), 0, kMaskSize - 1);
     const int x1 = std::clamp(static_cast<int>(fR * kMaskSize), x0, kMaskSize - 1);
@@ -277,7 +279,8 @@ void FaceOcclusionSolver::compute(
             const float cy = rawRelY - 0.5f;
             const float relX = 0.5f + cx * cosR - cy * sinR;
             const float relY = 0.5f + cx * sinR + cy * cosR;
-            const float ex = (relX - 0.5f) / 0.52f;
+            const float rxLimit = 0.52f * (1.0f - 0.16f * detail::smoothstep(0.62f, 0.96f, relY));
+            const float ex = (relX - 0.5f) / rxLimit;
             const float ey = (relY - 0.50f) / 0.50f;
             if (ex * ex + ey * ey > 1.0f) continue;
 
@@ -293,11 +296,14 @@ void FaceOcclusionSolver::compute(
             const float chromaThr = (inEyesBrow || inMouth) ? 46.0f : 34.0f;
             const bool nonSkinChroma = (cb > 142.0f || cr < 114.0f) && chromaDist > chromaThr;
 
-            // Neutral non-skin occluders (white cups / grey phones) outside dark shadow/beard & eye/mouth regions
+            // Strictly achromatic / cool-neutral occluders (white mugs / grey phones), excluding warm skin specular
+            // highlights (cr > 130 or y > 245), dark shadows/beards (y < 95), and uncalibrated high-key frames.
             const float neutralDist = std::fabs(cb - 128.0f) + std::fabs(cr - 128.0f);
-            const bool neutralForeign = (!inEyesBrow && !inMouth) && (y >= 70.0f) &&
-                                        (neutralDist <= 14.0f) &&
-                                        ((chromaDist > 24.0f) || (y > refY + 48.0f && y > 215.0f && chromaDist > 16.0f));
+            const bool neutralForeign = hasMeasuredSkinBaseline && (refChroma >= 14.0f) &&
+                                        (!inEyesBrow && !inMouth) &&
+                                        (y >= 95.0f && y <= 245.0f) &&
+                                        (neutralDist <= 8.0f) && (cr <= 130.0f) && (cb >= 124.0f) &&
+                                        (chromaDist > 22.0f);
 
             float foreignScore = 0.0f;
             if (nonSkinChroma) {

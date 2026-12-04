@@ -187,13 +187,14 @@ def main() -> int:
     check(g_dual_poly, "GLES kCompositePro handles dual-face pre-weighted polygon sentinel uU0.w >= 7.5 (v3.9.8 Task 2.2)")
     check(m_dual_poly, "Metal fs_composite_pro handles dual-face pre-weighted polygon sentinel uFrame.w >= 7.5f (v3.9.8 Task 2.2)")
 
-    # 7. v3.9.8 Wave 2 (Task 2.5): MetalDevice implements GPU frame timing overrides
+    # 7. v3.9.8/v3.9.9: MetalDevice implements race-free GPU frame timing with zero-render reset & status guard
     metal_dev_h = open(os.path.join(root, "src/rhi/metal/metal_device.h"), "r", encoding="utf-8").read()
     metal_dev_mm = open(os.path.join(root, "src/rhi/metal/metal_device.mm"), "r", encoding="utf-8").read()
     check("beginFrameGpuTimer() override" in metal_dev_h and "lastGpuFrameTimeNs() const override" in metal_dev_h,
           "MetalDevice header declares GPU frame timer overrides (v3.9.8 Task 2.5)")
-    check("GPUEndTime" in metal_dev_mm and "GPUStartTime" in metal_dev_mm and "addCompletedHandler" in metal_dev_mm,
-          "MetalDevice implementation records MTLCommandBuffer GPUStartTime/GPUEndTime (v3.9.8 Task 2.5)")
+    check("GPUEndTime" in metal_dev_mm and "GPUStartTime > 0.0" in metal_dev_mm and
+          "MTLCommandBufferStatusCompleted" in metal_dev_mm and "addCompletedHandler" not in metal_dev_mm,
+          "MetalDevice records synchronous completed GPUStartTime/GPUEndTime without handler race (v3.9.9)")
 
     # 8. v3.9.8 Wave 3 (Tasks 3.1..3.4): GLES + Metal shader parity for algorithm & quality fixes
     g_blem = extract_body(gles, "kBlemishHealFrag", "kAiResidualBlendFrag")
@@ -236,6 +237,21 @@ def main() -> int:
           "Symmetric matte edge motion release in GLES & Metal (seg-9)")
     check("2.80 * width" in g_body and "2.80f * width" in m_body and "3.80 * width" in g_body and "3.80f * width" in m_body,
           "Widened C1 neck & leg lateral falloff in GLES & Metal (shape-10)")
+
+    # 9. v3.9.9 Code Review shader fixes (GLES + Metal parity)
+    g_skin_blur = extract_body(gles, "kSkinMaskBlurPersonFrag", "kGuidedDiffFrag")
+    m_skin_blur = extract_body(metal, "fs_skin_mask_blur_person", "fs_guided_diff")
+    check("max(s.r, s.g)" in g_skin_blur and "max(s.r, s.g)" in m_skin_blur,
+          "kSkinMaskBlurPerson protects eyes/lips (s.g) alongside skin (s.r) in GLES & Metal (v3.9.9 Critical #5)")
+    check("uU7.z > 0.5" in g_hair_a and "uni.u[7].z > 0.5f" in m_hair_a,
+          "kHairAlpha protects secondary face oval in dual-face mode in GLES & Metal (v3.9.9 Critical #5)")
+    check("sem.r / max(portraitPrior" not in g_comp and "sem.r / max(portraitPrior" not in m_comp and
+          "uU9.w" in g_comp and "uEyeMask1.w" in m_comp,
+          "Dual-face rawPoly decodes exact per-face localPres instead of dividing by portraitPrior (v3.9.9 Important #1)")
+    check("innerIsotropic" in g_blem and "innerIsotropic" in m_blem and
+          "largeBody" in g_blem and "largeBody" in m_blem and
+          "oD1" in g_blem and "oD1" in m_blem,
+          "kBlemishHeal 10.5px ring enforces 8-tap aniso2 + innerIsotropic + largeBody guards (v3.9.9 Important #2)")
 
     if failures:
         print(f"\nFAIL  {len(failures)} shader gate check(s) failed.")
