@@ -128,7 +128,8 @@ float HairMaskGate::update(
         presence_ = 0.0f;
     }
 
-    faceKeep_ = HairMaskTuning::faceKeep(faceKeep_, latestFaceMs, missSinceMs, nowMs, dt, false);
+    const int64_t faceClockMs = (displayMs != kTimeInvalid) ? displayMs : nowMs;
+    faceKeep_ = HairMaskTuning::faceKeep(faceKeep_, latestFaceMs, missSinceMs, faceClockMs, dt, false);
     const float freshness = (hasValidMask && maskStampMs != kTimeInvalid)
         ? HairMaskTuning::fresh(static_cast<float>(maskStampMs - displayMs))
         : 0.0f;

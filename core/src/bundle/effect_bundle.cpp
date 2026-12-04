@@ -582,15 +582,20 @@ bool EffectBundleParser::parseJson(
             if (outError) *outError = "'stickers' must be an array";
             return false;
         }
-        int nextSlot = 0;
+        uint32_t usedMask = 0;
         int parsedCount = 0;
         for (const auto& item : stArr->arrVal) {
             if (item.kind != JsonValue::Kind::kObject || parsedCount >= math::kMaxStickerLayers) continue;
             BundleStickerSpec spec{};
-            const bool explicitSlot = (item.find("slot") != nullptr);
-            spec.slot = std::clamp(static_cast<int>(optFloat(item, "slot", static_cast<float>(nextSlot), 0.0f, 3.0f)),
-                                   0, math::kMaxStickerLayers - 1);
-            if (!explicitSlot && nextSlot < math::kMaxStickerLayers - 1) ++nextSlot;
+            int autoSlot = 0;
+            while (autoSlot < math::kMaxStickerLayers - 1 && (usedMask & (1u << autoSlot)) != 0u) {
+                ++autoSlot;
+            }
+            spec.slot = std::clamp(
+                static_cast<int>(optFloat(item, "slot", static_cast<float>(autoSlot), 0.0f,
+                                          static_cast<float>(math::kMaxStickerLayers - 1))),
+                0, math::kMaxStickerLayers - 1);
+            usedMask |= (1u << spec.slot);
             ++parsedCount;
             spec.assetPath = optStr(item, "assetPath");
             spec.trigger = parseTriggerRule(optStr(item, "trigger", "always"));
@@ -612,15 +617,20 @@ bool EffectBundleParser::parseJson(
             if (outError) *outError = "'ar3d' must be an array";
             return false;
         }
-        int nextSlot = 0;
+        uint32_t usedMask = 0;
         int parsedCount = 0;
         for (const auto& item : arArr->arrVal) {
             if (item.kind != JsonValue::Kind::kObject || parsedCount >= math::kMaxAr3dLayers) continue;
             BundleAr3dSpec spec{};
-            const bool explicitSlot = (item.find("slot") != nullptr);
-            spec.slot = std::clamp(static_cast<int>(optFloat(item, "slot", static_cast<float>(nextSlot), 0.0f, 3.0f)),
-                                   0, math::kMaxAr3dLayers - 1);
-            if (!explicitSlot && nextSlot < math::kMaxAr3dLayers - 1) ++nextSlot;
+            int autoSlot = 0;
+            while (autoSlot < math::kMaxAr3dLayers - 1 && (usedMask & (1u << autoSlot)) != 0u) {
+                ++autoSlot;
+            }
+            spec.slot = std::clamp(
+                static_cast<int>(optFloat(item, "slot", static_cast<float>(autoSlot), 0.0f,
+                                          static_cast<float>(math::kMaxAr3dLayers - 1))),
+                0, math::kMaxAr3dLayers - 1);
+            usedMask |= (1u << spec.slot);
             ++parsedCount;
             spec.assetPath = optStr(item, "assetPath");
             spec.trigger = parseTriggerRule(optStr(item, "trigger", "always"));

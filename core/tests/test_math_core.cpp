@@ -3391,6 +3391,179 @@ void testV399CodeReviewMathFixes() {
     }
 }
 
+void testV3910DeepAuditMathFixes() {
+    // #1: 3D pitch rotation sign: looking UP (noseDv > 0 => pitchRad > 0) must rotate (0,0,+1) UPWARD (+Y),
+    // and smoothPose must match estimateHeadPose identically.
+    {
+        const float aspect = 9.0f / 16.0f;
+        std::array<float, FaceMeshFrame::kCoordCount> glPts{};
+        makeCanonicalFace(aspect, 0.5f, 0.5f, 0.35f, 0.0f, 0.0f, 0.0f, glPts);
+        // Move nose tip (lm[1]) UP in GL bottom-up Y so head is tilted upward (chin up -> pitch > 0)
+        glPts[1 * 2 + 1] += 0.05f;
+        const HeadPose3D raw = FaceRelightSolver::estimateHeadPose(glPts.data(), aspect, 1.0f, 0.0f, 1.0f);
+        EXPECT_TRUE(raw.valid && raw.pitchRad > 0.10f);
+        const Vec3 noseForward = FaceRelightSolver::rotateVec(raw, {0.0f, 0.0f, 1.0f});
+        EXPECT_TRUE(noseForward.y > 0.08f);  // Looking UP => nose forward tilts +Y (was -Y before fix!)
+        const Vec3 foreheadRot = FaceRelightSolver::rotateVec(raw, {0.0f, 8.262f, 4.482f});
+        const Vec3 chinRot = FaceRelightSolver::rotateVec(raw, {0.0f, -9.403f, 4.264f});
+        EXPECT_TRUE(chinRot.z > foreheadRot.z + 1.0f);  // Chin comes closer than forehead when looking up
+
+        // Verify smoothPose produces the same +Y rotation sign on subsequent frames
+        FaceRelightSolver solver;
+        solver.smoothPose(raw, 0);
+        const HeadPose3D sm = solver.smoothPose(raw, 0);
+        const Vec3 smNose = FaceRelightSolver::rotateVec(sm, {0.0f, 0.0f, 1.0f});
+        EXPECT_TRUE(smNose.y > 0.08f);
+        EXPECT_NEAR(smNose.y, noseForward.y, 1e-4f);
+        EXPECT_NEAR(smNose.z, noseForward.z, 1e-4f);
+    }
+
+    // #2: AR 3D anchor baseZ must rotate with head pose so near-side ear is IN FRONT of cheek and far-side is BEHIND
+    {
+        const float aspect = 9.0f / 16.0f;
+        std::array<float, FaceMeshFrame::kCoordCount> glPts{};
+        makeCanonicalFace(aspect, 0.5f, 0.5f, 0.35f, 0.0f, 0.0f, 0.0f, glPts);
+        // Turn head yaw = +28 deg (nose toward +X screen-right: RightEar lm[234] is near camera, LeftEar lm[454] is far)
+        glPts[1 * 2] += 0.08f;
+        const HeadPose3D pose = FaceRelightSolver::estimateHeadPose(glPts.data(), aspect, 1.0f, 0.0f, 1.0f);
+        EXPECT_TRUE(pose.valid && pose.yawRad > 0.35f);
+        std::array<float, Ar3dSolver::kHeadShellFloats> shell{};
+        Ar3dSolver::buildHeadDepthShell(glPts.data(), pose, shell.data(), /*mirrored=*/false);
+
+        Ar3dAccessoryConfig nearEar{};
+        nearEar.enabled = true;
+        nearEar.anchor = Ar3dAnchor::kRightEar;
+        nearEar.texture = 11;
+        nearEar.scale = 0.5f;
+        Ar3dAccessoryConfig farEar = nearEar;
+        farEar.anchor = Ar3dAnchor::kLeftEar;
+
+        float nearQuad[Ar3dSolver::kQuadFloats]{}, farQuad[Ar3dSolver::kQuadFloats]{};
+        float ax = 0.0f, ay = 0.0f;
+        EXPECT_TRUE(Ar3dSolver::buildAccessoryQuad(nearEar, glPts.data(), pose, aspect, nullptr, nearQuad, ax, ay, false));
+        EXPECT_TRUE(Ar3dSolver::buildAccessoryQuad(farEar, glPts.data(), pose, aspect, nullptr, farQuad, ax, ay, false));
+        const float nearDepth = 0.25f * (nearQuad[4] + nearQuad[9] + nearQuad[14] + nearQuad[19]);
+        const float farDepth = 0.25f * (farQuad[4] + farQuad[9] + farQuad[14] + farQuad[19]);
+        // Near ear must sit closer than near cheek (lm[132]), and far ear must sit behind far cheek (lm[361])
+        EXPECT_TRUE(nearDepth > shell[132 * 5 + 4]);
+        EXPECT_TRUE(farDepth < shell[361 * 5 + 4]);
+        EXPECT_TRUE(nearDepth > farDepth + 0.15f);
+
+        // Same test for buildAccessoryMesh
+        std::array<float, Ar3dSolver::kMaxMeshFloats> meshV{};
+        int vc = 0, ic = 0;
+        const uint16_t* idx = nullptr;
+        EXPECT_TRUE(Ar3dSolver::buildAccessoryMesh(
+            nearEar, glPts.data(), pose, aspect, nullptr, meshV.data(), Ar3dSolver::kMaxMeshVertices, vc, idx, ic, ax, ay, false));
+        const float nearMeshZ = 0.25f * (meshV[4] + meshV[9] + meshV[14] + meshV[19]);
+        EXPECT_TRUE(nearMeshZ > shell[132 * 5 + 4]);
+    }
+
+    // #13: Clock domain separation in FaceTimeline::update & HairMaskGate::update (PTS << nowMs by 1e9 ms)
+    {
+        const float aspect = 9.0f / 16.0f;
+        FaceTimeline tl;
+        tl.setAspect(aspect);
+        std::array<float, FaceMeshFrame::kCoordCount> glPts{};
+        makeCanonicalFace(aspect, 0.5f, 0.5f, 0.38f, 0.0f, 0.0f, 0.0f, glPts);
+        std::array<float, FaceGeometryConstants::kStateSize> st41{};
+        EXPECT_TRUE(FaceMeshFrame::fillGeometryState(glPts.data(), FaceMeshFrame::kCoordCount, 1.0f, 0.0f, aspect, 0.0f, st41.data()));
+        // PTS starts at 1000ms while system monotonic clock nowMs is 1_000_000_000ms (like iOS CMTime vs uptime)
+        const int64_t pts0 = 1000;
+        const int64_t now0 = 1000000000LL;
+        tl.add(pts0, st41.data(), nullptr);
+        tl.update(now0, pts0);
+        EXPECT_TRUE(tl.latest() == pts0);
+        tl.add(pts0 + 33, st41.data(), nullptr);
+        tl.update(now0 + 33, pts0 + 33);
+        EXPECT_TRUE(tl.latest() == pts0 + 33);
+        EXPECT_TRUE(tl.at(pts0 + 33) != nullptr);
+
+        HairMaskGate gate;
+        float lvl = 0.0f;
+        for (int i = 0; i < 10; ++i) {
+            const int64_t pts = pts0 + i * 33;
+            const int64_t now = now0 + i * 33;
+            lvl = gate.update(true, pts, pts, 1.0f, pts, kTimeInvalid, now);
+        }
+        EXPECT_TRUE(gate.faceKeep() > 0.50f);
+        EXPECT_TRUE(lvl > 0.50f);
+    }
+
+    // #45: SpringPendulum must NOT violently whip after a >250ms tracking gap
+    {
+        SpringPendulum sp;
+        sp.update(0.50f, 0.50f, 0.0f, 35.0f, 4.0f, 1000);
+        sp.update(0.50f, 0.50f, 0.0f, 35.0f, 4.0f, 1033);
+        // Simulate 1.2s face-loss gap with a jump in anchor & roll
+        sp.update(0.75f, 0.65f, 0.35f, 35.0f, 4.0f, 2233);
+        EXPECT_NEAR(sp.swayAngleRad(), 0.0f, 1e-5f);
+        EXPECT_NEAR(sp.swayOffsetX(), 0.0f, 1e-5f);
+        // Next frame at new stationary position must remain calm (no velocity spike)
+        sp.update(0.75f, 0.65f, 0.35f, 35.0f, 4.0f, 2266);
+        EXPECT_TRUE(std::fabs(sp.swayAngleRad()) < 1e-4f);
+    }
+
+    // #47: EffectBundleParser explicit "slot": 0 must advance auto-slot for subsequent items
+    {
+        bundle::EffectBundleManifest mf{};
+        std::string err;
+        const std::string json = R"({
+            "schemaVersion": 1,
+            "stickers": [
+                {"slot": 0, "assetPath": "a.png"},
+                {"assetPath": "b.png"}
+            ],
+            "ar3d": [
+                {"slot": 0, "assetPath": "c.png"},
+                {"assetPath": "d.png"}
+            ]
+        })";
+        EXPECT_TRUE(bundle::EffectBundleParser::parseJson(json, mf, &err));
+        EXPECT_TRUE(mf.stickers.size() == 2);
+        EXPECT_TRUE(mf.stickers[0].slot == 0 && mf.stickers[1].slot == 1);
+        EXPECT_TRUE(mf.ar3d.size() == 2);
+        EXPECT_TRUE(mf.ar3d[0].slot == 0 && mf.ar3d[1].slot == 1);
+    }
+
+    // #48: NeckLift lateral falloff must match kBodyWarp shader [1.20w .. 2.80w] (midpoint at 2.0w => keep = 0.5)
+    {
+        const float aspect = 9.0f / 16.0f;
+        std::array<float, FaceGeometryConstants::kStateSize> face41{};
+        face41[22] = 0.70f;  // s = +0.20 = 2.0 * width (width = 0.10)
+        face41[23] = 0.50f;
+        const float body7[7] = {0.50f, 0.50f, 0.0f, 1.0f, 0.20f, 0.10f, 0.0f};
+        std::array<float, FaceGeometryConstants::kStateSize> lifted{};
+        NeckLift::applyFaceState(face41.data(), body7, 1.0f, aspect, lifted.data(), 0.10f);
+        // At s = 2.0*width: smoothstep(1.2w, 2.8w, 2.0w) = 0.5 => keep = 0.5 => dy = -0.10 * 0.5 * aspect
+        // Old formula (1.2w..2.2w) had keep = 0.104 (80% wrong!)
+        const float expectedDy = -0.10f * 0.5f * aspect;
+        EXPECT_NEAR(lifted[23] - face41[23], expectedDy, 1e-4f);
+    }
+
+    // #24 support: mapMulticlass6PlanarProbabilitiesRegion un-letterboxes valid region cleanly
+    {
+        FaceParsingMapper mapper;
+        constexpr int kS = 256;
+        // 9:16 portrait letterboxed inside 256x256 => validW = 144, padX = 56, padY = 0, validH = 256
+        std::vector<float> pBg(kS * kS, 1.0f), pHair(kS * kS, 0.0f), pZero(kS * kS, 0.0f);
+        // Mark left edge of VALID region (x in [56..70]) as hair; padding bars [0..55] remain background
+        for (int y = 0; y < kS; ++y) {
+            for (int x = 56; x < 72; ++x) {
+                pBg[y * kS + x] = 0.0f;
+                pHair[y * kS + x] = 1.0f;
+            }
+        }
+        const float* planes[6] = {pBg.data(), pHair.data(), pZero.data(), pZero.data(), pZero.data(), pZero.data()};
+        std::array<uint8_t, FaceParsingMapper::kOutPixels> occ{}, hair{}, person{};
+        EXPECT_TRUE(mapper.mapMulticlass6PlanarProbabilitiesRegion(
+            planes, kS, kS, 56, 0, 144, 256, occ.data(), hair.data(), person.data()));
+        // Output left edge (x=2) must map to x=56..58 => hair > 200; center (x=64) => background (hair == 0)
+        EXPECT_TRUE(hair[64 * FaceParsingMapper::kOutSize + 2] > 200);
+        EXPECT_TRUE(hair[64 * FaceParsingMapper::kOutSize + 64] == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3427,6 +3600,7 @@ int main() {
     testV397AuditFixesMath();
     testV398Wave3AlgorithmFixesMath();
     testV399CodeReviewMathFixes();
+    testV3910DeepAuditMathFixes();
 
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty C++17 math core tests passed!\n";

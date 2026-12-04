@@ -46,6 +46,9 @@ class MockRhiDevice final : public IRhiDevice {
 public:
     std::vector<DrawCall> calls;
     std::vector<TextureFormat> createdRtFormats;
+    std::unordered_map<BufferId, size_t> indexBufferSizes;
+    int createStaticIndexBufferCount = 0;
+    bool indexBufferOobDetected = false;
     bool feedbackLoopDetected = false;
     RenderTargetId activeRt = kInvalidRenderTarget;
     int activeVpW = 0;
@@ -70,8 +73,13 @@ public:
 
     BufferId createDynamicVertexBuffer(size_t) override { return nextId_++; }
     void updateVertexBuffer(BufferId, const void*, size_t) override {}
-    BufferId createStaticIndexBuffer(const uint16_t*, size_t) override { return nextId_++; }
-    void destroyBuffer(BufferId) override {}
+    BufferId createStaticIndexBuffer(const uint16_t*, size_t count) override {
+        ++createStaticIndexBufferCount;
+        const BufferId id = nextId_++;
+        indexBufferSizes[id] = count;
+        return id;
+    }
+    void destroyBuffer(BufferId id) override { indexBufferSizes.erase(id); }
 
     void beginPass(RenderTargetId rt, int w, int h, LoadOp, const Vec4&) override {
         activeRt = rt;
@@ -83,10 +91,15 @@ public:
         checkFeedback(tb);
         calls.push_back({activeRt, shader, st, tb, ub, false, 0, 0, activeVpW, activeVpH});
     }
-    void drawIndexed(ShaderId shader, const RenderState& st, BufferId, BufferId,
+    void drawIndexed(ShaderId shader, const RenderState& st, BufferId, BufferId ib,
                      int indexOffset, int indexCount, VertexLayout,
                      const TextureBindings& tb, const UniformBlock& ub) override {
         checkFeedback(tb);
+        auto it = indexBufferSizes.find(ib);
+        if (it == indexBufferSizes.end() || indexOffset < 0 || indexCount < 0 ||
+            static_cast<size_t>(indexOffset + indexCount) > it->second) {
+            indexBufferOobDetected = true;
+        }
         calls.push_back({activeRt, shader, st, tb, ub, true, indexOffset, indexCount, activeVpW, activeVpH});
     }
     void endPass() override { activeRt = kInvalidRenderTarget; activeVpW = 0; activeVpH = 0; }
@@ -3489,6 +3502,465 @@ void testV399CodeReviewPipelineFixes() {
     }
 }
 
+void testV3910Step1PipelineFixes() {
+    // #4: Custom AR 3D ownedVertices/ownedIndices must NOT read OOB from 6-index ibSticker_
+    // AND must NOT thrash static IBO creation every frame through LiveBeautyEngine.
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        engine.setConfig(cfg);
+
+        // 6 vertices, 12 indices (> 6 so falling back to ibSticker_ triggers indexBufferOobDetected!)
+        const std::vector<Ar3dMeshVertex> customVerts = {
+            {-1.0f, -1.0f, 0.0f, 0.0f, 1.0f}, {0.0f, -1.0f, 0.0f, 0.5f, 1.0f}, {1.0f, -1.0f, 0.0f, 1.0f, 1.0f},
+            {-1.0f,  1.0f, 0.0f, 0.0f, 0.0f}, {0.0f,  1.0f, 0.0f, 0.5f, 0.0f}, {1.0f,  1.0f, 0.0f, 1.0f, 0.0f},
+        };
+        const std::vector<uint16_t> customIdx = {0, 1, 3, 3, 1, 4, 1, 2, 4, 4, 2, 5};
+        Ar3dAccessoryConfig acc{};
+        acc.enabled = true;
+        acc.texture = dev.createTexture2D(64, 64, TextureFormat::kRgba8, nullptr);
+        acc.ownedVertices = customVerts;
+        acc.ownedIndices = customIdx;
+        // Intentionally leave raw customVertices/customIndices null!
+        engine.setAr3dAccessory(0, acc);
+
+        std::array<float, FaceMeshFrame::kCoordCount> mpXy{};
+        makeMediaPipeFace(720.0f / 1280.0f, mpXy);
+        const TextureId inTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        for (int f = 0; f < 5; ++f) {
+            const int64_t ts = 1000 + f * 33;
+            engine.submitFaceLandmarks(ts, mpXy.data(), 478, 720, 1280, ts);
+            engine.processFrame(inTex, 720, 1280, ts, ts);
+        }
+        const int ibAfterWarmup = dev.createStaticIndexBufferCount;
+        dev.indexBufferOobDetected = false;
+        for (int f = 5; f < 10; ++f) {
+            const int64_t ts = 1000 + f * 33;
+            engine.submitFaceLandmarks(ts, mpXy.data(), 478, 720, 1280, ts);
+            engine.processFrame(inTex, 720, 1280, ts, ts);
+        }
+        EXPECT_TRUE(!dev.indexBufferOobDetected);
+        EXPECT_TRUE(dev.createStaticIndexBufferCount == ibAfterWarmup);  // Zero per-frame IBO thrash!
+
+        // Also test direct RenderPipeline::render with ownedVertices/ownedIndices only (raw pointers null)
+        MockRhiDevice directDev;
+        RenderPipeline directPipe(directDev);
+        FrameInputs in{};
+        in.inputTexture = directDev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        in.width = 720;
+        in.height = 1280;
+        in.nowMs = 1000;
+        std::array<float, FaceMeshFrame::kCoordCount> glLm{};
+        const auto& xyz = FaceMeshTopology::kCanonicalXyz;
+        const float asp = 720.0f / 1280.0f;
+        const float sc = 0.40f / FaceMeshFilter::canonicalFaceWidth();
+        for (int i = 0; i < 468; ++i) {
+            glLm[i * 2] = 0.5f + xyz[i * 3] * sc;
+            glLm[i * 2 + 1] = 0.5f + xyz[i * 3 + 1] * sc * asp;
+        }
+        float meta[FaceMeshFrame::kMetaSize]{};
+        FaceMeshFrame::fillMeta(glLm.data(), FaceMeshFrame::kCoordCount, asp, meta);
+        in.hasFaceMesh = true;
+        in.landmarks478x2 = glLm.data();
+        in.faceMeta15 = meta;
+        in.facePresence = 1.0f;
+        in.steadyFace = 1.0f;
+        in.loadFadeFace = 1.0f;
+        in.tierCaps = DeviceTierPolicy::resolve(PerformanceTier::kUltra, PerformanceTier::kUltra, 0);
+        in.ar3dAccessories[0] = acc;
+        in.ar3dAccessories[0].texture = directDev.createTexture2D(64, 64, TextureFormat::kRgba8, nullptr);
+        in.ar3dCount = 1;
+        directPipe.render(cfg, in);
+        EXPECT_TRUE(!directDev.indexBufferOobDetected);
+    }
+
+    // #14: Pure "background" or "pipelineOptions" .lbfx bundles without "beauty" must apply cleanly
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        BeautyConfig init = BeautyConfig::koreanWaterGlow();
+        init.smoothing = 0.77f;
+        engine.setConfig(init);
+
+        std::string err;
+        EXPECT_TRUE(engine.applyEffectBundleJson(
+            R"({"schemaVersion":1,"background":{"mode":"chroma_key","keyColor":"blue","similarity":0.55}})",
+            nullptr, &err));
+        EXPECT_TRUE(engine.config().backgroundMode == BackgroundMode::kChromaKey);
+        EXPECT_TRUE(engine.config().chromaKeyColor == ChromaKeyColor::kBlue);
+        EXPECT_TRUE(std::fabs(engine.config().chromaKeySimilarity - 0.55f) < 1e-4f);
+        EXPECT_TRUE(std::fabs(engine.config().smoothing - 0.77f) < 1e-4f);  // Preserved existing beauty!
+
+        EXPECT_TRUE(engine.applyEffectBundleJson(
+            R"({"schemaVersion":1,"pipelineOptions":{"maxFaces":2,"frameDelayFrames":3}})",
+            nullptr, &err));
+        EXPECT_TRUE(engine.config().maxFaces == 2);
+        EXPECT_TRUE(engine.config().frameDelayFrames == 3);
+        EXPECT_TRUE(engine.config().backgroundMode == BackgroundMode::kChromaKey);  // Preserved background!
+    }
+}
+
+void testV3910Step2PipelineAndRhiFixes() {
+    const float aspect = 720.0f / 1280.0f;
+    auto makeGlFaceAt = [&](float cx, float cy, std::array<float, FaceMeshFrame::kCoordCount>& glLm,
+                            float meta[FaceMeshFrame::kMetaSize],
+                            std::array<float, FaceGeometryConstants::kStateSize>& st41) {
+        const auto& xyz = FaceMeshTopology::kCanonicalXyz;
+        const float sc = 0.28f / FaceMeshFilter::canonicalFaceWidth();
+        for (int i = 0; i < 468; ++i) {
+            glLm[i * 2] = cx + xyz[i * 3] * sc;
+            glLm[i * 2 + 1] = cy + xyz[i * 3 + 1] * sc * aspect;
+        }
+        FaceMeshFrame::synthesizeIris(glLm.data(), 468, 33, 133, 159, 145, aspect);
+        FaceMeshFrame::synthesizeIris(glLm.data(), 473, 362, 263, 386, 374, aspect);
+        EXPECT_TRUE(FaceMeshFrame::fillMeta(glLm.data(), FaceMeshFrame::kCoordCount, aspect, meta));
+        EXPECT_TRUE(FaceMeshFrame::fillGeometryState(glLm.data(), FaceMeshFrame::kCoordCount, 1.0f, 0.0f, aspect, 0.0f, st41.data()));
+    };
+
+    // #15: filmGrain in (0, 0.17) must run Stage 8 kPostAtmosphere when post-composite layer (lipstick) is active
+    {
+        MockRhiDevice dev;
+        RenderPipeline pipe(dev);
+        std::array<float, FaceMeshFrame::kCoordCount> lm{};
+        float meta[FaceMeshFrame::kMetaSize]{};
+        std::array<float, FaceGeometryConstants::kStateSize> st41{};
+        makeGlFaceAt(0.5f, 0.5f, lm, meta, st41);
+
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.filmGrain = 0.10f;  // < 0.17f!
+        cfg.lipstick = 0.45f;   // Forces post-composite Stage 7 -> fuseAtmInComposite = false
+        FrameInputs in{};
+        in.inputTexture = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        in.width = 720;
+        in.height = 1280;
+        in.nowMs = 1000;
+        in.hasFaceState = true;
+        in.faceState41 = st41.data();
+        in.hasFaceMesh = true;
+        in.landmarks478x2 = lm.data();
+        in.faceMeta15 = meta;
+        in.hasIris = true;
+        in.facePresence = 1.0f;
+        in.steadyFace = 1.0f;
+        in.steadyEye = 1.0f;
+        in.loadFadeFace = 1.0f;
+        in.loadFadeSmooth = 1.0f;
+        in.tierCaps = DeviceTierPolicy::resolve(PerformanceTier::kUltra, PerformanceTier::kUltra, 0);
+
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        EXPECT_TRUE((pipe.lastActivePassesMask() & kPassAtmosphere) != 0);
+    }
+
+    // #16: External setOcclusionMaskTexture must NOT inherit stale internal autoOccTex_ affine
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.lipstick = 0.5f;
+        engine.setConfig(cfg);
+
+        std::array<float, FaceMeshFrame::kCoordCount> mpXy{};
+        makeMediaPipeFace(aspect, mpXy);
+        const TextureId inTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        engine.submitFaceLandmarks(1000, mpXy.data(), 478, 720, 1280, 1000);
+        // Submit internal multiclass parsing so autoOccTex_ + autoOccTsMs_ are populated
+        std::vector<uint8_t> cls(32 * 32, 1);
+        engine.submitFaceParsingClassMap(cls.data(), 32, 32, 1000);
+        engine.processFrame(inTex, 720, 1280, 1000, 1000);
+
+        // Now bind an EXTERNAL occlusion mask texture & move face slightly so autoOcc affine would be non-identity
+        const TextureId extOcc = dev.createTexture2D(64, 64, TextureFormat::kR8, nullptr);
+        engine.setOcclusionMask(extOcc);
+        for (int i = 0; i < 478; ++i) mpXy[i * 2] += 0.03f;
+        engine.submitFaceLandmarks(1033, mpXy.data(), 478, 720, 1280, 1033);
+        dev.calls.clear();
+        engine.processFrame(inTex, 720, 1280, 1033, 1033);
+        bool sawExtOccPass = false;
+        bool hadBogusSepAffine = false;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kHairAlpha && c.textures.slots[1] == extOcc) {
+                sawExtOccPass = true;
+                if (c.uniforms.count >= 5 && c.uniforms.v[4].w > 0.5f) hadBogusSepAffine = true;
+            }
+        }
+        EXPECT_TRUE(sawExtOccPass);
+        EXPECT_TRUE(!hadBogusSepAffine);
+    }
+
+    // #17, #44, #46: Dual-face Stage 6c hairAlpha secOval, kBgMix/kChromaKey secOval, secondary teethWhiten lowerMakeupKeep
+    {
+        MockRhiDevice dev;
+        RenderPipeline pipe(dev);
+        PipelineAssets assets{};
+        assets.virtualBgTex = dev.createTexture2D(64, 64, TextureFormat::kRgba8, nullptr);
+        pipe.setAssets(assets);
+        std::array<float, FaceMeshFrame::kCoordCount> lm0{}, lm1{};
+        float meta0[FaceMeshFrame::kMetaSize]{}, meta1[FaceMeshFrame::kMetaSize]{};
+        std::array<float, FaceGeometryConstants::kStateSize> st0{}, st1{};
+        makeGlFaceAt(0.32f, 0.52f, lm0, meta0, st0);
+        makeGlFaceAt(0.72f, 0.52f, lm1, meta1, st1);
+        // Open mouth on secondary face so teethWhiten mouth gate > 0
+        lm1[13 * 2 + 1] += 0.015f;
+        lm1[14 * 2 + 1] -= 0.015f;
+
+        FrameInputs in{};
+        in.inputTexture = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        in.personMaskTex = dev.createTexture2D(64, 64, TextureFormat::kR8, nullptr);
+        in.occlusionMaskTex = dev.createTexture2D(64, 64, TextureFormat::kR8, nullptr);
+        in.occlusionShown = 1.0f;
+        in.width = 720;
+        in.height = 1280;
+        in.nowMs = 1000;
+        in.hasFaceState = true;
+        in.faceState41 = st0.data();
+        in.hasFaceMesh = true;
+        in.landmarks478x2 = lm0.data();
+        in.faceMeta15 = meta0;
+        in.hasIris = true;
+        in.facePresence = 1.0f;
+        in.steadyFace = 1.0f;
+        in.steadyEye = 1.0f;
+        in.secondaryFace.hasState = true;
+        in.secondaryFace.state41 = st1.data();
+        in.secondaryFace.hasMesh = true;
+        in.secondaryFace.landmarks478x2 = lm1.data();
+        in.secondaryFace.meta15 = meta1;
+        in.secondaryFace.hasIris = true;
+        in.secondaryFace.presence = 1.0f;
+        in.secondaryFace.steadyFace = 1.0f;
+        in.secondaryFace.steadyEye = 1.0f;
+        in.secondaryFace.lowerMakeupKeep = 0.0f;  // Hand occluding secondary mouth (#46)!
+        in.loadFadeFace = 1.0f;
+        in.loadFadeSmooth = 1.0f;
+        in.loadFadeBody = 1.0f;
+        in.shakeGate = 1.0f;
+        in.tierCaps = DeviceTierPolicy::resolve(PerformanceTier::kUltra, PerformanceTier::kUltra, 0);
+
+        // Background blur (kBgMix) + lipstick (Stage 6c) + teethWhiten (#46)
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.maxFaces = 2;
+        cfg.backgroundBlur = 0.6f;
+        cfg.lipstick = 0.5f;
+        cfg.teethWhiten = 0.8f;
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        bool sawBgMixSec = false;
+        bool sawStage6cSec = false;
+        int teethDrawCount = 0;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kBgMix && c.uniforms.count >= 5 &&
+                c.uniforms.v[4].z > 0.5f && std::fabs(c.uniforms.v[3].x - st1[22]) < 0.02f) {
+                sawBgMixSec = true;
+            }
+            if (c.shader == ShaderId::kHairAlpha && c.textures.slots[1] == in.occlusionMaskTex &&
+                c.uniforms.count >= 8 && c.uniforms.v[7].z > 0.5f) {
+                sawStage6cSec = true;
+            }
+            if (c.shader == ShaderId::kRetouchEyeTeeth && c.uniforms.count >= 1 && c.uniforms.v[0].y > 0.5f) {
+                ++teethDrawCount;
+            }
+        }
+        EXPECT_TRUE(sawBgMixSec);
+        EXPECT_TRUE(sawStage6cSec);
+        // With secondary lowerMakeupKeep = 0, secondary teethWhiten must NOT draw; with 1.0 it draws (+1).
+        const int teethCountSecMuted = teethDrawCount;
+        in.secondaryFace.lowerMakeupKeep = 1.0f;
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        int teethCountSecActive = 0;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kRetouchEyeTeeth && c.uniforms.count >= 1 && c.uniforms.v[0].y > 0.5f) {
+                ++teethCountSecActive;
+            }
+        }
+        EXPECT_TRUE(teethCountSecActive == teethCountSecMuted + 1);
+        in.secondaryFace.lowerMakeupKeep = 0.0f;
+
+        // ChromaKey (#44)
+        cfg.backgroundMode = BackgroundMode::kChromaKey;
+        cfg.virtualBgStrength = 1.0f;
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        bool sawChromaSec = false;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kChromaKey && c.uniforms.count >= 7 &&
+                c.uniforms.v[6].z > 0.5f && std::fabs(c.uniforms.v[5].x - st1[22]) < 0.02f) {
+                sawChromaSec = true;
+            }
+        }
+        EXPECT_TRUE(sawChromaSec);
+    }
+
+    // #20: submitNeuralResidualTensor must run even when blemishRemove==0 and backgroundMode==kVirtualImage
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        PipelineAssets assets{};
+        assets.virtualBgTex = dev.createTexture2D(64, 64, TextureFormat::kRgba8, nullptr);
+        engine.setAssets(assets);
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.blemishRemove = 0.0f;
+        cfg.backgroundMode = BackgroundMode::kVirtualImage;
+        cfg.virtualBgStrength = 1.0f;
+        engine.setConfig(cfg);
+
+        std::vector<float> tensor(4 * 16 * 16, 0.1f);
+        EXPECT_TRUE(engine.submitNeuralResidualTensor(tensor.data(), 4, 16, 16, CropRect{0.2f, 0.2f, 0.6f, 0.6f}, 0.8f));
+        const TextureId inTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        const TextureId pMask = dev.createTexture2D(64, 64, TextureFormat::kR8, nullptr);
+        dev.calls.clear();
+        engine.processFrame(inTex, 720, 1280, 1000, 1000, pMask);
+        bool ranAiResidual = false;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kAiResidualBlend) ranAiResidual = true;
+        }
+        EXPECT_TRUE(ranAiResidual);
+    }
+
+    // #21: submitMultiFaceLandmarks during L2 downshift keeps 2 faces while loadFades_.face() > 0
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        engine.setHardwareProfile("Adreno (TM) 642L", 8, 8192);  // kStandard (L1 -> 2 faces, L2 -> Lite 1 face)
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.maxFaces = 2;
+        cfg.smoothing = 0.5f;
+        engine.setConfig(cfg);
+
+        std::array<float, FaceMeshFrame::kCoordCount> mp0{}, mp1{};
+        makeMediaPipeFace(aspect, mp0);
+        makeMediaPipeFace(aspect, mp1);
+        for (int i = 0; i < 478; ++i) {
+            mp0[i * 2] = 0.30f + (mp0[i * 2] - 0.50f) * 0.6f;
+            mp1[i * 2] = 0.72f + (mp1[i * 2] - 0.50f) * 0.6f;
+        }
+        MultiFaceTracker::RawFaceInput raw[2] = {{mp0.data(), 478}, {mp1.data(), 478}};
+        const TextureId inTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        // Warm up at loadLevel 0 so loadFades_.face() == 1.0
+        for (int f = 0; f < 4; ++f) {
+            const int64_t ts = 1000 + f * 33;
+            EXPECT_TRUE(engine.submitMultiFaceLandmarks(ts, raw, 2, 720, 1280, ts) == 2);
+            engine.processFrame(inTex, 720, 1280, ts, ts);
+        }
+        // Trigger loadLevel 2 -> first frame loadFades_.face() is still ramping down (> 0)
+        engine.setHostLoadLevel(2);
+        engine.processFrame(inTex, 720, 1280, 1133, 1133);
+        const int accepted = engine.submitMultiFaceLandmarks(1166, raw, 2, 720, 1280, 1166);
+        EXPECT_TRUE(accepted == 2);
+    }
+
+    // #22: autoParsePersonTex_ expires when >800ms stale
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.backgroundBlur = 0.6f;
+        engine.setConfig(cfg);
+
+        std::vector<float> pBg(16 * 16, 0.0f), pSkin(16 * 16, 1.0f);
+        const float* planes[6] = {pBg.data(), pBg.data(), pSkin.data(), pBg.data(), pBg.data(), pBg.data()};
+        EXPECT_TRUE(engine.submitMulticlass6Planar(planes, 16, 16, 1000));
+        const TextureId inTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        dev.calls.clear();
+        engine.processFrame(inTex, 720, 1280, 1033, 1033);
+        bool sawBgFresh = false;
+        for (const auto& c : dev.calls) if (c.shader == ShaderId::kBgMix) sawBgFresh = true;
+        EXPECT_TRUE(sawBgFresh);
+
+        // Advance >800ms without new multiclass frame -> autoParsePersonTex_ must expire!
+        dev.calls.clear();
+        engine.processFrame(inTex, 720, 1280, 2100, 2100);
+        bool sawBgStale = false;
+        for (const auto& c : dev.calls) if (c.shader == ShaderId::kBgMix) sawBgStale = true;
+        EXPECT_TRUE(!sawBgStale);
+    }
+
+#ifdef LIVEBEAUTY_HAS_WEBGL_RHI
+    // #19: WebGl2Device restores GL_UNPACK_ALIGNMENT = 4 after kR8 upload and restores host VAO
+    {
+        static int sLastUnpackAlign = 4;
+        static uint32_t sBoundVao = 77;
+        static uint32_t sNextGlId = 1;
+        sLastUnpackAlign = 4;
+        sBoundVao = 77;
+        sNextGlId = 1;
+
+        webgl::WebGl2DispatchTable gl{};
+        gl.genTextures = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = sNextGlId++; };
+        gl.deleteTextures = [](int, const uint32_t*) {};
+        gl.bindTexture = [](uint32_t, uint32_t) {};
+        gl.activeTexture = [](uint32_t) {};
+        gl.texParameteri = [](uint32_t, uint32_t, int) {};
+        gl.pixelStorei = [](uint32_t pname, int param) { if (pname == 0x0CF5) sLastUnpackAlign = param; };
+        gl.texImage2D = [](uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*) {};
+        gl.texSubImage2D = [](uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*) {};
+        gl.genFramebuffers = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = sNextGlId++; };
+        gl.deleteFramebuffers = [](int, const uint32_t*) {};
+        gl.bindFramebuffer = [](uint32_t, uint32_t) {};
+        gl.framebufferTexture2D = [](uint32_t, uint32_t, uint32_t, uint32_t, int) {};
+        gl.checkFramebufferStatus = [](uint32_t) -> uint32_t { return 0x8CD5; };
+        gl.genBuffers = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = sNextGlId++; };
+        gl.deleteBuffers = [](int, const uint32_t*) {};
+        gl.bindBuffer = [](uint32_t, uint32_t) {};
+        gl.bufferData = [](uint32_t, ptrdiff_t, const void*, uint32_t) {};
+        gl.createShader = [](uint32_t) -> uint32_t { return sNextGlId++; };
+        gl.deleteShader = [](uint32_t) {};
+        gl.shaderSource = [](uint32_t, int, const char* const*, const int*) {};
+        gl.compileShader = [](uint32_t) {};
+        gl.getShaderiv = [](uint32_t, uint32_t, int* out) { if (out) *out = 1; };
+        gl.createProgram = []() -> uint32_t { return sNextGlId++; };
+        gl.deleteProgram = [](uint32_t) {};
+        gl.attachShader = [](uint32_t, uint32_t) {};
+        gl.linkProgram = [](uint32_t) {};
+        gl.getProgramiv = [](uint32_t, uint32_t, int* out) { if (out) *out = 1; };
+        gl.useProgram = [](uint32_t) {};
+        gl.getAttribLocation = [](uint32_t, const char*) -> int { return 0; };
+        gl.getUniformLocation = [](uint32_t, const char*) -> int { return 0; };
+        gl.enableVertexAttribArray = [](uint32_t) {};
+        gl.disableVertexAttribArray = [](uint32_t) {};
+        gl.vertexAttribPointer = [](uint32_t, int, uint32_t, uint8_t, int, const void*) {};
+        gl.uniform1i = [](int, int) {};
+        gl.uniform4f = [](int, float, float, float, float) {};
+        gl.viewport = [](int, int, int, int) {};
+        gl.enable = [](uint32_t) {};
+        gl.disable = [](uint32_t) {};
+        gl.blendFuncSeparate = [](uint32_t, uint32_t, uint32_t, uint32_t) {};
+        gl.frontFace = [](uint32_t) {};
+        gl.cullFace = [](uint32_t) {};
+        gl.colorMask = [](uint8_t, uint8_t, uint8_t, uint8_t) {};
+        gl.clearColor = [](float, float, float, float) {};
+        gl.clear = [](uint32_t) {};
+        gl.drawArrays = [](uint32_t, int, int) {};
+        gl.drawElements = [](uint32_t, int, uint32_t, const void*) {};
+        gl.getError = []() -> uint32_t { return 0; };
+        gl.getIntegerv = [](uint32_t pname, int* out) {
+            if (pname == 0x85B5 && out) *out = static_cast<int>(sBoundVao);
+        };
+        gl.bindVertexArray = [](uint32_t vao) { sBoundVao = vao; };
+
+        webgl::WebGl2Device wdev(gl);
+        const uint8_t px[4] = {1, 2, 3, 4};
+        const TextureId t = wdev.createTexture2D(2, 2, TextureFormat::kR8, px);
+        EXPECT_TRUE(sLastUnpackAlign == 4);
+        wdev.updateTexture2D(t, 2, 2, TextureFormat::kR8, px);
+        EXPECT_TRUE(sLastUnpackAlign == 4);
+        const uint16_t idx[3] = {0, 1, 2};
+        (void)wdev.createStaticIndexBuffer(idx, 3);
+        EXPECT_TRUE(sBoundVao == 77);
+        wdev.releaseAll(true);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -3515,6 +3987,8 @@ int main() {
     testV398Wave2BugFixesPipeline();
     testV398Wave3PipelineFixes();
     testV399CodeReviewPipelineFixes();
+    testV3910Step1PipelineFixes();
+    testV3910Step2PipelineAndRhiFixes();
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty RHI & RenderPipeline tests passed!\n";
         return 0;

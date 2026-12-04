@@ -396,16 +396,16 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSubmitMultiFaceLandmarks(
     JNIEnv* env, jclass, jlong ptr, jlong sampleTsMs, jfloatArray flatMpXy,
     jint faceCount, jint pointsPerFace, jint width, jint height, jlong receivedMs) {
     auto* handle = fromHandle(ptr);
-    if (!handle || !flatMpXy || faceCount <= 0 || pointsPerFace < 468) return 0;
+    if (!handle || !flatMpXy || faceCount <= 0 || pointsPerFace < 468 || pointsPerFace > 1024) return 0;
     const int nFaces = (faceCount > livebeauty::math::MultiFaceTracker::kMaxFaces)
         ? livebeauty::math::MultiFaceTracker::kMaxFaces : faceCount;
-    const jsize needed = static_cast<jsize>(nFaces * pointsPerFace * 2);
-    if (env->GetArrayLength(flatMpXy) < needed) return 0;
+    const int64_t needed = static_cast<int64_t>(nFaces) * static_cast<int64_t>(pointsPerFace) * 2LL;
+    if (static_cast<int64_t>(env->GetArrayLength(flatMpXy)) < needed) return 0;
     jfloat* data = env->GetFloatArrayElements(flatMpXy, nullptr);
     if (!data) return 0;
     livebeauty::math::MultiFaceTracker::RawFaceInput inputs[livebeauty::math::MultiFaceTracker::kMaxFaces];
     for (int i = 0; i < nFaces; ++i) {
-        inputs[i].mpXy = data + static_cast<size_t>(i * pointsPerFace * 2);
+        inputs[i].mpXy = data + static_cast<size_t>(i) * static_cast<size_t>(pointsPerFace) * 2u;
         inputs[i].pointCount = pointsPerFace;
     }
     const int accepted = handle->engine.submitMultiFaceLandmarks(

@@ -132,20 +132,20 @@ HeadPose3D FaceRelightSolver::estimateHeadPose(
     const float noseDv = ((noseX - vertMidX) * vx + (noseY - vertMidY) * vy) / fh;
     const float pitch = std::asin(detail::clampf((noseDv + 0.04f) * 2.4f, -0.75f, 0.75f));
 
-    // Compose R = Rz(roll) * Ry(yaw) * Rx(pitch)
+    // Compose R = Rz(roll) * Ry(yaw) * Rx(-pitch) (pitch > 0 = looking UP, rotating +Z toward +Y)
     const float cr = std::cos(roll), sr = std::sin(roll);
     const float cyaw = std::cos(yaw), syaw = std::sin(yaw);
     const float cp = std::cos(pitch), sp = std::sin(pitch);
 
-    // Ry * Rx
+    // Ry(yaw) * Rx(-pitch)
     const float m00 = cyaw;
-    const float m01 = syaw * sp;
+    const float m01 = -syaw * sp;
     const float m02 = syaw * cp;
     const float m10 = 0.0f;
     const float m11 = cp;
-    const float m12 = -sp;
+    const float m12 = sp;
     const float m20 = -syaw;
-    const float m21 = cyaw * sp;
+    const float m21 = -cyaw * sp;
     const float m22 = cyaw * cp;
 
     // Rz * (Ry * Rx)
@@ -202,8 +202,8 @@ HeadPose3D FaceRelightSolver::smoothPose(const HeadPose3D& raw, int slot) {
     const float cr = std::cos(st.roll), sr = std::sin(st.roll);
     const float cyaw = std::cos(st.yaw), syaw = std::sin(st.yaw);
     const float cp = std::cos(st.pitch), sp = std::sin(st.pitch);
-    const float m00 = cyaw, m01 = syaw * sp, m02 = syaw * cp;
-    const float m11 = cp, m12 = -sp;
+    const float m00 = cyaw, m01 = -syaw * sp, m02 = syaw * cp;
+    const float m11 = cp, m12 = sp;
     out.rot[0] = cr * m00;
     out.rot[1] = cr * m01 - sr * m11;
     out.rot[2] = cr * m02 - sr * m12;
@@ -211,7 +211,7 @@ HeadPose3D FaceRelightSolver::smoothPose(const HeadPose3D& raw, int slot) {
     out.rot[4] = sr * m01 + cr * m11;
     out.rot[5] = sr * m02 + cr * m12;
     out.rot[6] = -syaw;
-    out.rot[7] = cyaw * sp;
+    out.rot[7] = -cyaw * sp;
     out.rot[8] = cyaw * cp;
     return out;
 }

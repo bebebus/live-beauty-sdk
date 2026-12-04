@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.9.10] - 2026-12-04
+
+### Fixed
+- **C++ Math, AR3D, JNI & Effect Bundles (`FaceRelight`, `Ar3dAccessory`, `FaceTimeline`, `MultiFaceTracker`, `BodyGeometry`, `EffectBundleParser`, `live_beauty_jni.cpp`)**:
+  - Fixed `FaceRelightSolver::estimateHeadPose` and `smoothPose` to compose `Rz(roll) * Ry(yaw) * Rx(-pitch)` so pitching upward tilts `(0,0,+1)` toward `+Y`; updated `Ar3dAccessory::rotateLocalEuler` to match and added canonical 3D anchor depth (`resolveAr3dAnchor`) with `mirrorSign`.
+  - Hardened `nativeSubmitMultiFaceLandmarks` against `pointsPerFace < 468 || pointsPerFace > 1024`, integer overflow (`int64_t`), and pointer offset overflow (`size_t`).
+  - Resolved `ownedVertices`/`ownedIndices` fallback in `RenderPipeline`, keyed `ibAr3dCustom_` cache by `(customMeshGeneration, idxCount)`, refreshed `customVertices`/`customIndices` pointers after move, and removed per-frame vector deep copies in `LiveBeautyEngine`.
+  - Decoupled sample clock (`displayTsMs`) from monotonic wall clock (`nowMs`) in `FaceTimeline::update`, `MultiFaceTracker::update`, and `HairMaskGate::update`.
+  - Fixed `LiveBeautyEngine::applyEffectBundle` to merge sections when `hasBeautySection || overridesBackground || overridesPipelineOptions`, replaced broken `nextSlot` increment in `EffectBundleParser` with slot bitmask allocation, reset `SpringPendulum` across clock reversals / `>250ms` gaps, and aligned `NeckLift` lateral falloff (`1.6 * width`) with `kBodyWarp`.
+- **C++ Pipeline, Shaders & RHI (`RenderPipeline`, `LiveBeautyEngine`, `MetalDevice`, `GlesDevice`, `WebGl2Device`, `FaceParsingMapper`, `gles_shaders.cpp`, `metal_shaders.h`)**:
+  - Removed `0.17` film-grain dead zone (`preEffGrain > 1e-4f`), gated `hasOccAffine` strictly on internal `autoOccTex_`, passed secondary face oval into Stage 6c pre-makeup `renderHairAlpha`, `kBgMix`, and `kChromaKey`, and gated secondary `teethWhiten` on `sec.lowerMakeupKeep`.
+  - Fixed `kHairDye` lateral step (`uU4.xy * uU5.xy * 1.5`) in GLES & Metal shaders.
+  - Hardened `MetalDevice::readbackTexture` (unwrapped `id<MTLTexture>` before `flush()`, validated `storageMode != MTLStorageModePrivate`, dimensions, and 4Bpp pixel format), saved/restored `GL_UNPACK_ALIGNMENT` and host VAO (`GL_VERTEX_ARRAY_BINDING`) in `GlesDevice` and `WebGl2Device`, and guarded `GlesDevice::drawIndexed` against non-positive counts / negative offsets.
+  - Decoupled external `submitNeuralResidualTensor` from `blemishRemove`/`hasMesh`, removed `backgroundMode == kNone` restriction from `wantAutoResidual`, applied deferred `tierDownshiftLoad` in `submitMultiFaceLandmarks`, and expired stale `autoParsePersonValid_` after `800ms`.
+  - Added `FaceParsingMapper::mapMulticlass6PlanarProbabilitiesRegion` and `LiveBeautyEngine::submitMulticlass6PlanarRegion` to un-letterbox aspect-preserving 256×256 multiclass probability planes without stretching portrait/landscape frames.
+
 ## [3.9.9] - 2026-12-04
 
 ### Fixed

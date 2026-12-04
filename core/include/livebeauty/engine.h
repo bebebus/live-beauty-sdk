@@ -146,6 +146,15 @@ public:
      * (e.g. from iOS/Android MediaPipe `ImageSegmenter` `selfie_multiclass_256x256.tflite`).
      */
     bool submitMulticlass6Planar(const float* const planes[6], int srcWidth, int srcHeight, int64_t sampleTsMs);
+    /**
+     * v3.9.10: Zero-copy letterbox-aware 6-class planar probability submission inside
+     * `[padX, padX+validW) x [padY, padY+validH)` (for iOS 256x256 letterboxed `MPPImageSegmenter`).
+     */
+    bool submitMulticlass6PlanarRegion(
+        const float* const planes[6],
+        int srcWidth, int srcHeight,
+        int padX, int padY, int validW, int validH,
+        int64_t sampleTsMs);
 
     /**
      * v3.6: Trigger an interactive 2D SDF particle burst (`heart`, `thumbs_up`, `victory`, `open_palm`)
@@ -273,6 +282,7 @@ private:
     std::array<uint8_t, math::FaceParsingMapper::kOutPixels> stagedParseHair_{};
     bool stagedResidualDirty_ = false;
     bool stagedResidualActive_ = false;
+    bool stagedResidualIsExternal_ = false;
     CropRect stagedResidualRect_ = CropRect::full();
     float stagedResidualStrength_ = 0.0f;
     std::array<uint8_t, math::FaceRoiResidualSolver::kRoiPixels * 4> stagedResidualRgba_{};
@@ -288,9 +298,11 @@ private:
     bool autoParseHairValid_ = false;
     int64_t autoParseHairTsMs_ = kTimeInvalid;
     bool stagedParsePersonDirty_ = false;
+    int64_t stagedParsePersonTsMs_ = kTimeInvalid;
     std::array<uint8_t, math::FaceParsingMapper::kOutPixels> stagedParsePerson_{};
     rhi::TextureId autoParsePersonTex_ = rhi::kInvalidTexture;
     bool autoParsePersonValid_ = false;
+    int64_t autoParsePersonTsMs_ = kTimeInvalid;
     math::ParticleBurstSolver particleSolver_;
     math::GestureType activeGesture_ = math::GestureType::kNone;
     int64_t activeGestureUntilMs_ = kTimeInvalid;
@@ -300,6 +312,7 @@ private:
     rhi::TextureId autoResidualTex_ = rhi::kInvalidTexture;
     CropRect autoResidualRect_ = CropRect::full();
     float autoResidualStrength_ = 0.0f;
+    bool autoResidualIsExternal_ = false;
 
     int lastWidth_ = 0;
     int lastHeight_ = 0;

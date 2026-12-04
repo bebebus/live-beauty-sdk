@@ -1156,6 +1156,11 @@ fragment float4 fs_bg_mix(QuadOut in [[stage_in]],
     float rFace = sqrt(ellipseE(in.uv, uni.u[1], uni.u[2].xy, max(uni.u[2].z, 0.0001f)));
     float head = 1.0f - smoothstep(2.0f, 2.8f, rFace);
     float faceCore = (1.0f - smoothstep(0.84f, 1.08f, rFace)) * clamp(uni.u[2].w, 0.0f, 1.0f) * 0.98f;
+    if (uni.u[4].z > 0.001f) {
+        float rFace2 = sqrt(ellipseE(in.uv, uni.u[3], uni.u[4].xy, max(uni.u[2].z, 0.0001f)));
+        head = max(head, 1.0f - smoothstep(2.0f, 2.8f, rFace2));
+        faceCore = max(faceCore, (1.0f - smoothstep(0.84f, 1.08f, rFace2)) * clamp(uni.u[4].z, 0.0f, 1.0f) * 0.98f);
+    }
     float fg = smoothstep(0.15f, 0.30f, abs(luma709(color.rgb - blurred))) * smoothstep(0.02f, 0.10f, person) * head;
     float keep = max(max(smoothstep(uni.u[0].y, uni.u[0].z, person), uni.u[0].w * fg), faceCore);
     return float4(mix(color.rgb, mix(blurred, color.rgb, keep), uni.u[0].x), color.a);
@@ -1605,7 +1610,7 @@ fragment float4 fs_hair_dye(QuadOut in [[stage_in]],
         float bleachNeed = smoothstep(0.22f, 0.68f, dyeY) * smoothstep(0.006f, 0.06f, y) * (1.0f - smoothstep(0.20f, 0.52f, y));
         float strandDetail = 0.0f;
         if (uni.u[5].x > 0.0001f) {
-            float2 stepLat = uni.u[4].xy * uni.u[5].x * 1.5f;
+            float2 stepLat = uni.u[4].xy * uni.u[5].xy * 1.5f;
             float avgLat = 0.5f * (
                 luma709(tex0.sample(kLinearClamp, toMtlUv(clamp(uv + stepLat, 0.0f, 1.0f))).rgb) +
                 luma709(tex0.sample(kLinearClamp, toMtlUv(clamp(uv - stepLat, 0.0f, 1.0f))).rgb)
@@ -1669,6 +1674,13 @@ fragment float4 fs_chroma_key(QuadOut in [[stage_in]],
         float af = clamp(dot(df, uni.u[4].xy) / max(uni.u[3].z, 0.0001f), -4.0f, 4.0f);
         float bf = clamp(dot(df, float2(-uni.u[4].y, uni.u[4].x)) / max(uni.u[3].w, 0.0001f), -4.0f, 4.0f);
         faceShield = (1.0f - smoothstep(0.86f, 1.12f, sqrt(af * af + bf * bf))) * clamp(uni.u[4].w, 0.0f, 1.0f);
+    }
+    if (uni.u[6].z > 0.001f) {
+        float2 df2 = float2(in.uv.x - uni.u[5].x, (in.uv.y - uni.u[5].y) / max(uni.u[4].z, 0.0001f));
+        float af2 = clamp(dot(df2, uni.u[6].xy) / max(uni.u[5].z, 0.0001f), -4.0f, 4.0f);
+        float bf2 = clamp(dot(df2, float2(-uni.u[6].y, uni.u[6].x)) / max(uni.u[5].w, 0.0001f), -4.0f, 4.0f);
+        float faceShield2 = (1.0f - smoothstep(0.86f, 1.12f, sqrt(af2 * af2 + bf2 * bf2))) * clamp(uni.u[6].z, 0.0f, 1.0f);
+        faceShield = max(faceShield, faceShield2);
     }
     float keep = clamp(max(1.0f - rawKeyed * domGate, faceShield), 0.0f, 1.0f);
 

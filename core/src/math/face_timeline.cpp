@@ -277,12 +277,13 @@ void FaceTimeline::addMiss(int64_t sampleTs) {
     pushEvent(sampleTs, false);
 }
 
-void FaceTimeline::update(int64_t nowMs) {
+void FaceTimeline::update(int64_t nowMs, int64_t sampleClockMs) {
     const float dt = (last_ == kTimeInvalid) ? 0.0f
         : static_cast<float>(std::clamp<int64_t>(nowMs - last_, 0, kDtClampMs));
     last_ = nowMs;
-    if (count_ > 0 && nowMs - latest() > kClearAfterMs) clearHistory();
-    if (count_ > 0 && nowMs - latest() > kMaxGapMs) {
+    const int64_t clockMs = (sampleClockMs != kTimeInvalid) ? sampleClockMs : nowMs;
+    if (count_ > 0 && clockMs - latest() > kClearAfterMs) clearHistory();
+    if (count_ > 0 && clockMs - latest() > kMaxGapMs) {
         velocityX_ = 0.0f;
         velocityY_ = 0.0f;
         sampleSpeed_ = 0.0f;

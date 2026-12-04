@@ -253,6 +253,26 @@ def main() -> int:
           "oD1" in g_blem and "oD1" in m_blem,
           "kBlemishHeal 10.5px ring enforces 8-tap aniso2 + innerIsotropic + largeBody guards (v3.9.9 Important #2)")
 
+    # 10. v3.9.10 Deep Audit shader & RHI parity checks (#18, #44, #49)
+    g_bg_mix = extract_body(gles, "kBgMixFrag", "kHairAlphaFrag")
+    m_bg_mix = extract_body(metal, "fs_bg_mix", "fs_hair_alpha")
+    g_chroma = extract_body(gles, "kChromaKeyFrag", "kParticleBurstFrag")
+    m_chroma = extract_body(metal, "fs_chroma_key", "fs_particle_burst")
+    g_hair_dye = extract_body(gles, "kHairDyeFrag", "kChromaKeyFrag")
+    m_hair_dye = extract_body(metal, "fs_hair_dye", "toCbCrMtl")
+    check("uU4.z > 0.001" in g_bg_mix and "uni.u[4].z > 0.001f" in m_bg_mix,
+          "kBgMix protects secondary face oval in dual-face mode in GLES & Metal (v3.9.10 #44)")
+    check("uU6.z > 0.001" in g_chroma and "uni.u[6].z > 0.001f" in m_chroma,
+          "kChromaKey protects secondary face oval in dual-face mode in GLES & Metal (v3.9.10 #44)")
+    check("uU4.xy * uU5.xy * 1.5" in g_hair_dye and "uni.u[4].xy * uni.u[5].xy * 1.5f" in m_hair_dye,
+          "kHairDye lateral strand step scales X/Y by uU5.xy (1/w, 1/h) in GLES & Metal (v3.9.10 #49)")
+    rb_idx_unwrap = metal_dev_mm.find("id<MTLTexture> mtlTex = unwrapMetalTexture(tex);")
+    rb_idx_fn = metal_dev_mm.find("MetalDevice::readbackTextureRgba8")
+    rb_idx_flush = metal_dev_mm.find("flush();", rb_idx_fn) if rb_idx_fn >= 0 else -1
+    check(rb_idx_fn >= 0 and rb_idx_unwrap > rb_idx_fn and rb_idx_flush > rb_idx_unwrap and
+          "MTLStorageModePrivate" in metal_dev_mm[rb_idx_fn:rb_idx_fn + 800],
+          "MetalDevice::readbackTextureRgba8 unwraps before flush() and validates storageMode/bounds/format (v3.9.10 #18)")
+
     if failures:
         print(f"\nFAIL  {len(failures)} shader gate check(s) failed.")
         return 1

@@ -19,16 +19,130 @@ inline Vec3 rotateLocalEuler(const Vec3& v, float yaw, float pitch, float roll) 
     const float cy = std::cos(yaw), sy = std::sin(yaw);
     const float cp = std::cos(pitch), sp = std::sin(pitch);
 
-    // Rx(pitch)
+    // Rx(-pitch) (pitch > 0 tilts +Z upward toward +Y, matching FaceRelightSolver)
     const float x1 = v.x;
-    const float y1 = cp * v.y - sp * v.z;
-    const float z1 = sp * v.y + cp * v.z;
+    const float y1 = cp * v.y + sp * v.z;
+    const float z1 = -sp * v.y + cp * v.z;
     // Ry(yaw)
     const float x2 = cy * x1 + sy * z1;
     const float y2 = y1;
     const float z2 = -sy * x1 + cy * z1;
     // Rz(roll)
     return {cr * x2 - sr * y2, sr * x2 + cr * y2, z2};
+}
+
+struct ResolvedAr3dAnchor {
+    float ax = 0.5f;
+    float ay = 0.5f;
+    float baseZ = 4.5f;
+    float defaultWidth = 0.35f;
+};
+
+ResolvedAr3dAnchor resolveAr3dAnchor(
+    Ar3dAnchor anchor,
+    const float* landmarks478x2,
+    const HeadPose3D& pose,
+    float aspect,
+    float fw,
+    float mirrorSign) {
+    constexpr float kCanonicalFw = 15.328f;
+    const auto& xyz = FaceMeshTopology::kCanonicalXyz;
+    const float cosRoll = std::cos(pose.rollRad);
+    const float sinRoll = std::sin(pose.rollRad);
+    auto lm = [&](int idx) -> std::pair<float, float> {
+        return {landmarks478x2[idx * 2], landmarks478x2[idx * 2 + 1]};
+    };
+    auto canPt = [&](int idx) -> Vec3 {
+        return {xyz[idx * 3 + 0] * mirrorSign, xyz[idx * 3 + 1], xyz[idx * 3 + 2]};
+    };
+
+    ResolvedAr3dAnchor out{};
+    out.ax = pose.centerX;
+    out.ay = pose.centerY;
+    out.defaultWidth = 0.85f * fw;
+    Vec3 anchorLocal{0.0f, 0.0f, 4.5f};
+
+    switch (anchor) {
+        case Ar3dAnchor::kHeadCrown: {
+            const auto p10 = lm(10);
+            const auto p152 = lm(152);
+            out.ax = p10.first + (p10.first - p152.first) * 0.24f;
+            out.ay = p10.second + (p10.second - p152.second) * 0.24f;
+            const Vec3 c10 = canPt(10);
+            const Vec3 c152 = canPt(152);
+            anchorLocal = {
+                c10.x + (c10.x - c152.x) * 0.24f,
+                c10.y + (c10.y - c152.y) * 0.24f,
+                c10.z + (c10.z - c152.z) * 0.24f + 0.07f,
+            };
+            out.defaultWidth = 1.25f * fw;
+            break;
+        }
+        case Ar3dAnchor::kGlassesBridge: {
+            const auto p168 = lm(168);
+            out.ax = p168.first;
+            out.ay = p168.second;
+            const Vec3 c168 = canPt(168);
+            anchorLocal = {c168.x, c168.y, c168.z + 0.96f};
+            out.defaultWidth = 1.12f * fw;
+            break;
+        }
+        case Ar3dAnchor::kLeftEar: {
+            const auto p454 = lm(454);
+            const auto p361 = lm(361);
+            const float outX = mirrorSign * 0.06f * fw;
+            const float downY = -0.14f * fw;
+            out.ax = 0.5f * (p454.first + p361.first) + (outX * cosRoll - downY * sinRoll);
+            out.ay = 0.5f * (p454.second + p361.second) + (outX * sinRoll + downY * cosRoll) * aspect;
+            const Vec3 c454 = canPt(454);
+            const Vec3 c361 = canPt(361);
+            anchorLocal = {
+                0.5f * (c454.x + c361.x) + mirrorSign * 0.06f * kCanonicalFw,
+                0.5f * (c454.y + c361.y) - 0.14f * kCanonicalFw,
+                0.5f * (c454.z + c361.z) + 0.144f,
+            };
+            out.defaultWidth = 0.34f * fw;
+            break;
+        }
+        case Ar3dAnchor::kRightEar: {
+            const auto p234 = lm(234);
+            const auto p132 = lm(132);
+            const float outX = -mirrorSign * 0.06f * fw;
+            const float downY = -0.14f * fw;
+            out.ax = 0.5f * (p234.first + p132.first) + (outX * cosRoll - downY * sinRoll);
+            out.ay = 0.5f * (p234.second + p132.second) + (outX * sinRoll + downY * cosRoll) * aspect;
+            const Vec3 c234 = canPt(234);
+            const Vec3 c132 = canPt(132);
+            anchorLocal = {
+                0.5f * (c234.x + c132.x) - mirrorSign * 0.06f * kCanonicalFw,
+                0.5f * (c234.y + c132.y) - 0.14f * kCanonicalFw,
+                0.5f * (c234.z + c132.z) + 0.144f,
+            };
+            out.defaultWidth = 0.34f * fw;
+            break;
+        }
+        case Ar3dAnchor::kNoseTip: {
+            const auto p1 = lm(1);
+            out.ax = p1.first;
+            out.ay = p1.second;
+            const Vec3 c1 = canPt(1);
+            anchorLocal = {c1.x, c1.y, c1.z + 0.72f};
+            out.defaultWidth = 0.36f * fw;
+            break;
+        }
+        case Ar3dAnchor::kChin: {
+            const auto p152 = lm(152);
+            out.ax = p152.first;
+            out.ay = p152.second - 0.08f * fw * aspect;
+            const Vec3 c152 = canPt(152);
+            anchorLocal = {c152.x, c152.y - 0.08f * kCanonicalFw, c152.z + 0.14f};
+            out.defaultWidth = 0.80f * fw;
+            break;
+        }
+    }
+    // Rotate canonical anchor 3D position by head pose so depth tracks buildHeadDepthShell under yaw/pitch/roll
+    out.baseZ = FaceRelightSolver::rotateVec(pose, anchorLocal).z;
+    return out;
 }
 
 }  // namespace
@@ -59,7 +173,7 @@ void SpringPendulum::update(
         lastMs_ = nowMs;
         return;
     }
-    if (!initialized_ || lastMs_ == kTimeInvalid) {
+    if (!initialized_ || lastMs_ == kTimeInvalid || nowMs < lastMs_ || (nowMs - lastMs_) > 250) {
         initialized_ = true;
         lastMs_ = nowMs;
         prevAnchorX_ = anchorX;
@@ -237,76 +351,13 @@ bool Ar3dSolver::buildAccessoryQuad(
     constexpr float kCanonicalFw = 15.328f;
     const float pxPerCanonical = fw / kCanonicalFw;
     const float mirrorSign = mirrored ? -1.0f : 1.0f;
-    const float cosRoll = std::cos(pose.rollRad);
-    const float sinRoll = std::sin(pose.rollRad);
 
-    // Pick screen anchor & base canonical Z depth per anatomical slot
-    float ax = pose.centerX;
-    float ay = pose.centerY;
-    float baseZ = 4.5f;
-    float defaultWidth = 0.85f * fw;
-
-    auto lm = [&](int idx) -> std::pair<float, float> {
-        return {landmarks478x2[idx * 2], landmarks478x2[idx * 2 + 1]};
-    };
-
-    switch (cfg.anchor) {
-        case Ar3dAnchor::kHeadCrown: {
-            const auto p10 = lm(10);
-            const auto p152 = lm(152);
-            ax = p10.first + (p10.first - p152.first) * 0.24f;
-            ay = p10.second + (p10.second - p152.second) * 0.24f;
-            baseZ = 4.6f;
-            defaultWidth = 1.25f * fw;
-            break;
-        }
-        case Ar3dAnchor::kGlassesBridge: {
-            const auto p168 = lm(168);
-            ax = p168.first;
-            ay = p168.second;
-            baseZ = 6.2f;
-            defaultWidth = 1.12f * fw;
-            break;
-        }
-        case Ar3dAnchor::kLeftEar: {
-            const auto p454 = lm(454);
-            const auto p361 = lm(361);
-            const float outX = mirrorSign * 0.06f * fw;
-            const float downY = -0.14f * fw;
-            ax = 0.5f * (p454.first + p361.first) + (outX * cosRoll - downY * sinRoll);
-            ay = 0.5f * (p454.second + p361.second) + (outX * sinRoll + downY * cosRoll) * aspect;
-            baseZ = -2.2f;  // Sits at ear plane: naturally occluded behind cheek when turning head!
-            defaultWidth = 0.34f * fw;
-            break;
-        }
-        case Ar3dAnchor::kRightEar: {
-            const auto p234 = lm(234);
-            const auto p132 = lm(132);
-            const float outX = -mirrorSign * 0.06f * fw;
-            const float downY = -0.14f * fw;
-            ax = 0.5f * (p234.first + p132.first) + (outX * cosRoll - downY * sinRoll);
-            ay = 0.5f * (p234.second + p132.second) + (outX * sinRoll + downY * cosRoll) * aspect;
-            baseZ = -2.2f;
-            defaultWidth = 0.34f * fw;
-            break;
-        }
-        case Ar3dAnchor::kNoseTip: {
-            const auto p1 = lm(1);
-            ax = p1.first;
-            ay = p1.second;
-            baseZ = 8.2f;
-            defaultWidth = 0.36f * fw;
-            break;
-        }
-        case Ar3dAnchor::kChin: {
-            const auto p152 = lm(152);
-            ax = p152.first;
-            ay = p152.second - 0.08f * fw * aspect;
-            baseZ = 4.4f;
-            defaultWidth = 0.80f * fw;
-            break;
-        }
-    }
+    const ResolvedAr3dAnchor resolved = resolveAr3dAnchor(
+        cfg.anchor, landmarks478x2, pose, aspect, fw, mirrorSign);
+    const float ax = resolved.ax;
+    const float ay = resolved.ay;
+    const float baseZ = resolved.baseZ;
+    const float defaultWidth = resolved.defaultWidth;
 
     outAnchorX = ax;
     outAnchorY = ay;
@@ -417,73 +468,13 @@ bool Ar3dSolver::buildAccessoryMesh(
     constexpr float kCanonicalFw = 15.328f;
     const float pxPerCanonical = fw / kCanonicalFw;
     const float mirrorSign = mirrored ? -1.0f : 1.0f;
-    const float cosRoll = std::cos(pose.rollRad);
-    const float sinRoll = std::sin(pose.rollRad);
 
-    float ax = pose.centerX;
-    float ay = pose.centerY;
-    float baseZ = 4.5f;
-    float defaultWidth = 0.85f * fw;
-    auto lm = [&](int idx) -> std::pair<float, float> {
-        return {landmarks478x2[idx * 2], landmarks478x2[idx * 2 + 1]};
-    };
-    switch (cfg.anchor) {
-        case Ar3dAnchor::kHeadCrown: {
-            const auto p10 = lm(10);
-            const auto p152 = lm(152);
-            ax = p10.first + (p10.first - p152.first) * 0.24f;
-            ay = p10.second + (p10.second - p152.second) * 0.24f;
-            baseZ = 4.6f;
-            defaultWidth = 1.25f * fw;
-            break;
-        }
-        case Ar3dAnchor::kGlassesBridge: {
-            const auto p168 = lm(168);
-            ax = p168.first;
-            ay = p168.second;
-            baseZ = 6.2f;
-            defaultWidth = 1.12f * fw;
-            break;
-        }
-        case Ar3dAnchor::kLeftEar: {
-            const auto p454 = lm(454);
-            const auto p361 = lm(361);
-            const float outX = mirrorSign * 0.06f * fw;
-            const float downY = -0.14f * fw;
-            ax = 0.5f * (p454.first + p361.first) + (outX * cosRoll - downY * sinRoll);
-            ay = 0.5f * (p454.second + p361.second) + (outX * sinRoll + downY * cosRoll) * aspect;
-            baseZ = -2.2f;
-            defaultWidth = 0.34f * fw;
-            break;
-        }
-        case Ar3dAnchor::kRightEar: {
-            const auto p234 = lm(234);
-            const auto p132 = lm(132);
-            const float outX = -mirrorSign * 0.06f * fw;
-            const float downY = -0.14f * fw;
-            ax = 0.5f * (p234.first + p132.first) + (outX * cosRoll - downY * sinRoll);
-            ay = 0.5f * (p234.second + p132.second) + (outX * sinRoll + downY * cosRoll) * aspect;
-            baseZ = -2.2f;
-            defaultWidth = 0.34f * fw;
-            break;
-        }
-        case Ar3dAnchor::kNoseTip: {
-            const auto p1 = lm(1);
-            ax = p1.first;
-            ay = p1.second;
-            baseZ = 8.2f;
-            defaultWidth = 0.36f * fw;
-            break;
-        }
-        case Ar3dAnchor::kChin: {
-            const auto p152 = lm(152);
-            ax = p152.first;
-            ay = p152.second - 0.08f * fw * aspect;
-            baseZ = 4.4f;
-            defaultWidth = 0.80f * fw;
-            break;
-        }
-    }
+    const ResolvedAr3dAnchor resolved = resolveAr3dAnchor(
+        cfg.anchor, landmarks478x2, pose, aspect, fw, mirrorSign);
+    const float ax = resolved.ax;
+    const float ay = resolved.ay;
+    const float baseZ = resolved.baseZ;
+    const float defaultWidth = resolved.defaultWidth;
 
     outAnchorX = ax;
     outAnchorY = ay;

@@ -76,6 +76,8 @@ struct WebGl2DispatchTable {
     void (*drawElements)(uint32_t mode, int count, uint32_t type, const void* indices) = nullptr;
     uint32_t (*getError)() = nullptr;
     bool (*enableExtension)(const char* extName) = nullptr;
+    void (*getIntegerv)(uint32_t pname, int* out) = nullptr;
+    void (*bindVertexArray)(uint32_t vao) = nullptr;
 
 #ifdef __EMSCRIPTEN__
     static WebGl2DispatchTable emscriptenDefault();

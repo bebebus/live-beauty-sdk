@@ -72,7 +72,7 @@ public:
     void reset();
     void add(int64_t sampleTs, const float* targetState41, const FaceMeshFrame* mesh = nullptr);
     void addMiss(int64_t sampleTs);
-    void update(int64_t nowMs);
+    void update(int64_t nowMs, int64_t sampleClockMs = kTimeInvalid);
 
     const float* at(int64_t t);
     bool poseAt(int64_t t, float outPose6[kPose6Size]) const;

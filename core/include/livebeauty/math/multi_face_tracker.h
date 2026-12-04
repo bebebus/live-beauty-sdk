@@ -32,7 +32,7 @@ public:
                     int maxFaces = kMaxFaces);
 
     void submitAllMiss(int64_t sampleTsMs);
-    void update(int64_t nowMs);
+    void update(int64_t nowMs, int64_t sampleClockMs = kTimeInvalid);
     /** If primary slot 0 is empty while secondary slot 1 is active, promote slot 1 -> slot 0 cleanly. */
     bool promoteSecondaryIfPrimaryEmpty();
     uint64_t promotionCount() const { return promotionCount_; }

@@ -1061,13 +1061,22 @@ void RenderPipeline::renderAr3dAccessories(
                 vertCount, meshIdx, idxCount, anchorX, anchorY, frontFaceCw);
         }
         BufferId activeIb = ibSticker_;
+        const math::Ar3dMeshVertex* customVerts =
+            !layer.ownedVertices.empty() ? layer.ownedVertices.data() : layer.customVertices;
+        const int customVertCount =
+            !layer.ownedVertices.empty() ? static_cast<int>(layer.ownedVertices.size()) : layer.customVertexCount;
+        const uint16_t* customIdx =
+            !layer.ownedIndices.empty() ? layer.ownedIndices.data() : layer.customIndices;
+        const int customIdxCount =
+            !layer.ownedIndices.empty() ? static_cast<int>(layer.ownedIndices.size()) : layer.customIndexCount;
         if (math::Ar3dSolver::validateCustomMesh(
-                layer.customVertices, layer.customVertexCount,
-                layer.customIndices, layer.customIndexCount)) {
-            if (ibAr3dCustom_[i] == kInvalidBuffer ||
-                ibAr3dCustomPtr_[i] != meshIdx ||
-                ibAr3dCustomCount_[i] != idxCount ||
-                ibAr3dCustomGen_[i] != layer.customMeshGeneration) {
+                customVerts, customVertCount, customIdx, customIdxCount)) {
+            const bool cacheHit = (ibAr3dCustom_[i] != kInvalidBuffer) &&
+                (ibAr3dCustomCount_[i] == idxCount) &&
+                ((layer.customMeshGeneration != 0)
+                    ? (ibAr3dCustomGen_[i] == layer.customMeshGeneration)
+                    : (ibAr3dCustomGen_[i] == 0 && ibAr3dCustomPtr_[i] == meshIdx));
+            if (!cacheHit) {
                 if (ibAr3dCustom_[i] != kInvalidBuffer) device_.destroyBuffer(ibAr3dCustom_[i]);
                 ibAr3dCustom_[i] = device_.createStaticIndexBuffer(meshIdx, static_cast<size_t>(idxCount));
                 ibAr3dCustomPtr_[i] = meshIdx;
@@ -1258,6 +1267,8 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         ub.push(keyRgb.x, keyRgb.y, keyRgb.z, isBlue ? 1.0f : 0.0f);
         ub.push(ovalCx, ovalCy, ovalRx, ovalRy);
         ub.push(ax, ay, aspect, bgFacePresence);
+        ub.push(secOvalCx, secOvalCy, secOvalRx, secOvalRy);
+        ub.push(secAx, secAy, bgSecPresence, 0.0f);
         ensureRt(rtBgOut_, in.width, in.height, TextureFormat::kRgba8);
         device_.beginPass(rtBgOut_, in.width, in.height, false);
         device_.drawFullScreenQuad(ShaderId::kChromaKey, st, tb, ub);
@@ -1461,6 +1472,8 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
             ub.push(bgBlur, 0.38f, 0.68f, in.hasFaceState ? 0.65f : 0.0f);
             ub.push(ovalCx, ovalCy, ovalRx, ovalRy);
             ub.push(ax, ay, aspect, bgFacePresence);
+            ub.push(secOvalCx, secOvalCy, secOvalRx, secOvalRy);
+            ub.push(secAx, secAy, bgSecPresence, 0.0f);
             device_.beginPass(rtBgOut_, in.width, in.height, LoadOp::kDontCare);
             device_.drawFullScreenQuad(ShaderId::kBgMix, st, tb, ub);
             device_.endPass();
@@ -1787,7 +1800,9 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                 const float nf = detail::clampf(baseNf * effSecPresence * sec.steadyFace, 0.0f, 1.0f);
                 const float be = detail::clampf(baseBe * effSecPresence * sec.steadyEye, 0.0f, 1.0f);
                 const float secMouthGate = (config.teethWhiten > 1e-4f) ? computeMouthOpenGate(postSecLandmarks) : 0.0f;
-                const float tw = detail::clampf(config.teethWhiten * secMouthGate * effSecPresence * sec.steadyEye, 0.0f, 1.0f);
+                const float tw = detail::clampf(
+                    config.teethWhiten * secMouthGate * effSecPresence * sec.steadyEye *
+                    detail::clampf(sec.lowerMakeupKeep, 0.0f, 1.0f), 0.0f, 1.0f);
                 const float ax = sec.meta15[math::FaceMeshFrame::kMetaAxisX];
                 const float ay = sec.meta15[math::FaceMeshFrame::kMetaAxisY];
                 const float norm = std::hypot(ax, ay);
@@ -2065,6 +2080,7 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         (in.tierCaps.enableHairAlpha || hasHairStyleActive) &&
         in.hairMaskTex != kInvalidTexture && in.hairShown > 1e-4f;
     const bool hasOccAlphaInput = in.occlusionMaskTex != kInvalidTexture && in.occlusionShown > 1e-4f;
+    const float* secFaceForHair = (sec.hasState && sec.state41 && secPolyPres > 1e-4f) ? sec.state41 : nullptr;
     bool primaryMeshVboRestored = false;
     if (hasHairAlphaInput) {
         // Re-upload primary mesh VBO if secondary face overwrote vbMeshWarp_ so hair alpha follows primary face warp.
@@ -2076,7 +2092,6 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         }
         // Stage 4 writes ONLY real hairMask (+ optional outside-face personPrior) into rtSkinMask_.a,
         // protecting BOTH primary & secondary face ovals in dual-face mode (v3.9.9 Critical #5).
-        const float* secFaceForHair = (sec.hasState && sec.state41 && secPolyPres > 1e-4f) ? sec.state41 : nullptr;
         renderHairAlpha(
             in.hairMaskTex, in.hairShown, in.hairAffine.data(),
             kInvalidTexture, 0.0f, nullptr,
@@ -2198,7 +2213,7 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
     const bool fuseAtmInComposite = config.enabled && !config.compareOriginal &&
         preEffBloom <= 1e-4f && (preEffGrain > 1e-4f || preHasCat02) && !hasPostCompositeLayers;
     const bool willRunStage8 = config.enabled && !config.compareOriginal && !fuseAtmInComposite &&
-                               (preEffBloom > 1e-4f || preEffGrain >= 0.17f || preHasCat02);
+                               (preEffBloom > 1e-4f || preEffGrain > 1e-4f || preHasCat02);
 
     // 6. Main Composite Pro + 64^3 3D LUT (13 vec4 + 4 samplers)
     {
@@ -2406,7 +2421,8 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
             in.occlusionMaskTex, in.occlusionShown,
             in.hasOccAffine ? in.occAffine.data() : nullptr,
             activeFaceState, aspect, !polySkinMaskReady, meshWarped, frontFaceCw,
-            hasHairAlphaInput ? in.hairBlurOnlyGuard : false);
+            hasHairAlphaInput ? in.hairBlurOnlyGuard : false,
+            kInvalidTexture, 0.0f, secFaceForHair);
         hasSemanticTex = true;
         lastActivePassesMask_ |= kPassHairAlpha;
     }

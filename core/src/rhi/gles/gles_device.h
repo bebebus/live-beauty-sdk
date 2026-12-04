@@ -104,6 +104,8 @@ private:
     using FnInvalidateFramebuffer = void (*)(uint32_t, int, const uint32_t*);
     FnInvalidateFramebuffer fnInvalidateFramebuffer_ = nullptr;
     FnInvalidateFramebuffer fnDiscardFramebuffer_ = nullptr;
+    using FnBindVertexArray = void (*)(uint32_t);
+    FnBindVertexArray fnBindVertexArray_ = nullptr;
     // Optional GL_EXT_disjoint_timer_query 3-slot ring for asynchronous GPU frame timing
     using FnGenQueries = void (*)(int, uint32_t*);
     using FnDeleteQueries = void (*)(int, const uint32_t*);

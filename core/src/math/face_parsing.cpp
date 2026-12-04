@@ -346,27 +346,49 @@ bool FaceParsingMapper::mapMulticlass6PlanarProbabilities(
     uint8_t* outPersonR8,
     const CropRect* primaryFaceBounds,
     const CropRect* secondaryFaceBounds) {
+    return mapMulticlass6PlanarProbabilitiesRegion(
+        planes, srcW, srcH, 0, 0, srcW, srcH,
+        outOcclusionR8, outHairR8, outPersonR8, primaryFaceBounds, secondaryFaceBounds);
+}
+
+bool FaceParsingMapper::mapMulticlass6PlanarProbabilitiesRegion(
+    const float* const planes[6],
+    int srcW,
+    int srcH,
+    int padX,
+    int padY,
+    int validW,
+    int validH,
+    uint8_t* outOcclusionR8,
+    uint8_t* outHairR8,
+    uint8_t* outPersonR8,
+    const CropRect* primaryFaceBounds,
+    const CropRect* secondaryFaceBounds) {
     if (!planes || srcW <= 0 || srcH <= 0 || srcW > 4096 || srcH > 4096 || !outOcclusionR8) {
         return false;
     }
     for (int c = 0; c < 6; ++c) {
         if (!planes[c]) return false;
     }
+    const int rx0 = std::clamp(padX, 0, srcW - 1);
+    const int ry0 = std::clamp(padY, 0, srcH - 1);
+    const int rw = std::clamp(validW, 1, srcW - rx0);
+    const int rh = std::clamp(validH, 1, srcH - ry0);
     const float invOut = 1.0f / static_cast<float>(kOutSize);
-    const bool useBox2x2 = (srcW >= kOutSize * 2 || srcH >= kOutSize * 2);
+    const bool useBox2x2 = (rw >= kOutSize * 2 || rh >= kOutSize * 2);
 
     for (int y = 0; y < kOutSize; ++y) {
-        const float fy = (static_cast<float>(y) + 0.5f) * static_cast<float>(srcH) * invOut;
-        const int sy0 = std::clamp(static_cast<int>(useBox2x2 ? std::floor(fy - 0.5f) : std::floor(fy)), 0, srcH - 1);
-        const int sy1 = useBox2x2 ? std::clamp(sy0 + 1, 0, srcH - 1) : sy0;
+        const float fy = static_cast<float>(ry0) + (static_cast<float>(y) + 0.5f) * static_cast<float>(rh) * invOut;
+        const int sy0 = std::clamp(static_cast<int>(useBox2x2 ? std::floor(fy - 0.5f) : std::floor(fy)), ry0, ry0 + rh - 1);
+        const int sy1 = useBox2x2 ? std::clamp(sy0 + 1, ry0, ry0 + rh - 1) : sy0;
         const size_t row0 = static_cast<size_t>(sy0) * static_cast<size_t>(srcW);
         const size_t row1 = static_cast<size_t>(sy1) * static_cast<size_t>(srcW);
         const float vNorm = (static_cast<float>(y) + 0.5f) * invOut;
         const int dstRow = y * kOutSize;
         for (int x = 0; x < kOutSize; ++x) {
-            const float fx = (static_cast<float>(x) + 0.5f) * static_cast<float>(srcW) * invOut;
-            const int sx0 = std::clamp(static_cast<int>(useBox2x2 ? std::floor(fx - 0.5f) : std::floor(fx)), 0, srcW - 1);
-            const int sx1 = useBox2x2 ? std::clamp(sx0 + 1, 0, srcW - 1) : sx0;
+            const float fx = static_cast<float>(rx0) + (static_cast<float>(x) + 0.5f) * static_cast<float>(rw) * invOut;
+            const int sx0 = std::clamp(static_cast<int>(useBox2x2 ? std::floor(fx - 0.5f) : std::floor(fx)), rx0, rx0 + rw - 1);
+            const int sx1 = useBox2x2 ? std::clamp(sx0 + 1, rx0, rx0 + rw - 1) : sx0;
             float p[6];
             float sumP = 0.0f;
             bool finiteAll = true;

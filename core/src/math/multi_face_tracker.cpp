@@ -44,9 +44,9 @@ bool MultiFaceTracker::promoteSecondaryIfPrimaryEmpty() {
     return true;
 }
 
-void MultiFaceTracker::update(int64_t nowMs) {
+void MultiFaceTracker::update(int64_t nowMs, int64_t sampleClockMs) {
     for (int i = 0; i < kMaxFaces; ++i) {
-        timelines_[i].update(nowMs);
+        timelines_[i].update(nowMs, sampleClockMs);
         if (timelines_[i].latest() == kTimeInvalid) {
             hasLastCenter_[i] = false;
         }

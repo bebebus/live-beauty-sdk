@@ -1149,6 +1149,8 @@ uniform sampler2D uTex2;
 uniform vec4 uU0;
 uniform vec4 uU1;
 uniform vec4 uU2;
+uniform vec4 uU3;
+uniform vec4 uU4;
 varying vec2 vTextureCoord;
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 float ellipseE(vec2 uv, vec4 c, vec2 u, float aspect) {
@@ -1165,6 +1167,11 @@ void main() {
     float rFace = sqrt(ellipseE(vTextureCoord, uU1, uU2.xy, max(uU2.z, 0.0001)));
     float head = 1.0 - smoothstep(2.0, 2.8, rFace);
     float faceCore = (1.0 - smoothstep(0.84, 1.08, rFace)) * clamp(uU2.w, 0.0, 1.0) * 0.98;
+    if (uU4.z > 0.001) {
+        float rFace2 = sqrt(ellipseE(vTextureCoord, uU3, uU4.xy, max(uU2.z, 0.0001)));
+        head = max(head, 1.0 - smoothstep(2.0, 2.8, rFace2));
+        faceCore = max(faceCore, (1.0 - smoothstep(0.84, 1.08, rFace2)) * clamp(uU4.z, 0.0, 1.0) * 0.98);
+    }
     float fg = smoothstep(0.15, 0.30, abs(luma(color.rgb - blurred))) * smoothstep(0.02, 0.10, person) * head;
     float keep = max(max(smoothstep(uU0.y, uU0.z, person), uU0.w * fg), faceCore);
     gl_FragColor = vec4(mix(color.rgb, mix(blurred, color.rgb, keep), uU0.x), color.a);
@@ -1767,7 +1774,7 @@ void main() {
         float bleachNeed = smoothstep(0.22, 0.68, dyeY) * smoothstep(0.006, 0.06, y) * (1.0 - smoothstep(0.20, 0.52, y));
         float strandDetail = 0.0;
         if (uU5.x > 0.0001) {
-            vec2 stepLat = uU4.xy * uU5.x * 1.5;
+            vec2 stepLat = uU4.xy * uU5.xy * 1.5;
             float avgLat = 0.5 * (
                 lumaHair(texture2D(uTex0, clamp(uv + stepLat, 0.0, 1.0)).rgb) +
                 lumaHair(texture2D(uTex0, clamp(uv - stepLat, 0.0, 1.0)).rgb)
@@ -1816,6 +1823,8 @@ uniform vec4 uU1;
 uniform vec4 uU2;
 uniform vec4 uU3;
 uniform vec4 uU4;
+uniform vec4 uU5;
+uniform vec4 uU6;
 float lumaCk(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 vec2 toCbCr(vec3 c) {
     return vec2(0.5 + dot(c, vec3(-0.168736, -0.331264, 0.5)),
@@ -1841,6 +1850,13 @@ void main() {
         float af = clamp(dot(df, uU4.xy) / max(uU3.z, 0.0001), -4.0, 4.0);
         float bf = clamp(dot(df, vec2(-uU4.y, uU4.x)) / max(uU3.w, 0.0001), -4.0, 4.0);
         faceShield = (1.0 - smoothstep(0.86, 1.12, sqrt(af * af + bf * bf))) * clamp(uU4.w, 0.0, 1.0);
+    }
+    if (uU6.z > 0.001) {
+        vec2 df2 = vec2(vTextureCoord.x - uU5.x, (vTextureCoord.y - uU5.y) / max(uU4.z, 0.0001));
+        float af2 = clamp(dot(df2, uU6.xy) / max(uU5.z, 0.0001), -4.0, 4.0);
+        float bf2 = clamp(dot(df2, vec2(-uU6.y, uU6.x)) / max(uU5.w, 0.0001), -4.0, 4.0);
+        float faceShield2 = (1.0 - smoothstep(0.86, 1.12, sqrt(af2 * af2 + bf2 * bf2))) * clamp(uU6.z, 0.0, 1.0);
+        faceShield = max(faceShield, faceShield2);
     }
     float keep = clamp(max(1.0 - rawKeyed * domGate, faceShield), 0.0, 1.0);
 

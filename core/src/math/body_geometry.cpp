@@ -268,7 +268,7 @@ void NeckLift::applyFaceState(
     const float sideX = -axisY;
     const float sideY = axisX;
     const float s = (face41[22] - body7[0]) * sideX + (face41[23] / aspect - body7[1] / aspect) * sideY;
-    const float t = detail::clampf((std::fabs(s) - 1.2f * width) / width, 0.0f, 1.0f);
+    const float t = detail::clampf((std::fabs(s) - 1.2f * width) / (1.6f * std::max(width, 1e-4f)), 0.0f, 1.0f);
     const float keep = 1.0f - t * t * (3.0f - 2.0f * t);
     const float lift = band * neck * keep;
     const float dx = -axisX * lift;
@@ -299,7 +299,7 @@ void NeckLift::applyLandmarks(
     const float sideX = -axisY;
     const float sideY = axisX;
     const float s = (faceCenterX - body7[0]) * sideX + (faceCenterY / aspect - body7[1] / aspect) * sideY;
-    const float t = detail::clampf((std::fabs(s) - 1.2f * width) / width, 0.0f, 1.0f);
+    const float t = detail::clampf((std::fabs(s) - 1.2f * width) / (1.6f * std::max(width, 1e-4f)), 0.0f, 1.0f);
     const float keep = 1.0f - t * t * (3.0f - 2.0f * t);
     const float lift = band * neck * keep;
     const float dx = -axisX * lift;

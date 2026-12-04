@@ -110,15 +110,19 @@ void LiveBeautyEngine::resetTracking() {
         stagedParseHairDirty_ = false;
         stagedParseHairTsMs_ = kTimeInvalid;
         stagedParsePersonDirty_ = false;
+        stagedParsePersonTsMs_ = kTimeInvalid;
         stagedResidualDirty_ = false;
         stagedResidualActive_ = false;
+        stagedResidualIsExternal_ = false;
     }
     cameraShaking_.store(false, std::memory_order_relaxed);
     autoOccTsMs_ = kTimeInvalid;
     autoResidualStrength_ = 0.0f;
+    autoResidualIsExternal_ = false;
     autoParseHairValid_ = false;
     autoParseHairTsMs_ = kTimeInvalid;
     autoParsePersonValid_ = false;
+    autoParsePersonTsMs_ = kTimeInvalid;
     lastAmbientNowMs_ = kTimeInvalid;
 }
 
@@ -139,11 +143,13 @@ void LiveBeautyEngine::releaseGpuResources() {
         autoParsePersonTex_ = rhi::kInvalidTexture;
     }
     autoParsePersonValid_ = false;
+    autoParsePersonTsMs_ = kTimeInvalid;
     if (autoResidualTex_ != rhi::kInvalidTexture) {
         device_.destroyTexture(autoResidualTex_);
         autoResidualTex_ = rhi::kInvalidTexture;
     }
     autoResidualStrength_ = 0.0f;
+    autoResidualIsExternal_ = false;
     pipeline_.releaseGpuResources();
 }
 
@@ -182,12 +188,12 @@ void LiveBeautyEngine::setAr3dAccessory(
         } else {
             stored.ownedVertices.assign(candVerts, candVerts + candVertCount);
             stored.ownedIndices.assign(candIdx, candIdx + candIdxCount);
-            stored.customVertices = stored.ownedVertices.data();
             stored.customVertexCount = candVertCount;
-            stored.customIndices = stored.ownedIndices.data();
             stored.customIndexCount = candIdxCount;
             stored.customMeshGeneration = ++nextAr3dMeshGen_;
             ar3dAccessories_[slot] = std::move(stored);
+            ar3dAccessories_[slot].customVertices = ar3dAccessories_[slot].ownedVertices.data();
+            ar3dAccessories_[slot].customIndices = ar3dAccessories_[slot].ownedIndices.data();
             ar3dTriggers_[slot] = trigger;
         }
     } else {
@@ -219,9 +225,9 @@ void LiveBeautyEngine::clearAr3dAccessories() {
 bool LiveBeautyEngine::applyEffectBundle(
     const bundle::EffectBundleManifest& manifest,
     const bundle::BundleTextureResolver& textureResolver) {
-    if (manifest.hasBeautySection) {
-        BeautyConfig merged = manifest.beauty;
-        if (!manifest.overridesBackground) {
+    if (manifest.hasBeautySection || manifest.overridesBackground || manifest.overridesPipelineOptions) {
+        BeautyConfig merged = manifest.hasBeautySection ? manifest.beauty : config_;
+        if (manifest.hasBeautySection && !manifest.overridesBackground) {
             merged.backgroundBlur = config_.backgroundBlur;
             merged.backgroundMode = config_.backgroundMode;
             merged.virtualBgStrength = config_.virtualBgStrength;
@@ -229,12 +235,25 @@ bool LiveBeautyEngine::applyEffectBundle(
             merged.chromaKeySimilarity = config_.chromaKeySimilarity;
             merged.chromaKeySmoothness = config_.chromaKeySmoothness;
             merged.chromaKeyDespill = config_.chromaKeyDespill;
+        } else if (!manifest.hasBeautySection && manifest.overridesBackground) {
+            merged.backgroundBlur = manifest.beauty.backgroundBlur;
+            merged.backgroundMode = manifest.beauty.backgroundMode;
+            merged.virtualBgStrength = manifest.beauty.virtualBgStrength;
+            merged.chromaKeyColor = manifest.beauty.chromaKeyColor;
+            merged.chromaKeySimilarity = manifest.beauty.chromaKeySimilarity;
+            merged.chromaKeySmoothness = manifest.beauty.chromaKeySmoothness;
+            merged.chromaKeyDespill = manifest.beauty.chromaKeyDespill;
         }
-        if (!manifest.overridesPipelineOptions) {
+        if (manifest.hasBeautySection && !manifest.overridesPipelineOptions) {
             merged.performanceTier = config_.performanceTier;
             merged.preferHalfFloat = config_.preferHalfFloat;
             merged.maxFaces = config_.maxFaces;
             merged.frameDelayFrames = config_.frameDelayFrames;
+        } else if (!manifest.hasBeautySection && manifest.overridesPipelineOptions) {
+            merged.performanceTier = manifest.beauty.performanceTier;
+            merged.preferHalfFloat = manifest.beauty.preferHalfFloat;
+            merged.maxFaces = manifest.beauty.maxFaces;
+            merged.frameDelayFrames = manifest.beauty.frameDelayFrames;
         }
         setConfig(merged);
     }
@@ -386,13 +405,15 @@ bool LiveBeautyEngine::submitAuxRgbaSample(
         if (computedResidual) {
             stagedResidualRgba_ = localResidual;
             stagedResidualActive_ = true;
+            stagedResidualIsExternal_ = false;
             stagedResidualRect_ = bounds;
             stagedResidualStrength_ = clampedStrength;
-        } else {
+            stagedResidualDirty_ = true;
+        } else if (!stagedResidualIsExternal_) {
             stagedResidualActive_ = false;
             stagedResidualStrength_ = 0.0f;
+            stagedResidualDirty_ = true;
         }
-        stagedResidualDirty_ = true;
     }
     return true;
 }
@@ -553,13 +574,22 @@ bool LiveBeautyEngine::submitMulticlass6LogitsRegion(
         stagedParseHairDirty_ = true;
         stagedParseHairTsMs_ = sampleTsMs;
         stagedParsePersonDirty_ = true;
+        stagedParsePersonTsMs_ = sampleTsMs;
     }
     return true;
 }
 
 bool LiveBeautyEngine::submitMulticlass6Planar(
     const float* const planes[6], int srcWidth, int srcHeight, int64_t sampleTsMs) {
-    if (!planes || srcWidth <= 0 || srcHeight <= 0) return false;
+    return submitMulticlass6PlanarRegion(planes, srcWidth, srcHeight, 0, 0, srcWidth, srcHeight, sampleTsMs);
+}
+
+bool LiveBeautyEngine::submitMulticlass6PlanarRegion(
+    const float* const planes[6],
+    int srcWidth, int srcHeight,
+    int padX, int padY, int validW, int validH,
+    int64_t sampleTsMs) {
+    if (!planes || srcWidth <= 0 || srcHeight <= 0 || validW <= 0 || validH <= 0) return false;
     bool hasP = false, hasS = false;
     CropRect pBounds{}, sBounds{};
     int64_t prevSemMs = kTimeInvalid;
@@ -580,8 +610,8 @@ bool LiveBeautyEngine::submitMulticlass6Planar(
         if (prevSemMs != kTimeInvalid && std::llabs(sampleTsMs - prevSemMs) > 800) {
             faceParsingMapper_.reset();
         }
-        if (!faceParsingMapper_.mapMulticlass6PlanarProbabilities(
-                planes, srcWidth, srcHeight,
+        if (!faceParsingMapper_.mapMulticlass6PlanarProbabilitiesRegion(
+                planes, srcWidth, srcHeight, padX, padY, validW, validH,
                 localOcc.data(), localHair.data(), localPerson.data(),
                 hasP ? &pBounds : nullptr, hasS ? &sBounds : nullptr)) {
             return false;
@@ -607,6 +637,7 @@ bool LiveBeautyEngine::submitMulticlass6Planar(
         stagedParseHairDirty_ = true;
         stagedParseHairTsMs_ = sampleTsMs;
         stagedParsePersonDirty_ = true;
+        stagedParsePersonTsMs_ = sampleTsMs;
     }
     return true;
 }
@@ -644,6 +675,7 @@ bool LiveBeautyEngine::submitNeuralResidualTensor(
     const float clamped = detail::clampf(strength, 0.0f, 1.0f);
     if (clamped <= 0.01f) {
         stagedResidualActive_ = false;
+        stagedResidualIsExternal_ = false;
         stagedResidualStrength_ = 0.0f;
         stagedResidualDirty_ = true;
         return true;
@@ -653,6 +685,7 @@ bool LiveBeautyEngine::submitNeuralResidualTensor(
         return false;
     }
     stagedResidualActive_ = true;
+    stagedResidualIsExternal_ = true;
     stagedResidualRect_ = roiRect;
     stagedResidualStrength_ = clamped;
     stagedResidualDirty_ = true;
@@ -678,7 +711,8 @@ int LiveBeautyEngine::submitMultiFaceLandmarks(
     }
 
     const int effLoadLevel = std::max(governor_.level(), hostLoadLevel_.load(std::memory_order_relaxed));
-    const auto tierCaps = math::DeviceTierPolicy::resolve(config_.performanceTier, hardwareTier_, effLoadLevel);
+    const int tierDownshiftLoad = (effLoadLevel >= 2 && loadFades_.face() > 1e-3f) ? 1 : effLoadLevel;
+    const auto tierCaps = math::DeviceTierPolicy::resolve(config_.performanceTier, hardwareTier_, tierDownshiftLoad);
     const int effectiveMaxFaces = std::min(
         std::clamp(config_.maxFaces, 1, math::MultiFaceTracker::kMaxFaces), tierCaps.maxFacesCap);
     const int cappedCount = std::min(faceCount, effectiveMaxFaces);
@@ -889,6 +923,7 @@ rhi::TextureId LiveBeautyEngine::processFrame(
                 device_.updateTexture2D(autoParsePersonTex_, kPerS, kPerS, rhi::TextureFormat::kR8, stagedParsePerson_.data());
             }
             autoParsePersonValid_ = (autoParsePersonTex_ != rhi::kInvalidTexture);
+            autoParsePersonTsMs_ = stagedParsePersonTsMs_;
         }
         if (stagedResidualDirty_) {
             stagedResidualDirty_ = false;
@@ -901,8 +936,10 @@ rhi::TextureId LiveBeautyEngine::processFrame(
                 }
                 autoResidualRect_ = stagedResidualRect_;
                 autoResidualStrength_ = stagedResidualStrength_;
+                autoResidualIsExternal_ = stagedResidualIsExternal_;
             } else {
                 autoResidualStrength_ = 0.0f;
+                autoResidualIsExternal_ = false;
             }
         }
     }
@@ -921,7 +958,7 @@ rhi::TextureId LiveBeautyEngine::processFrame(
         pipeline_.pushFrameDelay(inputTexture, frameTimestampMs, delayFrames, width, height, displayTex, displayTsMs);
     }
 
-    faces_.update(nowMs);
+    faces_.update(nowMs, displayTsMs);
     const int effectiveMaxFaces = std::min(config_.maxFaces, tierCaps.maxFacesCap);
     if (effectiveMaxFaces < 2) {
         faces_.promoteSecondaryIfPrimaryEmpty();
@@ -1099,6 +1136,10 @@ rhi::TextureId LiveBeautyEngine::processFrame(
         ((config_.backgroundMode == BackgroundMode::kVirtualImage ||
           config_.backgroundMode == BackgroundMode::kVirtualBlur) ||
          config_.backgroundBlur > 1e-4f);
+    if (autoParsePersonValid_ && autoParsePersonTsMs_ != kTimeInvalid &&
+        std::llabs(displayTsMs - autoParsePersonTsMs_) > 800) {
+        autoParsePersonValid_ = false;
+    }
     in.personMaskTex = (personMaskTex != rhi::kInvalidTexture)
         ? personMaskTex
         : ((autoParsePersonValid_ && (bgMaskNeeded || asyncMaskKeep > 1e-4f))
@@ -1141,17 +1182,29 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     in.hairShown = effHairShown;
     in.hairBgShown = effHairBgShown;
     in.hairAffine = hairAffine;
-    in.occAffine = occAffine;
-    in.hasOccAffine = (autoOccTex_ != rhi::kInvalidTexture && autoOccTsMs_ != kTimeInvalid);
+    const bool useAutoOccAffine = (in.occlusionMaskTex == autoOccTex_ &&
+                                   autoOccTex_ != rhi::kInvalidTexture &&
+                                   autoOccTsMs_ != kTimeInvalid);
+    if (useAutoOccAffine) {
+        in.occAffine = occAffine;
+        in.hasOccAffine = true;
+    } else {
+        math::HairMaskTuning::identity(in.occAffine.data());
+        in.hasOccAffine = false;
+    }
     in.ambientRgb = ambientRgb_;
     const bool wantAutoResidual = config_.enabled && !config_.compareOriginal &&
-                                  config_.blemishRemove > 0.05f &&
-                                  config_.backgroundMode == BackgroundMode::kNone;
+                                  config_.blemishRemove > 0.05f;
     const float resLoadKeep = loadFades_.body();
     if (aiResidualTex_ != rhi::kInvalidTexture && aiResidualStrength_ * resLoadKeep > 1e-4f) {
         in.aiResidualTex = aiResidualTex_;
         in.aiResidualRect = aiResidualRect_;
         in.aiResidualStrength = aiResidualStrength_ * resLoadKeep;
+    } else if (autoResidualIsExternal_ && config_.enabled && !config_.compareOriginal &&
+               autoResidualTex_ != rhi::kInvalidTexture && autoResidualStrength_ * resLoadKeep > 1e-4f) {
+        in.aiResidualTex = autoResidualTex_;
+        in.aiResidualRect = autoResidualRect_;
+        in.aiResidualStrength = autoResidualStrength_ * resLoadKeep;
     } else if (wantAutoResidual && faceBoundsAlive && hasMesh && autoResidualTex_ != rhi::kInvalidTexture &&
                autoResidualStrength_ * resLoadKeep > 1e-4f) {
         const float rcx = autoResidualRect_.left + 0.5f * autoResidualRect_.width;
@@ -1186,25 +1239,48 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     in.stickers = modulatedStickers;
     in.stickerCount = stickerCount_;
 
-    std::array<math::Ar3dAccessoryConfig, math::kMaxAr3dLayers> modulatedAr3d = ar3dAccessories_;
+    // Populate FrameInputs::ar3dAccessories without deep-copying ownedVertices/ownedIndices vectors per frame;
+    // pass stable non-owning pointers into ar3dAccessories_[i] (alive for the entire pipeline_.render() call).
     for (int i = 0; i < ar3dCount_; ++i) {
-        if (!modulatedAr3d[i].enabled) continue;
+        const auto& src = ar3dAccessories_[i];
+        auto& dst = in.ar3dAccessories[i];
+        dst.enabled = src.enabled;
+        dst.anchor = src.anchor;
+        dst.meshPreset = src.meshPreset;
+        dst.texture = src.texture;
+        dst.scale = src.scale;
+        dst.offsetX = src.offsetX;
+        dst.offsetY = src.offsetY;
+        dst.offsetZ = src.offsetZ;
+        dst.yawOffsetRad = src.yawOffsetRad;
+        dst.pitchOffsetRad = src.pitchOffsetRad;
+        dst.rollOffsetRad = src.rollOffsetRad;
+        dst.opacity = src.opacity;
+        dst.textureAspect = src.textureAspect;
+        dst.springStiffness = src.springStiffness;
+        dst.springDamping = src.springDamping;
+        dst.headOcclusion = src.headOcclusion;
+        dst.customVertices = !src.ownedVertices.empty() ? src.ownedVertices.data() : src.customVertices;
+        dst.customVertexCount = !src.ownedVertices.empty() ? static_cast<int>(src.ownedVertices.size()) : src.customVertexCount;
+        dst.customIndices = !src.ownedIndices.empty() ? src.ownedIndices.data() : src.customIndices;
+        dst.customIndexCount = !src.ownedIndices.empty() ? static_cast<int>(src.ownedIndices.size()) : src.customIndexCount;
+        dst.customMeshGeneration = src.customMeshGeneration;
+        if (!dst.enabled) continue;
         if (ar3dTriggers_[i] != bundle::BundleTriggerRule::kAlways) {
             const float gain = bundle::EffectBundleParser::evaluateTriggerGain(
                 ar3dTriggers_[i], exprReaction, activeGesture);
-            modulatedAr3d[i].opacity *= gain;
-            if (modulatedAr3d[i].opacity <= 1e-4f) {
-                modulatedAr3d[i].enabled = false;
+            dst.opacity *= gain;
+            if (dst.opacity <= 1e-4f) {
+                dst.enabled = false;
                 continue;
             }
         }
         if (expressionReactive_) {
-            modulatedAr3d[i].scale *= exprReaction.scaleMultiplier;
-            modulatedAr3d[i].offsetY += exprReaction.offsetYBoost;
-            modulatedAr3d[i].opacity = detail::clampf(modulatedAr3d[i].opacity * exprReaction.opacityBoost, 0.0f, 1.0f);
+            dst.scale *= exprReaction.scaleMultiplier;
+            dst.offsetY += exprReaction.offsetYBoost;
+            dst.opacity = detail::clampf(dst.opacity * exprReaction.opacityBoost, 0.0f, 1.0f);
         }
     }
-    in.ar3dAccessories = modulatedAr3d;
     in.ar3dCount = ar3dCount_;
     in.particleVertices = (particleQuads > 0) ? particleVerts_.data() : nullptr;
     in.particleQuadCount = particleQuads;

@@ -387,9 +387,12 @@ bool MetalDevice::renderToExternalTexture(TextureId srcTex, id<MTLTexture> dstTe
 }
 
 bool MetalDevice::readbackTextureRgba8(TextureId tex, uint8_t* outRgba, int width, int height) {
-    flush();
     id<MTLTexture> mtlTex = unwrapMetalTexture(tex);
     if (!mtlTex || !outRgba || width <= 0 || height <= 0) return false;
+    if (mtlTex.storageMode == MTLStorageModePrivate) return false;
+    if (static_cast<NSUInteger>(width) > mtlTex.width || static_cast<NSUInteger>(height) > mtlTex.height) return false;
+    if (mtlTex.pixelFormat != MTLPixelFormatRGBA8Unorm && mtlTex.pixelFormat != MTLPixelFormatBGRA8Unorm) return false;
+    flush();
     const MTLRegion region = MTLRegionMake2D(0, 0, static_cast<NSUInteger>(width), static_cast<NSUInteger>(height));
     [mtlTex getBytes:outRgba bytesPerRow:static_cast<NSUInteger>(width * 4) fromRegion:region mipmapLevel:0];
     return true;

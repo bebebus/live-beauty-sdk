@@ -120,6 +120,24 @@ public:
         const CropRect* primaryFaceBounds = nullptr,
         const CropRect* secondaryFaceBounds = nullptr);
 
+    /**
+     * v3.9.10: Direct letterbox-region planar probability ingestion inside
+     * `[padX, padX+validW) x [padY, padY+validH)` (for iOS 256x256 aspect-preserving MPPImageSegmenter).
+     */
+    bool mapMulticlass6PlanarProbabilitiesRegion(
+        const float* const planes[6],
+        int srcW,
+        int srcH,
+        int padX,
+        int padY,
+        int validW,
+        int validH,
+        uint8_t* outOcclusionR8,
+        uint8_t* outHairR8 = nullptr,
+        uint8_t* outPersonR8 = nullptr,
+        const CropRect* primaryFaceBounds = nullptr,
+        const CropRect* secondaryFaceBounds = nullptr);
+
     /** Estimate occluded fraction [0..1] inside the lower/mid face region of a top-down R8 visibility mask. */
     static float estimateLowerFaceOcclusion(
         const uint8_t* occMaskR8,

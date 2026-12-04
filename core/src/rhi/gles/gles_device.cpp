@@ -64,6 +64,26 @@ GLuint linkProgram(const char* vSrc, const char* fSrc) {
     return p;
 }
 
+class ScopedDefaultVao {
+public:
+    explicit ScopedDefaultVao(void (*bindVao)(uint32_t)) : bindVao_(bindVao) {
+        if (!bindVao_) return;
+        constexpr GLenum kGlVertexArrayBinding = 0x85B5;
+        GLint prev = 0;
+        glGetIntegerv(kGlVertexArrayBinding, &prev);
+        if (prev > 0) {
+            prevVao_ = static_cast<uint32_t>(prev);
+            bindVao_(0);
+        }
+    }
+    ~ScopedDefaultVao() {
+        if (bindVao_ && prevVao_ != 0) bindVao_(prevVao_);
+    }
+private:
+    void (*bindVao_)(uint32_t) = nullptr;
+    uint32_t prevVao_ = 0;
+};
+
 }  // namespace
 
 GlesDevice::GlesDevice() {
@@ -106,6 +126,7 @@ void GlesDevice::releaseAll(bool contextAlive) {
     extProbed_ = false;
     fnInvalidateFramebuffer_ = nullptr;
     fnDiscardFramebuffer_ = nullptr;
+    fnBindVertexArray_ = nullptr;
     fnGenQueries_ = nullptr;
     fnDeleteQueries_ = nullptr;
     fnBeginQuery_ = nullptr;
@@ -194,6 +215,8 @@ void main() {
         0, 0, 0, 1,
     };
     const float* mat = stMatrix16 ? stMatrix16 : kIdentity16;
+    ensureExtensionsProbed();
+    ScopedDefaultVao vaoGuard(fnBindVertexArray_);
     ensureQuadVbo();
     beginPass(oesRt_, width, height, false, {});
     glDisable(GL_BLEND);
@@ -320,6 +343,8 @@ TextureId GlesDevice::createTexture2D(int width, int height, TextureFormat forma
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    GLint prevUnpackAlign = 4;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpackAlign);
     glPixelStorei(GL_UNPACK_ALIGNMENT, (format == TextureFormat::kR8) ? 1 : 4);
     if (format == TextureFormat::kRgba16f) {
         constexpr GLint kGlRgba16f = 0x881A;
@@ -329,6 +354,7 @@ TextureId GlesDevice::createTexture2D(int width, int height, TextureFormat forma
         const GLenum glFmt = (format == TextureFormat::kR8) ? GL_LUMINANCE : GL_RGBA;
         glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(glFmt), width, height, 0, glFmt, GL_UNSIGNED_BYTE, pixels);
     }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlign);
     glBindTexture(GL_TEXTURE_2D, 0);
     const TextureId id = nextId_++;
     textures_[id] = TexRecord{glTex, false};
@@ -339,6 +365,8 @@ void GlesDevice::updateTexture2D(TextureId tex, int width, int height, TextureFo
     const uint32_t glTex = unwrapGlTexture(tex);
     if (!glTex || !pixels || width <= 0 || height <= 0) return;
     glBindTexture(GL_TEXTURE_2D, glTex);
+    GLint prevUnpackAlign = 4;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpackAlign);
     glPixelStorei(GL_UNPACK_ALIGNMENT, (format == TextureFormat::kR8) ? 1 : 4);
     if (format == TextureFormat::kRgba16f) {
         constexpr GLenum kGlHalfFloat = 0x140B;
@@ -347,6 +375,7 @@ void GlesDevice::updateTexture2D(TextureId tex, int width, int height, TextureFo
         const GLenum glFmt = (format == TextureFormat::kR8) ? GL_LUMINANCE : GL_RGBA;
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, glFmt, GL_UNSIGNED_BYTE, pixels);
     }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlign);
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
@@ -377,6 +406,8 @@ void GlesDevice::updateVertexBuffer(BufferId buf, const void* data, size_t byteS
 }
 
 BufferId GlesDevice::createStaticIndexBuffer(const uint16_t* indices, size_t count) {
+    ensureExtensionsProbed();
+    ScopedDefaultVao vaoGuard(fnBindVertexArray_);
     GLuint ibo = 0;
     glGenBuffers(1, &ibo);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
@@ -449,6 +480,8 @@ void GlesDevice::ensureExtensionsProbed() {
     if (isEs3) {
         fnInvalidateFramebuffer_ = reinterpret_cast<FnInvalidateFramebuffer>(
             eglGetProcAddress("glInvalidateFramebuffer"));
+        fnBindVertexArray_ = reinterpret_cast<FnBindVertexArray>(
+            eglGetProcAddress("glBindVertexArray"));
     }
     if (!fnInvalidateFramebuffer_ && hasGlExtension("GL_EXT_discard_framebuffer")) {
         fnDiscardFramebuffer_ = reinterpret_cast<FnInvalidateFramebuffer>(
@@ -588,6 +621,8 @@ void GlesDevice::restoreSharedState() {
 void GlesDevice::drawFullScreenQuad(
     ShaderId shader, const RenderState& state,
     const TextureBindings& textures, const UniformBlock& uniforms) {
+    ensureExtensionsProbed();
+    ScopedDefaultVao vaoGuard(fnBindVertexArray_);
     const auto& pc = ensureProgram(shader);
     if (!pc.program) return;
     ensureQuadVbo();
@@ -614,6 +649,9 @@ void GlesDevice::drawIndexed(
     BufferId vertexBuffer, BufferId indexBuffer,
     int indexOffset, int indexCount, VertexLayout layout,
     const TextureBindings& textures, const UniformBlock& uniforms) {
+    if (indexCount <= 0 || indexOffset < 0) return;
+    ensureExtensionsProbed();
+    ScopedDefaultVao vaoGuard(fnBindVertexArray_);
     const auto& pc = ensureProgram(shader);
     auto vbIt = buffers_.find(vertexBuffer);
     auto ibIt = buffers_.find(indexBuffer);

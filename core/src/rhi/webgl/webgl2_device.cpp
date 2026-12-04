@@ -58,6 +58,26 @@ constexpr uint32_t kGlLinkStatus           = 0x8B82;
 constexpr uint32_t kGlFramebuffer          = 0x8D40;
 constexpr uint32_t kGlColorAttachment0     = 0x8CE0;
 constexpr uint32_t kGlFramebufferComplete  = 0x8CD5;
+constexpr uint32_t kGlVertexArrayBinding   = 0x85B5;
+
+class ScopedWebGlDefaultVao {
+public:
+    explicit ScopedWebGlDefaultVao(const WebGl2DispatchTable& gl) : gl_(gl) {
+        if (!gl_.getIntegerv || !gl_.bindVertexArray) return;
+        int prev = 0;
+        gl_.getIntegerv(kGlVertexArrayBinding, &prev);
+        if (prev > 0) {
+            prevVao_ = static_cast<uint32_t>(prev);
+            gl_.bindVertexArray(0);
+        }
+    }
+    ~ScopedWebGlDefaultVao() {
+        if (prevVao_ != 0 && gl_.bindVertexArray) gl_.bindVertexArray(prevVao_);
+    }
+private:
+    const WebGl2DispatchTable& gl_;
+    uint32_t prevVao_ = 0;
+};
 
 }  // namespace
 
@@ -133,6 +153,8 @@ WebGl2DispatchTable WebGl2DispatchTable::emscriptenDefault() {
         const EMSCRIPTEN_WEBGL_CONTEXT_HANDLE ctx = emscripten_webgl_get_current_context();
         return ctx > 0 && emscripten_webgl_enable_extension(ctx, ext) == EM_TRUE;
     };
+    t.getIntegerv = [](uint32_t pname, int* out) { glGetIntegerv(pname, out); };
+    t.bindVertexArray = [](uint32_t vao) { glBindVertexArray(vao); };
     return t;
 }
 
@@ -325,6 +347,7 @@ TextureId WebGl2Device::createTexture2D(int width, int height, TextureFormat for
     const uint32_t dataType = (format == TextureFormat::kRgba16f) ? kGlHalfFloat : kGlUnsignedByte;
     gl_.pixelStorei(kGlUnpackAlignment, (format == TextureFormat::kR8) ? 1 : 4);
     gl_.texImage2D(kGlTexture2D, 0, internalFmt, width, height, 0, baseFmt, dataType, pixels);
+    if (format == TextureFormat::kR8) gl_.pixelStorei(kGlUnpackAlignment, 4);
     gl_.bindTexture(kGlTexture2D, 0);
     const TextureId id = nextId_++;
     textures_[id] = TexRecord{glTex, false};
@@ -340,6 +363,7 @@ void WebGl2Device::updateTexture2D(TextureId tex, int width, int height, Texture
     const uint32_t dataType = (format == TextureFormat::kRgba16f) ? kGlHalfFloat : kGlUnsignedByte;
     gl_.pixelStorei(kGlUnpackAlignment, (format == TextureFormat::kR8) ? 1 : 4);
     gl_.texSubImage2D(kGlTexture2D, 0, 0, 0, width, height, baseFmt, dataType, pixels);
+    if (format == TextureFormat::kR8) gl_.pixelStorei(kGlUnpackAlignment, 4);
     gl_.bindTexture(kGlTexture2D, 0);
 }
 
@@ -375,6 +399,7 @@ void WebGl2Device::updateVertexBuffer(BufferId buf, const void* data, size_t byt
 
 BufferId WebGl2Device::createStaticIndexBuffer(const uint16_t* indices, size_t count) {
     if (!isReady() || !indices || count == 0) return kInvalidBuffer;
+    ScopedWebGlDefaultVao vaoGuard(gl_);
     uint32_t ibo = 0;
     gl_.genBuffers(1, &ibo);
     gl_.bindBuffer(kGlElementArrayBuffer, ibo);
@@ -505,6 +530,7 @@ void WebGl2Device::drawFullScreenQuad(
     ShaderId shader, const RenderState& state,
     const TextureBindings& textures, const UniformBlock& uniforms) {
     if (!isReady()) return;
+    ScopedWebGlDefaultVao vaoGuard(gl_);
     const auto& pc = ensureProgram(shader);
     if (!pc.program) return;
     ensureQuadVbo();
@@ -534,6 +560,7 @@ void WebGl2Device::drawIndexed(
     int indexOffset, int indexCount, VertexLayout layout,
     const TextureBindings& textures, const UniformBlock& uniforms) {
     if (!isReady() || indexCount <= 0 || indexOffset < 0) return;
+    ScopedWebGlDefaultVao vaoGuard(gl_);
     const auto& pc = ensureProgram(shader);
     auto vbIt = buffers_.find(vertexBuffer);
     auto ibIt = buffers_.find(indexBuffer);
