@@ -110,7 +110,7 @@ internal class LiveBeautyCppEngine(
     private var stickersDirty = false
     private val ar3dAccessories = arrayOfNulls<LiveBeautyAr3dAccessory>(MAX_STICKERS)
     private var ar3dDirty = false
-    private var occlusionMaskTex = 0
+    @Volatile private var occlusionMaskTex = 0
     private var occlusionDirty = false
     private var aiResidualTex = 0
     private var aiRoiLeft = 0f
@@ -145,8 +145,15 @@ internal class LiveBeautyCppEngine(
         if (created == 0L) {
             throw IllegalStateException("NativeBeautyBridge.nativeCreate returned 0")
         }
-        synchronized(lifecycleLock) {
+        val prev = synchronized(lifecycleLock) {
+            val old = handle
             handle = created
+            old
+        }
+        // v3.9.13 (#3): Avoid leaking prior native engine if onGlCreated is called twice without release.
+        if (prev != 0L) {
+            try { NativeBeautyBridge.nativeReleaseGpu(prev, false) } catch (_: Exception) {}
+            try { NativeBeautyBridge.nativeDestroy(prev, false) } catch (_: Exception) {}
         }
         appContext = context.applicationContext
         assets = lutAssets ?: appContext?.assets
@@ -185,7 +192,11 @@ internal class LiveBeautyCppEngine(
             val mi = ActivityManager.MemoryInfo()
             if (am != null) { am.getMemoryInfo(mi); (mi.totalMem / (1024L * 1024L)).toInt() } else 4096
         } catch (_: Exception) { 4096 }
-        NativeBeautyBridge.nativeSetHardwareProfile(created, renderer, cores, ramMb)
+        synchronized(lifecycleLock) {
+            if (handle == created) {
+                NativeBeautyBridge.nativeSetHardwareProfile(created, renderer, cores, ramMb)
+            }
+        }
     }
 
     override fun configure(config: VideoEffectsConfig) {
@@ -193,28 +204,30 @@ internal class LiveBeautyCppEngine(
         if (config.enabled && config.lutUrl.isNotEmpty() && config.lutUrl != lutFailed) {
             lutLoader.request(config.lutUrl)
         }
-        val h = handle
-        if (h == 0L) return
-        NativeBeautyBridge.nativeSetProOptions(h, config.relightStyle, config.performanceTier)
-        NativeBeautyBridge.nativeSetHairStyle(h, config.hairDye, config.hairDyeColor, config.hairShine, true)
-        NativeBeautyBridge.packConfigScalars(config, scalars)
-        NativeBeautyBridge.nativeSetConfig(
-            handle = h,
-            enabled = config.enabled,
-            skinOnly = config.skinOnly,
-            compareOriginal = config.compareOriginal,
-            scalars = scalars,
-            filter = config.filter,
-            lutUrl = config.lutUrl,
-            lipstickColor = config.lipstickColor,
-            lipstickFinish = config.lipstickFinish,
-            blushStyle = config.blushStyle,
-            blushColor = config.blushColor,
-            eyebrowStyle = config.eyebrowStyle,
-            eyebrowColor = config.eyebrowColor,
-            eyeshadowColor = config.eyeshadowColor,
-            contactLensStyle = config.contactLensStyle,
-        )
+        synchronized(lifecycleLock) {
+            val h = handle
+            if (h == 0L) return
+            NativeBeautyBridge.nativeSetProOptions(h, config.relightStyle, config.performanceTier)
+            NativeBeautyBridge.nativeSetHairStyle(h, config.hairDye, config.hairDyeColor, config.hairShine, true)
+            NativeBeautyBridge.packConfigScalars(config, scalars)
+            NativeBeautyBridge.nativeSetConfig(
+                handle = h,
+                enabled = config.enabled,
+                skinOnly = config.skinOnly,
+                compareOriginal = config.compareOriginal,
+                scalars = scalars,
+                filter = config.filter,
+                lutUrl = config.lutUrl,
+                lipstickColor = config.lipstickColor,
+                lipstickFinish = config.lipstickFinish,
+                blushStyle = config.blushStyle,
+                blushColor = config.blushColor,
+                eyebrowStyle = config.eyebrowStyle,
+                eyebrowColor = config.eyebrowColor,
+                eyeshadowColor = config.eyeshadowColor,
+                contactLensStyle = config.contactLensStyle,
+            )
+        }
     }
 
     fun setVirtualBackgroundTexture(
@@ -347,9 +360,9 @@ internal class LiveBeautyCppEngine(
         stMatrix16: FloatArray?,
         width: Int,
         height: Int,
-    ): Int {
+    ): Int = synchronized(lifecycleLock) {
         val h = handle
-        if (h == 0L || texId == 0 || width <= 0 || height <= 0) return if (isOes) 0 else texId
+        if (h == 0L || texId == 0 || width <= 0 || height <= 0) return@synchronized if (isOes) 0 else texId
 
         val nowMs = clockMs()
         val frameTsMs = nextMonotonicTs(nowMs)
@@ -380,7 +393,7 @@ internal class LiveBeautyCppEngine(
         // (face, body, aux, segmentation, hair, low-light) runs identically on processOes().
         val input2dTex = if (isOes) {
             val converted = NativeBeautyBridge.nativeConvertOesTo2D(h, texId, stMatrix16, width, height)
-            if (converted == 0) return 0
+            if (converted == 0) return@synchronized 0
             converted
         } else {
             texId
@@ -419,7 +432,7 @@ internal class LiveBeautyCppEngine(
         glDisable(GL_BLEND)
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D, 0)
-        return if (outTex != 0) outTex else if (isOes) input2dTex else texId
+        if (outTex != 0) outTex else if (isOes) input2dTex else texId
     }
 
     private data class ExtensionSnapshot(
@@ -616,14 +629,15 @@ internal class LiveBeautyCppEngine(
         }
         invalidateBoundAssets()
 
-        val h = synchronized(lifecycleLock) {
-            val prev = handle
+        // v3.9.13 (#3): Hold lifecycleLock across nativeReleaseGpu/nativeDestroy so concurrent
+        // configure()/processInternal() calls can never dereference a destroyed native handle.
+        synchronized(lifecycleLock) {
+            val h = handle
             handle = 0L
-            prev
-        }
-        if (h != 0L) {
-            try { NativeBeautyBridge.nativeReleaseGpu(h, contextAlive) } catch (_: Exception) {}
-            try { NativeBeautyBridge.nativeDestroy(h, contextAlive) } catch (_: Exception) {}
+            if (h != 0L) {
+                try { NativeBeautyBridge.nativeReleaseGpu(h, contextAlive) } catch (_: Exception) {}
+                try { NativeBeautyBridge.nativeDestroy(h, contextAlive) } catch (_: Exception) {}
+            }
         }
     }
 
@@ -661,6 +675,10 @@ internal class LiveBeautyCppEngine(
         val pose = res.poseXyv
         if (pose != null && res.pointCount >= 33) {
             NativeBeautyBridge.nativeSubmitBodyPose(h, res.sampleTsMs, pose, res.pointCount, res.width, res.height)
+        } else {
+            // v3.9.13 (#16): Notify C++ core immediately on body miss so body warp fades out
+            // promptly when the subject leaves frame instead of freezing for 250ms.
+            NativeBeautyBridge.nativeSubmitBodyMiss(h, res.sampleTsMs)
         }
     }
 

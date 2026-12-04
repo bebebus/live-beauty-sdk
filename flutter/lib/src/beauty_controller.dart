@@ -140,8 +140,11 @@ class LiveBeautyController {
     double strength = 1.0,
   }) async {
     _ensureNotDisposed();
-    if (strength < 0.0 || strength > 1.0) {
-      throw RangeError('strength must be in [0.0, 1.0], got $strength');
+    if (!strength.isFinite || strength < 0.0 || strength > 1.0) {
+      throw RangeError('strength must be a finite value in [0.0, 1.0], got $strength');
+    }
+    if (!aspect.isFinite || aspect < 0.0) {
+      throw RangeError('aspect must be a finite value >= 0.0, got $aspect');
     }
     await _methodChannel.invokeMethod<void>(
       'setVirtualBackgroundTexture',

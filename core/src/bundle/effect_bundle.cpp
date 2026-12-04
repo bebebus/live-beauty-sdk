@@ -28,6 +28,9 @@ struct JsonValue {
 
 class MiniJsonReader {
 public:
+    static constexpr size_t kMaxBundleJsonBytes = 256u * 1024u;
+    static constexpr size_t kMaxJsonNodes = 4096u;
+
     explicit MiniJsonReader(const std::string& s) : s_(s) {}
 
     bool parseRoot(JsonValue& out, std::string& err) {
@@ -44,6 +47,7 @@ public:
 private:
     const std::string& s_;
     size_t pos_ = 0;
+    size_t nodeCount_ = 0;
 
     void skipWs() {
         while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) ++pos_;
@@ -219,6 +223,10 @@ private:
     bool parseValue(JsonValue& out, std::string& err, int depth) {
         if (depth > 24) {
             err = "JSON nesting too deep";
+            return false;
+        }
+        if (++nodeCount_ > kMaxJsonNodes) {
+            err = "JSON exceeds maximum node count";
             return false;
         }
         skipWs();
@@ -417,9 +425,63 @@ float EffectBundleParser::evaluateTriggerGain(
     }
 }
 
+bool hasControlOrNul(const std::string& s) {
+    for (unsigned char ch : s) {
+        if (ch < 0x20u || ch == 0x7Fu) return true;
+    }
+    return false;
+}
+
+bool hasPathTraversal(const std::string& s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t j = i;
+        while (j < s.size() && s[j] != '/' && s[j] != '\\') ++j;
+        if (j - i == 2 && s[i] == '.' && s[i + 1] == '.') return true;
+        i = (j < s.size()) ? (j + 1) : j;
+    }
+    return false;
+}
+
+bool isSafeLutUrl(const std::string& url) {
+    if (url.empty()) return true;
+    if (url.size() > 2048u || hasControlOrNul(url)) return false;
+    if (url.rfind("https://", 0) == 0) {
+        return url.size() > 8u && url.find("..") == std::string::npos;
+    }
+    if (url.rfind("asset://luts/", 0) == 0) {
+        const std::string tail = url.substr(13);
+        return !tail.empty() && !hasPathTraversal(tail) && tail.find('\\') == std::string::npos;
+    }
+    return false;
+}
+
+bool isSafeAssetPath(const std::string& path) {
+    if (path.empty()) return true;
+    if (path.size() > 512u || hasControlOrNul(path)) return false;
+    if (path[0] == '/' || path[0] == '\\') return false;
+    if (path.find("://") != std::string::npos || path.find('\\') != std::string::npos) return false;
+    return !hasPathTraversal(path);
+}
+
+int parseStrictSchemaVersionString(const std::string& s) {
+    if (s.empty() || s.size() > 8u) return 0;
+    int val = 0;
+    for (char ch : s) {
+        if (ch < '0' || ch > '9') return 0;
+        val = val * 10 + (ch - '0');
+        if (val > 100) return 0;
+    }
+    return val;
+}
+
 bool EffectBundleParser::parseJson(
     const std::string& jsonText, EffectBundleManifest& out, std::string* outError) {
     out = EffectBundleManifest{};
+    if (jsonText.size() > MiniJsonReader::kMaxBundleJsonBytes) {
+        if (outError) *outError = ".lbfx JSON exceeds maximum allowed size";
+        return false;
+    }
     JsonValue root;
     std::string err;
     MiniJsonReader reader(jsonText);
@@ -430,9 +492,16 @@ bool EffectBundleParser::parseJson(
 
     if (const auto* sv = root.find("schemaVersion")) {
         if (sv->kind == JsonValue::Kind::kNumber) {
-            out.schemaVersion = static_cast<int>(sv->numVal);
+            if (!std::isfinite(sv->numVal) || sv->numVal < 1.0 || sv->numVal > 2.0 ||
+                std::floor(sv->numVal) != sv->numVal) {
+                out.schemaVersion = 0;
+            } else {
+                out.schemaVersion = static_cast<int>(sv->numVal);
+            }
         } else if (sv->kind == JsonValue::Kind::kString) {
-            out.schemaVersion = std::max(1, std::atoi(sv->strVal.c_str()));
+            out.schemaVersion = parseStrictSchemaVersionString(sv->strVal);
+        } else {
+            out.schemaVersion = 0;
         }
     }
     if (out.schemaVersion < 1 || out.schemaVersion > 2) {
@@ -548,7 +617,14 @@ bool EffectBundleParser::parseJson(
             c.frameDelayFrames = static_cast<int>(optFloat(*b, "frameDelayFrames", static_cast<float>(c.frameDelayFrames), 0.0f, 4.0f));
         }
 
-        if (b->find("lutUrl")) c.lutUrl = optStr(*b, "lutUrl");
+        if (b->find("lutUrl")) {
+            const std::string rawLut = optStr(*b, "lutUrl");
+            if (!isSafeLutUrl(rawLut)) {
+                if (outError) *outError = "invalid .lbfx beauty.lutUrl";
+                return false;
+            }
+            c.lutUrl = rawLut;
+        }
         c.lutIntensity = optFloat(*b, "lutIntensity", c.lutIntensity, 0.0f, 1.0f);
         out.beauty = c;
     }
@@ -598,6 +674,10 @@ bool EffectBundleParser::parseJson(
             usedMask |= (1u << spec.slot);
             ++parsedCount;
             spec.assetPath = optStr(item, "assetPath");
+            if (!isSafeAssetPath(spec.assetPath)) {
+                if (outError) *outError = "invalid .lbfx assetPath";
+                return false;
+            }
             spec.trigger = parseTriggerRule(optStr(item, "trigger", "always"));
             spec.layer.enabled = optBool(item, "enabled", true);
             spec.layer.anchor = parseStickerAnchor(optStr(item, "anchor", "forehead_crown"));
@@ -633,6 +713,10 @@ bool EffectBundleParser::parseJson(
             usedMask |= (1u << spec.slot);
             ++parsedCount;
             spec.assetPath = optStr(item, "assetPath");
+            if (!isSafeAssetPath(spec.assetPath)) {
+                if (outError) *outError = "invalid .lbfx assetPath";
+                return false;
+            }
             spec.trigger = parseTriggerRule(optStr(item, "trigger", "always"));
             spec.layer.enabled = optBool(item, "enabled", true);
             spec.layer.anchor = parseAr3dAnchor(optStr(item, "anchor", "head_crown"));

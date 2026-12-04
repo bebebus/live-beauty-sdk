@@ -187,6 +187,11 @@ void SpringPendulum::update(
         offsetY_ = 0.0f;
         return;
     }
+    // v3.9.13 (#57): Same-timestamp re-entry (e.g. dual preview/encode pass on the same frame)
+    // must keep current pendulum state instead of clamping dt=1ms and injecting a -25.0 spike.
+    if (nowMs == lastMs_) {
+        return;
+    }
 
     const float dt = detail::clampf(static_cast<float>(nowMs - lastMs_) * 0.001f, 0.001f, 0.05f);
     lastMs_ = nowMs;

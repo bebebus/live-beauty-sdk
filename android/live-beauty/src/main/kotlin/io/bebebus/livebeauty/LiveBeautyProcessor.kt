@@ -23,6 +23,7 @@ class LiveBeautyProcessor(
 
     private val extLock = Any()
     @Volatile private var activeCppEngine: LiveBeautyCppEngine? = null
+    @Volatile private var lastOesSyncedConfig: VideoEffectsConfig? = null
 
     private var cachedVbgSet = false
     private var cachedVbgTex = 0
@@ -214,7 +215,17 @@ class LiveBeautyProcessor(
         width: Int,
         height: Int,
         timestampNs: Long,
-    ): Int = activeCppEngine?.processOes(oesTexture, stMatrix16, width, height, timestampNs) ?: 0
+    ): Int {
+        val engine = activeCppEngine ?: return 0
+        // v3.9.13 (#1): Sync filter.config into C++ engine on the direct OES path (processOes skips
+        // VideoEffectsFilter.drawEngine where engineSync.sync normally runs).
+        val desired = filter.config
+        if (desired != lastOesSyncedConfig) {
+            engine.configure(desired)
+            lastOesSyncedConfig = desired
+        }
+        return engine.processOes(oesTexture, stMatrix16, width, height, timestampNs)
+    }
 
     /** 切换前后置摄像头或重开预览时重置人脸/人像/美发跟踪代际。 */
     override fun resetTracking() {
@@ -222,7 +233,13 @@ class LiveBeautyProcessor(
     }
 
     override fun onGlCreated(context: Context) {
+        lastOesSyncedConfig = null
         filter.initGlFilter(context.applicationContext ?: context)
+        activeCppEngine?.let { engine ->
+            val desired = filter.config
+            engine.configure(desired)
+            lastOesSyncedConfig = desired
+        }
     }
 
     override fun configure(config: VideoEffectsConfig) {
@@ -234,13 +251,17 @@ class LiveBeautyProcessor(
     }
 
     override fun onGlReleased(contextAlive: Boolean) {
+        val prevEngine = synchronized(extLock) {
+            activeCppEngine.also { activeCppEngine = null }
+        }
+        lastOesSyncedConfig = null
         filter.release()
         if (contextAlive) {
             filter.releaseRenderTarget()
         }
-        synchronized(extLock) {
-            activeCppEngine = null
-        }
+        // v3.9.13 (#2): Ensure C++ engine + 5 workers are always released even when contextAlive=false
+        // or release() is invoked off the GL thread (onGlReleased is idempotent once handle == 0L).
+        prevEngine?.let { try { it.onGlReleased(contextAlive) } catch (_: Exception) {} }
     }
 }
 

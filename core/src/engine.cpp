@@ -159,6 +159,15 @@ void LiveBeautyEngine::releaseGpuResources() {
     }
     autoResidualStrength_ = 0.0f;
     autoResidualIsExternal_ = false;
+    {
+        // v3.9.13 (#15): Clear staged residual flags on GPU resource release so EGL context
+        // recreation does not leave both external and built-in CPU residuals permanently stuck.
+        std::lock_guard<std::mutex> lock(auxMutex_);
+        stagedResidualActive_ = false;
+        stagedResidualIsExternal_ = false;
+        stagedResidualStrength_ = 0.0f;
+        stagedResidualDirty_ = false;
+    }
     pipeline_.releaseGpuResources();
 }
 
@@ -1307,7 +1316,14 @@ rhi::TextureId LiveBeautyEngine::processFrame(
             }
         }
         if (wantMakeupOcc) {
-            const float maskOccShown = std::max(priOccShown, secOccShown);
+            // v3.9.13 (#14): In dual-face mode the shared full-frame occlusion mask runs without
+            // per-face affine compensation (hasOccAffine=false). Require BOTH faces to be steady
+            // (min instead of max) so a stationary partner cannot force an uncompensated stale
+            // occlusion cutout onto a fast-moving face's makeup.
+            const bool dualOcc = hasMesh && hasSecMesh && effectiveMaxFaces >= 2;
+            const float maskOccShown = dualOcc
+                ? std::min(priOccShown, secOccShown)
+                : (hasMesh ? priOccShown : secOccShown);
             in.occlusionShown = maskOccShown;
             in.occlusionMaskTex = (maskOccShown > 1e-4f) ? autoOccTex_ : rhi::kInvalidTexture;
         }

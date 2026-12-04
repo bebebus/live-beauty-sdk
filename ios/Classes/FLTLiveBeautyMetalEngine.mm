@@ -162,7 +162,11 @@ livebeauty::math::BlendshapeInput distillBlendshapesFromLandmarks(const float* m
 
 float dictFloat(NSDictionary* d, NSString* key, float fallback) {
     id val = d[key];
-    if ([val isKindOfClass:[NSNumber class]]) return [(NSNumber*)val floatValue];
+    if ([val isKindOfClass:[NSNumber class]] &&
+        CFGetTypeID((__bridge CFTypeRef)val) != CFBooleanGetTypeID()) {
+        const float v = [(NSNumber*)val floatValue];
+        return std::isfinite(v) ? v : fallback;
+    }
     return fallback;
 }
 
@@ -264,8 +268,8 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
     c.colorTint = dictFloat(d, @"colorTint", 0.0f);
     c.autoWhiteBalance = dictFloat(d, @"autoWhiteBalance", 0.0f);
     c.preferHalfFloat = dictBool(d, @"preferHalfFloat", true);
-    c.maxFaces = static_cast<int>(dictFloat(d, @"maxFaces", 1.0f));
-    c.frameDelayFrames = static_cast<int>(dictFloat(d, @"frameDelayFrames", 0.0f));
+    c.maxFaces = static_cast<int>(livebeauty::detail::clampf(dictFloat(d, @"maxFaces", 1.0f), 1.0f, 2.0f));
+    c.frameDelayFrames = static_cast<int>(livebeauty::detail::clampf(dictFloat(d, @"frameDelayFrames", 0.0f), 0.0f, 4.0f));
     return c;
 }
 
@@ -763,7 +767,9 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
                          frameTimestampMs:(int64_t)frameTsMs
                                     nowMs:(int64_t)nowMs {
     if (!self.isReady || !inputTexture || _inBackground.load(std::memory_order_acquire)) return inputTexture;
-    CVPixelBufferRef maskPb = [_visionTracker copyFreshPersonMaskBufferAtMs:nowMs maxAgeMs:800 outSampleTsMs:nullptr];
+    // v3.9.13 (#4): Compare mask sampleTimestamp against frameTsMs (same media clock domain),
+    // not wall/monotonic nowMs.
+    CVPixelBufferRef maskPb = [_visionTracker copyFreshPersonMaskBufferAtMs:frameTsMs maxAgeMs:800 outSampleTsMs:nullptr];
     CVMetalTextureRef maskCvTex = nullptr;
     id<MTLTexture> autoMaskTex = nil;
     float luma = 0.30f;
@@ -934,7 +940,9 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
     CVPixelBufferRef outPb = [self dequeueOutputPixelBufferWithWidth:w height:h format:outFmt];
     if (!outPb) return nullptr;
 
-    CVPixelBufferRef maskPb = [_visionTracker copyFreshPersonMaskBufferAtMs:nowMs maxAgeMs:800 outSampleTsMs:nullptr];
+    // v3.9.13 (#4): Compare mask sampleTimestamp against frameTsMs (same media clock domain),
+    // not wall/monotonic nowMs.
+    CVPixelBufferRef maskPb = [_visionTracker copyFreshPersonMaskBufferAtMs:frameTsMs maxAgeMs:800 outSampleTsMs:nullptr];
     NSDictionary* dstTexAttrs = @{
         (NSString*)kCVMetalTextureUsage : @(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead),
     };

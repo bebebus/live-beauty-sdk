@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.9.13] - 2026-12-04
+
+### Fixed
+- **C++ Core, RHI & Effect Bundle (`LiveBeautyEngine`, `GlesDevice`, `WebGl2Device`, `EffectBundleParser`, `SpringPendulum`)**:
+  - Switched dual-face shared occlusion gating to `std::min(priOccShown, secOccShown)` when both faces are present so a stationary face cannot apply an uncompensated stale occlusion cutout onto a fast-moving face (`#14`).
+  - Cleared staged residual active/external/dirty flags under `auxMutex_` in `releaseGpuResources()` so EGL context recreation never permanently locks out both external neural and built-in CPU residuals (`#15`).
+  - Saved and restored full host GL state in `GlesDevice::convertOesTo2D` (and `createRenderTarget`/`createTexture2D`/`updateTexture2D`), guarded `oesRt_` allocation failure before `beginPass`, verified non-FP16 FBO completeness, and matched existing internal textures in `wrapExternalTexture` to eliminate `textures_` leaks (`#13`).
+  - Saved/restored `GL_ACTIVE_TEXTURE`/`GL_TEXTURE_BINDING_2D`/`GL_FRAMEBUFFER_BINDING` and validated FBO completeness in `WebGl2Device` (`#13`).
+  - Hardened `EffectBundleParser::parseJson` with max input byte & node caps, strict integer/string `schemaVersion` validation without float-to-int UB, and `lutUrl`/`assetPath` scheme & traversal checks (`#17`).
+  - Guarded `SpringPendulum::update` against duplicate-timestamp re-entry spikes (`#57`).
+- **Standalone Android, iOS & Flutter Bridges**:
+  - Synced `filter.config` into `LiveBeautyCppEngine` on `LiveBeautyProcessor.processOes()` and `onGlCreated()` (`#1`), ensured `VideoEffectsFilter.release()` & `LiveBeautyProcessor.onGlReleased(false)` always release the C++ engine and worker threads (`#2`), held `lifecycleLock` across `configure()`/`processInternal()`/`nativeDestroy()` and cleaned up prior handles on repeated `onGlCreated()` (`#3`), forwarded `nativeSubmitBodyMiss()` (`#16`), and marked `occlusionMaskTex` `@Volatile` (`#59`).
+  - Fixed iOS `FLTLiveBeautyMetalEngine` clock-domain mismatch by passing `frameTsMs` (not `nowMs`) to `copyFreshPersonMaskBufferAtMs:` (`#4`) and guarded `dictFloat`/`maxFaces`/`frameDelayFrames` against non-finite and boolean values (`#58`).
+  - Added CMake/JNI `externalNativeBuild` to `flutter/android/build.gradle` (`#5`), delegated `flutter/ios/live_beauty_sdk.podspec` to `LiveBeautySDK` (`#12`), wired `LiveBeautySdkPlugin.m` to `FLTLiveBeautyMetalEngine` with strict validation & clean `dispose` reset (`#12`), and aligned Dart `NaN`/finite checks and `frameDelayFrames` `0..4` bounds (`#59`).
+
 ## [3.9.12] - 2026-12-04
 
 ### Fixed

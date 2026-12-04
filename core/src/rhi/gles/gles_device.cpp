@@ -147,8 +147,11 @@ void GlesDevice::releaseAll(bool contextAlive) {
 
 TextureId GlesDevice::wrapExternalTexture(uint32_t glTexId) {
     if (glTexId == 0) return kInvalidTexture;
+    // v3.9.13 (#13): Match any tracked texture (internal or external) by glTexId so passing an
+    // internal texture (e.g. convertOesTo2D's oesRt_ texture) back via JNI never duplicates an
+    // external wrapper entry that leaks when the render target is resized/destroyed.
     for (const auto& [id, rec] : textures_) {
-        if (rec.external && rec.glTex == glTexId) return id;
+        if (rec.glTex == glTexId) return id;
     }
     const TextureId id = nextId_++;
     textures_[id] = TexRecord{glTexId, true};
@@ -205,6 +208,10 @@ void main() {
     if (oesRt_ == kInvalidRenderTarget || oesW_ != width || oesH_ != height) {
         if (oesRt_ != kInvalidRenderTarget) destroyRenderTarget(oesRt_);
         oesRt_ = createRenderTarget(width, height, TextureFormat::kRgba8);
+        if (oesRt_ == kInvalidRenderTarget) {
+            oesW_ = oesH_ = 0;
+            return kInvalidTexture;
+        }
         oesW_ = width;
         oesH_ = height;
     }
@@ -216,38 +223,95 @@ void main() {
     };
     const float* mat = stMatrix16 ? stMatrix16 : kIdentity16;
     ensureExtensionsProbed();
-    ScopedDefaultVao vaoGuard(fnBindVertexArray_);
-    ensureQuadVbo();
-    beginPass(oesRt_, width, height, false, {});
-    glDisable(GL_BLEND);
-    glDisable(GL_CULL_FACE);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glUseProgram(oesProgram_);
+
+    // v3.9.13 (#13): Snapshot and restore host GL state around OES->2D conversion so shared EGL
+    // hosts (CameraX / RTC / custom renderers) do not suffer state corruption.
+    GLint prevFbo = 0;
+    GLint prevViewport[4] = {0, 0, 0, 0};
+    GLint prevProgram = 0;
+    GLint prevActiveTex = GL_TEXTURE0;
+    GLint prevTex2d0 = 0;
+    GLint prevTexOes0 = 0;
+    GLint prevArrayBuf = 0;
+    GLint prevElemBuf = 0;
+    GLint prevFrontFace = GL_CCW;
+    GLboolean prevColorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+    constexpr GLenum kGlTextureBindingExternalOes = 0x8D67;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glGetIntegerv(GL_VIEWPORT, prevViewport);
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevArrayBuf);
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prevElemBuf);
+    glGetIntegerv(GL_FRONT_FACE, &prevFrontFace);
+    glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
+    const GLboolean prevBlend = glIsEnabled(GL_BLEND);
+    const GLboolean prevCull = glIsEnabled(GL_CULL_FACE);
+    const GLboolean prevDepth = glIsEnabled(GL_DEPTH_TEST);
+    const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTexId);
-    if (oesUniTex_ >= 0) glUniform1i(oesUniTex_, 0);
-    if (oesUniMat_ >= 0) glUniformMatrix4fv(oesUniMat_, 1, GL_FALSE, mat);
-    glBindBuffer(GL_ARRAY_BUFFER, quadVbo_);
-    if (oesAttrPos_ >= 0) {
-        glEnableVertexAttribArray(oesAttrPos_);
-        glVertexAttribPointer(oesAttrPos_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<const void*>(0));
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2d0);
+    glGetIntegerv(kGlTextureBindingExternalOes, &prevTexOes0);
+
+    {
+        ScopedDefaultVao vaoGuard(fnBindVertexArray_);
+        ensureQuadVbo();
+        beginPass(oesRt_, width, height, false, {});
+        glDisable(GL_BLEND);
+        glDisable(GL_CULL_FACE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glUseProgram(oesProgram_);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTexId);
+        if (oesUniTex_ >= 0) glUniform1i(oesUniTex_, 0);
+        if (oesUniMat_ >= 0) glUniformMatrix4fv(oesUniMat_, 1, GL_FALSE, mat);
+        glBindBuffer(GL_ARRAY_BUFFER, quadVbo_);
+        if (oesAttrPos_ >= 0) {
+            glEnableVertexAttribArray(oesAttrPos_);
+            glVertexAttribPointer(oesAttrPos_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<const void*>(0));
+        }
+        if (oesAttrUv_ >= 0) {
+            glEnableVertexAttribArray(oesAttrUv_);
+            glVertexAttribPointer(oesAttrUv_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                                  reinterpret_cast<const void*>(2 * sizeof(float)));
+        }
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (oesAttrPos_ >= 0) glDisableVertexAttribArray(oesAttrPos_);
+        if (oesAttrUv_ >= 0) glDisableVertexAttribArray(oesAttrUv_);
     }
-    if (oesAttrUv_ >= 0) {
-        glEnableVertexAttribArray(oesAttrUv_);
-        glVertexAttribPointer(oesAttrUv_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
-                              reinterpret_cast<const void*>(2 * sizeof(float)));
-    }
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    if (oesAttrPos_ >= 0) glDisableVertexAttribArray(oesAttrPos_);
-    if (oesAttrUv_ >= 0) glDisableVertexAttribArray(oesAttrUv_);
-    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
-    restoreSharedState();
-    endPass();
+
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+    glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+    glUseProgram(static_cast<GLuint>(prevProgram));
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, static_cast<GLuint>(prevTexOes0));
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2d0));
+    glActiveTexture(static_cast<GLenum>(prevActiveTex));
+    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevArrayBuf));
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLuint>(prevElemBuf));
+    glFrontFace(static_cast<GLenum>(prevFrontFace));
+    glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+    if (prevBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+    if (prevDepth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    if (prevScissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
     return textureOf(oesRt_);
 }
 
 RenderTargetId GlesDevice::createRenderTarget(int width, int height, TextureFormat format) {
     if (width <= 0 || height <= 0) return kInvalidRenderTarget;
+    GLint prevActiveTex = GL_TEXTURE0;
+    GLint prevTex2d = 0;
+    GLint prevFbo = 0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2d);
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    auto restoreBindings = [&]() {
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2d));
+        glActiveTexture(static_cast<GLenum>(prevActiveTex));
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+    };
     if (format == TextureFormat::kRgba16f) {
         while (glGetError() != GL_NO_ERROR) {}
         GLuint glTex = 0;
@@ -295,11 +359,16 @@ RenderTargetId GlesDevice::createRenderTarget(int width, int height, TextureForm
             while (glGetError() != GL_NO_ERROR) {}
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, glTex, 0);
+            ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
             halfFloatMode_ = 3;
         }
 
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        restoreBindings();
+        if (!ok || glTex == 0 || fbo == 0) {
+            if (fbo) glDeleteFramebuffers(1, &fbo);
+            if (glTex) glDeleteTextures(1, &glTex);
+            return kInvalidRenderTarget;
+        }
         const TextureId texId = nextId_++;
         textures_[texId] = TexRecord{glTex, false};
         const RenderTargetId rtId = nextId_++;
@@ -308,12 +377,21 @@ RenderTargetId GlesDevice::createRenderTarget(int width, int height, TextureForm
     }
 
     const TextureId texId = createTexture2D(width, height, format, nullptr);
-    if (texId == kInvalidTexture) return kInvalidRenderTarget;
+    if (texId == kInvalidTexture) {
+        restoreBindings();
+        return kInvalidRenderTarget;
+    }
     GLuint fbo = 0;
     glGenFramebuffers(1, &fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, unwrapGlTexture(texId), 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    const bool complete = (fbo != 0) && (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    restoreBindings();
+    if (!complete) {
+        if (fbo) glDeleteFramebuffers(1, &fbo);
+        destroyTexture(texId);
+        return kInvalidRenderTarget;
+    }
     const RenderTargetId rtId = nextId_++;
     rts_[rtId] = RtRecord{fbo, texId, width, height, false};
     return rtId;
@@ -336,6 +414,11 @@ TextureId GlesDevice::textureOf(RenderTargetId rt) const {
 
 TextureId GlesDevice::createTexture2D(int width, int height, TextureFormat format, const uint8_t* pixels) {
     if (width <= 0 || height <= 0) return kInvalidTexture;
+    GLint prevActiveTex = GL_TEXTURE0;
+    GLint prevTex2d = 0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2d);
     GLuint glTex = 0;
     glGenTextures(1, &glTex);
     glBindTexture(GL_TEXTURE_2D, glTex);
@@ -355,7 +438,8 @@ TextureId GlesDevice::createTexture2D(int width, int height, TextureFormat forma
         glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(glFmt), width, height, 0, glFmt, GL_UNSIGNED_BYTE, pixels);
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlign);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2d));
+    glActiveTexture(static_cast<GLenum>(prevActiveTex));
     const TextureId id = nextId_++;
     textures_[id] = TexRecord{glTex, false};
     return id;
@@ -364,6 +448,11 @@ TextureId GlesDevice::createTexture2D(int width, int height, TextureFormat forma
 void GlesDevice::updateTexture2D(TextureId tex, int width, int height, TextureFormat format, const uint8_t* pixels) {
     const uint32_t glTex = unwrapGlTexture(tex);
     if (!glTex || !pixels || width <= 0 || height <= 0) return;
+    GLint prevActiveTex = GL_TEXTURE0;
+    GLint prevTex2d = 0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2d);
     glBindTexture(GL_TEXTURE_2D, glTex);
     GLint prevUnpackAlign = 4;
     glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpackAlign);
@@ -376,7 +465,8 @@ void GlesDevice::updateTexture2D(TextureId tex, int width, int height, TextureFo
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, glFmt, GL_UNSIGNED_BYTE, pixels);
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlign);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2d));
+    glActiveTexture(static_cast<GLenum>(prevActiveTex));
 }
 
 void GlesDevice::destroyTexture(TextureId tex) {

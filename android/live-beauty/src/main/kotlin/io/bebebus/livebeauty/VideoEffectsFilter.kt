@@ -1304,6 +1304,10 @@ class VideoEffectsFilter(
         bodyTracker?.close()
         segmenter?.close()
         hairSegmenter?.close()
+        // v3.9.13 (#2): Always tear down C++ engine and its worker threads even when EGL context
+        // is already gone or release() is called from a non-GL thread.
+        engine?.let { try { it.onGlReleased(false) } catch (_: Exception) {} }
+        engine = null; engineSync.reset(); engineStamps.reset()
     }
 
     /** 本帧取到的票交给各自的 worker（共享小图已读回暂存区）；提交失败的票作废并按各自的故障停用。 */

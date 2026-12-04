@@ -4352,6 +4352,152 @@ void testV3912AuditPipelineFixes() {
 #endif
 }
 
+void testV3913AuditPipelineFixes() {
+    // 1. #15: releaseGpuResources clears staged external residual flags so built-in CPU residual works again
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        BeautyConfig cfg;
+        cfg.enabled = true;
+        cfg.blemishRemove = 0.7f;
+        engine.setConfig(cfg);
+
+        std::array<float, FaceMeshFrame::kCoordCount> mpXy{};
+        makeMediaPipeFace(720.0f / 1280.0f, mpXy);
+        engine.submitFaceLandmarks(1000, mpXy.data(), 478, 720, 1280, 1000);
+
+        std::vector<float> extTensor(4 * 4 * 4, 0.05f);
+        CropRect roi{0.2f, 0.2f, 0.6f, 0.6f};
+        EXPECT_TRUE(engine.submitNeuralResidualTensor(extTensor.data(), 4, 4, 4, roi, 0.8f));
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        engine.processFrame(camTex, 720, 1280, 1000, 1000);
+
+        // Simulate EGL context loss -> releaseGpuResources()
+        engine.releaseGpuResources();
+        // Built-in CPU residual submission must NOT remain permanently blocked by stale stagedResidualIsExternal_
+        std::vector<uint8_t> auxRgba(64 * 64 * 4, 140);
+        for (int i = 0; i < 64 * 64; ++i) {
+            auxRgba[i * 4 + 0] = (i % 7 == 0) ? 180 : 165;
+            auxRgba[i * 4 + 1] = 120;
+            auxRgba[i * 4 + 2] = 95;
+            auxRgba[i * 4 + 3] = 255;
+        }
+        EXPECT_TRUE(engine.submitAuxRgbaSample(auxRgba.data(), 64, 64, 0.6f));
+        engine.processFrame(camTex, 720, 1280, 1033, 1033);
+        // Should execute cleanly without error
+        engine.releaseGpuResources();
+    }
+
+    // 2. #17: EffectBundleParser rejects invalid schemaVersion, unsafe lutUrl/assetPath, and oversized JSON
+    {
+        bundle::EffectBundleManifest m;
+        std::string err;
+        EXPECT_TRUE(!bundle::EffectBundleParser::parseJson(R"({"schemaVersion":"0"})", m, &err));
+        EXPECT_TRUE(!bundle::EffectBundleParser::parseJson(R"({"schemaVersion":"-5"})", m, &err));
+        EXPECT_TRUE(!bundle::EffectBundleParser::parseJson(R"({"schemaVersion":"invalid"})", m, &err));
+        EXPECT_TRUE(!bundle::EffectBundleParser::parseJson(R"({"schemaVersion":1e30})", m, &err));
+        EXPECT_TRUE(!bundle::EffectBundleParser::parseJson(R"({"schemaVersion":1.5})", m, &err));
+        EXPECT_TRUE(!bundle::EffectBundleParser::parseJson(
+            R"({"schemaVersion":1,"beauty":{"lutUrl":"file:///etc/passwd"}})", m, &err));
+        EXPECT_TRUE(!bundle::EffectBundleParser::parseJson(
+            R"({"schemaVersion":1,"stickers":[{"assetPath":"../../secret.png"}]})", m, &err));
+        EXPECT_TRUE(!bundle::EffectBundleParser::parseJson(
+            R"({"schemaVersion":1,"ar3d":[{"assetPath":"/abs/glasses.png"}]})", m, &err));
+        std::string huge(300 * 1024, ' ');
+        EXPECT_TRUE(!bundle::EffectBundleParser::parseJson(huge, m, &err));
+        // Valid string schemaVersion "2" + safe asset://luts/ & relative assetPath pass
+        EXPECT_TRUE(bundle::EffectBundleParser::parseJson(
+            R"({"schemaVersion":"2","beauty":{"lutUrl":"asset://luts/clear_white.png"},"stickers":[{"assetPath":"stickers/crown.png"}]})",
+            m, &err));
+        EXPECT_TRUE(m.schemaVersion == 2);
+        EXPECT_TRUE(m.beauty.lutUrl == "asset://luts/clear_white.png");
+    }
+
+    // 3. #57: SpringPendulum same-timestamp re-entry must NOT inject a full-scale acceleration spike
+    {
+        math::SpringPendulum sp;
+        sp.update(0.50f, 0.30f, 0.0f, 25.0f, 4.0f, 1000);
+        sp.update(0.55f, 0.30f, 0.05f, 25.0f, 4.0f, 1016);
+        const float angleBefore = sp.swayAngleRad();
+        const float offXBefore = sp.swayOffsetX();
+        sp.update(0.55f, 0.30f, 0.05f, 25.0f, 4.0f, 1016);  // duplicate timestamp
+        EXPECT_TRUE(std::fabs(sp.swayAngleRad() - angleBefore) < 1e-6f);
+        EXPECT_TRUE(std::fabs(sp.swayOffsetX() - offXBefore) < 1e-6f);
+    }
+
+    // 4. #13: WebGl2Device restores activeTexture & rejects incomplete FBO in createRenderTarget
+    {
+        static uint32_t sActiveTex = 0x84C2u;  // GL_TEXTURE2
+        static uint32_t sFboStatus = 0x8CD6u;  // GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+        static int sDeletedFbos = 0;
+        sActiveTex = 0x84C2u;
+        sFboStatus = 0x8CD6u;
+        sDeletedFbos = 0;
+        webgl::WebGl2DispatchTable tbl{};
+        tbl.genTextures = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = static_cast<uint32_t>(200 + i); };
+        tbl.deleteTextures = [](int, const uint32_t*) {};
+        tbl.bindTexture = [](uint32_t, uint32_t) {};
+        tbl.activeTexture = [](uint32_t unit) { sActiveTex = unit; };
+        tbl.texParameteri = [](uint32_t, uint32_t, int) {};
+        tbl.getIntegerv = [](uint32_t pname, int* out) {
+            if (!out) return;
+            if (pname == 0x84E0u) *out = static_cast<int>(sActiveTex);
+            else if (pname == 0x0CF5u) *out = 4;
+            else *out = 0;
+        };
+        tbl.pixelStorei = [](uint32_t, int) {};
+        tbl.texImage2D = [](uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*) {};
+        tbl.texSubImage2D = [](uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*) {};
+        tbl.genFramebuffers = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = 7u; };
+        tbl.deleteFramebuffers = [](int, const uint32_t*) { ++sDeletedFbos; };
+        tbl.bindFramebuffer = [](uint32_t, uint32_t) {};
+        tbl.framebufferTexture2D = [](uint32_t, uint32_t, uint32_t, uint32_t, int) {};
+        tbl.checkFramebufferStatus = [](uint32_t) -> uint32_t { return sFboStatus; };
+        tbl.genBuffers = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = 1u; };
+        tbl.deleteBuffers = [](int, const uint32_t*) {};
+        tbl.bindBuffer = [](uint32_t, uint32_t) {};
+        tbl.bufferData = [](uint32_t, ptrdiff_t, const void*, uint32_t) {};
+        tbl.createShader = [](uint32_t) -> uint32_t { return 1u; };
+        tbl.deleteShader = [](uint32_t) {};
+        tbl.shaderSource = [](uint32_t, int, const char* const*, const int*) {};
+        tbl.compileShader = [](uint32_t) {};
+        tbl.getShaderiv = [](uint32_t, uint32_t, int* out) { if (out) *out = 1; };
+        tbl.createProgram = []() -> uint32_t { return 1u; };
+        tbl.deleteProgram = [](uint32_t) {};
+        tbl.attachShader = [](uint32_t, uint32_t) {};
+        tbl.linkProgram = [](uint32_t) {};
+        tbl.getProgramiv = [](uint32_t, uint32_t, int* out) { if (out) *out = 1; };
+        tbl.useProgram = [](uint32_t) {};
+        tbl.getAttribLocation = [](uint32_t, const char*) -> int { return 0; };
+        tbl.getUniformLocation = [](uint32_t, const char*) -> int { return 0; };
+        tbl.enableVertexAttribArray = [](uint32_t) {};
+        tbl.disableVertexAttribArray = [](uint32_t) {};
+        tbl.vertexAttribPointer = [](uint32_t, int, uint32_t, uint8_t, int, const void*) {};
+        tbl.uniform1i = [](int, int) {};
+        tbl.uniform4f = [](int, float, float, float, float) {};
+        tbl.viewport = [](int, int, int, int) {};
+        tbl.enable = [](uint32_t) {};
+        tbl.disable = [](uint32_t) {};
+        tbl.blendFuncSeparate = [](uint32_t, uint32_t, uint32_t, uint32_t) {};
+        tbl.frontFace = [](uint32_t) {};
+        tbl.cullFace = [](uint32_t) {};
+        tbl.colorMask = [](uint8_t, uint8_t, uint8_t, uint8_t) {};
+        tbl.clearColor = [](float, float, float, float) {};
+        tbl.clear = [](uint32_t) {};
+        tbl.drawArrays = [](uint32_t, int, int) {};
+        tbl.drawElements = [](uint32_t, int, uint32_t, const void*) {};
+        tbl.getError = []() -> uint32_t { return 0u; };
+        tbl.enableExtension = [](const char*) -> bool { return false; };
+
+        webgl::WebGl2Device webglDev(tbl);
+        const RenderTargetId badRt = webglDev.createRenderTarget(16, 16, TextureFormat::kRgba8);
+        EXPECT_TRUE(badRt == kInvalidRenderTarget);
+        EXPECT_TRUE(sDeletedFbos == 1);
+        EXPECT_TRUE(sActiveTex == 0x84C2u);
+        webglDev.releaseAll(true);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4382,6 +4528,7 @@ int main() {
     testV3910Step2PipelineAndRhiFixes();
     testV3911AuditPipelineFixes();
     testV3912AuditPipelineFixes();
+    testV3913AuditPipelineFixes();
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty RHI & RenderPipeline tests passed!\n";
         return 0;

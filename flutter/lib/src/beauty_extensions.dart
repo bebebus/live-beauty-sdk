@@ -48,14 +48,17 @@ class LiveBeautySticker {
   final double textureAspect;
 
   void validate() {
-    if (scale < 0.1 || scale > 4.0) {
-      throw RangeError('scale must be in [0.1, 4.0], got $scale');
+    if (!scale.isFinite || scale < 0.1 || scale > 4.0) {
+      throw RangeError('scale must be finite and in [0.1, 4.0], got $scale');
     }
-    if (opacity < 0.0 || opacity > 1.0) {
-      throw RangeError('opacity must be in [0.0, 1.0], got $opacity');
+    if (!offsetX.isFinite || !offsetY.isFinite || !rotationRad.isFinite) {
+      throw RangeError('offsetX, offsetY, and rotationRad must be finite');
     }
-    if (textureAspect <= 0.05) {
-      throw RangeError('textureAspect must be > 0.05, got $textureAspect');
+    if (!opacity.isFinite || opacity < 0.0 || opacity > 1.0) {
+      throw RangeError('opacity must be finite and in [0.0, 1.0], got $opacity');
+    }
+    if (!textureAspect.isFinite || textureAspect <= 0.05) {
+      throw RangeError('textureAspect must be finite and > 0.05, got $textureAspect');
     }
   }
 
@@ -86,8 +89,8 @@ class LiveBeautyPipelineOptions {
     if (maxFaces < 1 || maxFaces > 2) {
       throw RangeError('maxFaces must be 1 or 2, got $maxFaces');
     }
-    if (frameDelayFrames < 0 || frameDelayFrames > 2) {
-      throw RangeError('frameDelayFrames must be in [0, 2], got $frameDelayFrames');
+    if (frameDelayFrames < 0 || frameDelayFrames > 4) {
+      throw RangeError('frameDelayFrames must be in [0, 4], got $frameDelayFrames');
     }
   }
 

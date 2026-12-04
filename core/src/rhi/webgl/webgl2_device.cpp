@@ -59,6 +59,9 @@ constexpr uint32_t kGlFramebuffer          = 0x8D40;
 constexpr uint32_t kGlColorAttachment0     = 0x8CE0;
 constexpr uint32_t kGlFramebufferComplete  = 0x8CD5;
 constexpr uint32_t kGlVertexArrayBinding   = 0x85B5;
+constexpr uint32_t kGlActiveTexture        = 0x84E0;
+constexpr uint32_t kGlTextureBinding2D     = 0x8069;
+constexpr uint32_t kGlFramebufferBinding   = 0x8CA6;
 
 class ScopedWebGlDefaultVao {
 public:
@@ -271,6 +274,24 @@ uint32_t WebGl2Device::linkProgram(const char* vSrc, const char* fSrc) {
 
 RenderTargetId WebGl2Device::createRenderTarget(int width, int height, TextureFormat format) {
     if (!isReady() || width <= 0 || height <= 0) return kInvalidRenderTarget;
+    int prevActiveTex = static_cast<int>(kGlTexture0);
+    int prevTex2d = 0;
+    int prevFbo = 0;
+    if (gl_.getIntegerv) {
+        gl_.getIntegerv(kGlActiveTexture, &prevActiveTex);
+        gl_.getIntegerv(kGlFramebufferBinding, &prevFbo);
+    }
+    if (gl_.activeTexture) gl_.activeTexture(kGlTexture0);
+    if (gl_.getIntegerv) gl_.getIntegerv(kGlTextureBinding2D, &prevTex2d);
+    auto restoreBindings = [&]() {
+        if (gl_.activeTexture) gl_.activeTexture(kGlTexture0);
+        gl_.bindTexture(kGlTexture2D, static_cast<uint32_t>(prevTex2d));
+        if (gl_.activeTexture && prevActiveTex >= static_cast<int>(kGlTexture0)) {
+            gl_.activeTexture(static_cast<uint32_t>(prevActiveTex));
+        }
+        gl_.bindFramebuffer(kGlFramebuffer, static_cast<uint32_t>(prevFbo));
+    };
+
     if (format == TextureFormat::kRgba16f && colorBufferFloatExt_) {
         while (gl_.getError && gl_.getError() != kGlNoError) {}
         uint32_t glTex = 0;
@@ -287,16 +308,23 @@ RenderTargetId WebGl2Device::createRenderTarget(int width, int height, TextureFo
         gl_.genFramebuffers(1, &fbo);
         gl_.bindFramebuffer(kGlFramebuffer, fbo);
         gl_.framebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, kGlTexture2D, glTex, 0);
-        const bool ok = (!gl_.getError || gl_.getError() == kGlNoError) &&
-                        gl_.checkFramebufferStatus(kGlFramebuffer) == kGlFramebufferComplete;
+        bool ok = (!gl_.getError || gl_.getError() == kGlNoError) &&
+                  (!gl_.checkFramebufferStatus ||
+                   gl_.checkFramebufferStatus(kGlFramebuffer) == kGlFramebufferComplete);
         if (!ok) {
             while (gl_.getError && gl_.getError() != kGlNoError) {}
             gl_.texImage2D(kGlTexture2D, 0, static_cast<int>(kGlRgba8), width, height, 0,
                            kGlRgba, kGlUnsignedByte, nullptr);
             gl_.framebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, kGlTexture2D, glTex, 0);
+            ok = !gl_.checkFramebufferStatus ||
+                 gl_.checkFramebufferStatus(kGlFramebuffer) == kGlFramebufferComplete;
         }
-        gl_.bindTexture(kGlTexture2D, 0);
-        gl_.bindFramebuffer(kGlFramebuffer, 0);
+        restoreBindings();
+        if (!ok || glTex == 0 || fbo == 0) {
+            if (fbo && gl_.deleteFramebuffers) gl_.deleteFramebuffers(1, &fbo);
+            if (glTex && gl_.deleteTextures) gl_.deleteTextures(1, &glTex);
+            return kInvalidRenderTarget;
+        }
         const TextureId texId = nextId_++;
         textures_[texId] = TexRecord{glTex, false};
         const RenderTargetId rtId = nextId_++;
@@ -306,12 +334,23 @@ RenderTargetId WebGl2Device::createRenderTarget(int width, int height, TextureFo
 
     const TextureFormat fallbackFmt = (format == TextureFormat::kRgba16f) ? TextureFormat::kRgba8 : format;
     const TextureId texId = createTexture2D(width, height, fallbackFmt, nullptr);
-    if (texId == kInvalidTexture) return kInvalidRenderTarget;
+    if (texId == kInvalidTexture) {
+        restoreBindings();
+        return kInvalidRenderTarget;
+    }
     uint32_t fbo = 0;
     gl_.genFramebuffers(1, &fbo);
     gl_.bindFramebuffer(kGlFramebuffer, fbo);
     gl_.framebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, kGlTexture2D, unwrapWebGlTexture(texId), 0);
-    gl_.bindFramebuffer(kGlFramebuffer, 0);
+    const bool complete = (fbo != 0) &&
+                          (!gl_.checkFramebufferStatus ||
+                           gl_.checkFramebufferStatus(kGlFramebuffer) == kGlFramebufferComplete);
+    restoreBindings();
+    if (!complete) {
+        if (fbo && gl_.deleteFramebuffers) gl_.deleteFramebuffers(1, &fbo);
+        destroyTexture(texId);
+        return kInvalidRenderTarget;
+    }
     const RenderTargetId rtId = nextId_++;
     rts_[rtId] = RtRecord{fbo, texId, width, height};
     return rtId;
@@ -332,6 +371,11 @@ TextureId WebGl2Device::textureOf(RenderTargetId rt) const {
 
 TextureId WebGl2Device::createTexture2D(int width, int height, TextureFormat format, const uint8_t* pixels) {
     if (!isReady() || width <= 0 || height <= 0) return kInvalidTexture;
+    int prevActiveTex = static_cast<int>(kGlTexture0);
+    int prevTex2d = 0;
+    if (gl_.getIntegerv) gl_.getIntegerv(kGlActiveTexture, &prevActiveTex);
+    if (gl_.activeTexture) gl_.activeTexture(kGlTexture0);
+    if (gl_.getIntegerv) gl_.getIntegerv(kGlTextureBinding2D, &prevTex2d);
     uint32_t glTex = 0;
     gl_.genTextures(1, &glTex);
     gl_.bindTexture(kGlTexture2D, glTex);
@@ -351,7 +395,10 @@ TextureId WebGl2Device::createTexture2D(int width, int height, TextureFormat for
     if (prevAlign != wantAlign) gl_.pixelStorei(kGlUnpackAlignment, wantAlign);
     gl_.texImage2D(kGlTexture2D, 0, internalFmt, width, height, 0, baseFmt, dataType, pixels);
     if (prevAlign != wantAlign) gl_.pixelStorei(kGlUnpackAlignment, prevAlign);
-    gl_.bindTexture(kGlTexture2D, 0);
+    gl_.bindTexture(kGlTexture2D, static_cast<uint32_t>(prevTex2d));
+    if (gl_.activeTexture && prevActiveTex >= static_cast<int>(kGlTexture0)) {
+        gl_.activeTexture(static_cast<uint32_t>(prevActiveTex));
+    }
     const TextureId id = nextId_++;
     textures_[id] = TexRecord{glTex, false};
     return id;
@@ -361,6 +408,11 @@ void WebGl2Device::updateTexture2D(TextureId tex, int width, int height, Texture
     if (!isReady() || width <= 0 || height <= 0) return;
     const uint32_t glTex = unwrapWebGlTexture(tex);
     if (!glTex || !pixels) return;
+    int prevActiveTex = static_cast<int>(kGlTexture0);
+    int prevTex2d = 0;
+    if (gl_.getIntegerv) gl_.getIntegerv(kGlActiveTexture, &prevActiveTex);
+    if (gl_.activeTexture) gl_.activeTexture(kGlTexture0);
+    if (gl_.getIntegerv) gl_.getIntegerv(kGlTextureBinding2D, &prevTex2d);
     gl_.bindTexture(kGlTexture2D, glTex);
     const uint32_t baseFmt = (format == TextureFormat::kR8) ? kGlRed : kGlRgba;
     const uint32_t dataType = (format == TextureFormat::kRgba16f) ? kGlHalfFloat : kGlUnsignedByte;
@@ -370,7 +422,10 @@ void WebGl2Device::updateTexture2D(TextureId tex, int width, int height, Texture
     if (prevAlign != wantAlign) gl_.pixelStorei(kGlUnpackAlignment, wantAlign);
     gl_.texSubImage2D(kGlTexture2D, 0, 0, 0, width, height, baseFmt, dataType, pixels);
     if (prevAlign != wantAlign) gl_.pixelStorei(kGlUnpackAlignment, prevAlign);
-    gl_.bindTexture(kGlTexture2D, 0);
+    gl_.bindTexture(kGlTexture2D, static_cast<uint32_t>(prevTex2d));
+    if (gl_.activeTexture && prevActiveTex >= static_cast<int>(kGlTexture0)) {
+        gl_.activeTexture(static_cast<uint32_t>(prevActiveTex));
+    }
 }
 
 void WebGl2Device::destroyTexture(TextureId tex) {
