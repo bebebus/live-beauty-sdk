@@ -360,6 +360,23 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeProcessFrameEx(
 }
 
 JNIEXPORT jint JNICALL
+Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeConvertOesTo2D(
+    JNIEnv* env, jclass, jlong ptr, jint oesGlTex, jfloatArray stMatrix16,
+    jint width, jint height) {
+    auto* handle = fromHandle(ptr);
+    if (!handle || oesGlTex == 0 || width <= 0 || height <= 0) return 0;
+    float mat[16];
+    const float* matPtr = nullptr;
+    if (stMatrix16 && env->GetArrayLength(stMatrix16) >= 16) {
+        env->GetFloatArrayRegion(stMatrix16, 0, 16, mat);
+        matPtr = mat;
+    }
+    const auto inTex = handle->device.convertOesTo2D(static_cast<uint32_t>(oesGlTex), width, height, matPtr);
+    if (inTex == livebeauty::rhi::kInvalidTexture) return 0;
+    return static_cast<jint>(handle->device.unwrapGlTexture(inTex));
+}
+
+JNIEXPORT jint JNICALL
 Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeProcessOesFrame(
     JNIEnv* env, jclass, jlong ptr, jint oesGlTex, jfloatArray stMatrix16,
     jint width, jint height, jlong frameTsMs, jlong nowMs,

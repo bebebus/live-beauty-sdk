@@ -801,9 +801,9 @@ void main() {
         float priPres = clamp(uU0.w - 8.0, 0.0, 1.0);
         float secPres = (uU5.z > 0.5) ? clamp(uU9.w, 0.0, 1.0) : 0.0;
         float dPri = (uU6.z > 0.001 && uU6.w > 0.001)
-            ? ellipseE(uv, uU6, vec2(uU4.w, uU5.w), max(uU0.z, 0.0001)) : 1e6;
+            ? ellipseE(uv, uU6, vec2(uU4.w, uU5.w), max(uU0.z, 0.0001)) : 100.0;
         float dSec = (uU5.z > 0.5 && uU8.z > 0.001 && uU8.w > 0.001)
-            ? ellipseE(uv, uU8, uU9.xy, max(uU0.z, 0.0001)) : 1e6;
+            ? ellipseE(uv, uU8, uU9.xy, max(uU0.z, 0.0001)) : 100.0;
         float localPres = (dSec < dPri) ? secPres : priPres;
         pres = localPres;
         faceM = sem.r;
@@ -1164,9 +1164,13 @@ void main() {
     float person = texture2D(uTex2, vec2(vTextureCoord.x, 1.0 - vTextureCoord.y)).r;
     vec4 blurSample = texture2D(uTex1, vTextureCoord);
     vec3 blurred = blurSample.a > 0.02 ? clamp(blurSample.rgb / blurSample.a, 0.0, 1.0) : color.rgb;
-    float rFace = sqrt(ellipseE(vTextureCoord, uU1, uU2.xy, max(uU2.z, 0.0001)));
-    float head = 1.0 - smoothstep(2.0, 2.8, rFace);
-    float faceCore = (1.0 - smoothstep(0.84, 1.08, rFace)) * clamp(uU2.w, 0.0, 1.0) * 0.98;
+    float head = 0.0;
+    float faceCore = 0.0;
+    if (uU2.w > 0.001) {
+        float rFace = sqrt(ellipseE(vTextureCoord, uU1, uU2.xy, max(uU2.z, 0.0001)));
+        head = 1.0 - smoothstep(2.0, 2.8, rFace);
+        faceCore = (1.0 - smoothstep(0.84, 1.08, rFace)) * clamp(uU2.w, 0.0, 1.0) * 0.98;
+    }
     if (uU4.z > 0.001) {
         float rFace2 = sqrt(ellipseE(vTextureCoord, uU3, uU4.xy, max(uU2.z, 0.0001)));
         head = max(head, 1.0 - smoothstep(2.0, 2.8, rFace2));
@@ -1258,7 +1262,8 @@ void main() {
 )";
 
 // Renders in top-down mask space matching personMaskTex so downstream BgPremask/BgMix/BgVirtualMix sample identically.
-// uU0=(a00, a01, a02, shown), uU1=(a10, a11, a12, 0), uU2=oval, uU3=(ax,ay,aspect,hasFace)
+// uU0=(a00, a01, a02, shown), uU1=(a10, a11, a12, 0), uU2=oval, uU3=(ax,ay,aspect,hasFace),
+// uU4=secOval, uU5=(secAx, secAy, hasSec, 0)
 constexpr const char* kBgHairMergeFrag = LB_GLSL_PREC R"(
 varying vec2 vTextureCoord;
 uniform sampler2D uTex0;
@@ -1267,6 +1272,8 @@ uniform vec4 uU0;
 uniform vec4 uU1;
 uniform vec4 uU2;
 uniform vec4 uU3;
+uniform vec4 uU4;
+uniform vec4 uU5;
 float ellipseE(vec2 p, vec4 o, vec2 a, float aspect) {
     vec2 d = vec2(p.x - o.x, (p.y - o.y) / aspect);
     float u = clamp(dot(d, a) / max(o.z, 0.0001), -4.0, 4.0);
@@ -1280,7 +1287,15 @@ void main() {
                     uU1.x * dispUv.x + uU1.y * dispUv.y + uU1.z);
     float inBounds = step(0.0, muv.x) * step(muv.x, 1.0) * step(0.0, muv.y) * step(muv.y, 1.0);
     float hair = texture2D(uTex1, vec2(muv.x, 1.0 - muv.y)).r * inBounds;
-    float head = uU3.w > 0.5 ? (1.0 - smoothstep(2.0, 2.8, sqrt(ellipseE(dispUv, uU2, uU3.xy, max(uU3.z, 0.0001))))) : 1.0;
+    bool hasPri = (uU3.w > 0.5);
+    bool hasSec = (uU5.z > 0.5);
+    float head = 1.0;
+    if (hasPri || hasSec) {
+        float asp = max(uU3.z, 0.0001);
+        head = 0.0;
+        if (hasPri) head = max(head, 1.0 - smoothstep(2.0, 2.8, sqrt(ellipseE(dispUv, uU2, uU3.xy, asp))));
+        if (hasSec) head = max(head, 1.0 - smoothstep(2.0, 2.8, sqrt(ellipseE(dispUv, uU4, uU5.xy, asp))));
+    }
     float merged = max(person, head * uU0.w * smoothstep(0.30, 0.65, hair));
     gl_FragColor = vec4(merged, merged, merged, 1.0);
 }

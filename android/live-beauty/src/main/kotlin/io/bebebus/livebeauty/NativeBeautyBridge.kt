@@ -164,6 +164,14 @@ object NativeBeautyBridge {
         lightLuma: Float,
         bitrateRatio: Float,
     ): Int
+    /** 将外部 OES 纹理转为 C++ 内部 GL_TEXTURE_2D，供 ML 采样器与后续渲染共用（免二次 OES 转换）。 */
+    @JvmStatic external fun nativeConvertOesTo2D(
+        handle: Long,
+        oesGlTex: Int,
+        stMatrix16: FloatArray?,
+        width: Int,
+        height: Int,
+    ): Int
     /** Android CameraX/Camera2/WebRTC SurfaceTexture GL_TEXTURE_EXTERNAL_OES 一步直入入口（内部自动 OES->2D）。 */
     @JvmStatic external fun nativeProcessOesFrame(
         handle: Long,

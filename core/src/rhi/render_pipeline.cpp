@@ -517,7 +517,7 @@ void RenderPipeline::renderSkinMask(
     bool frontFaceCw, int width, int height,
     float relightStrength, math::RelightStyle relightStyle, bool useRelight3d,
     float neckToneStrength, const float* bodyState7,
-    bool clearFirst, float polyWeight) {
+    bool clearFirst, float polyWeight, int faceSlot) {
     const float pw = detail::clampf(polyWeight, 0.0f, 1.0f);
     const float aspect = static_cast<float>(width) / static_cast<float>(height);
     const float axisNorm = std::hypot(axisX, axisY);
@@ -541,7 +541,7 @@ void RenderPipeline::renderSkinMask(
         const auto rawPose3d = math::FaceRelightSolver::estimateHeadPose(
             landmarks478x2, aspect, axisX, axisY, yawWeight);
         if (rawPose3d.valid) {
-            const auto pose3d = relightSolver_.smoothPose(rawPose3d, clearFirst ? 0 : 1);
+            const auto pose3d = relightSolver_.smoothPose(rawPose3d, faceSlot);
             relightSolver_.computeVertexRelight(
                 pose3d, relightStyle, relightStrength, relightBuf_.data(), frontFaceCw);
             computed3dRelight = true;
@@ -1307,6 +1307,8 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
             ub.push(in.hairAffine[4], in.hairAffine[5], in.hairAffine[6], 0.0f);
             ub.push(ovalCx, ovalCy, ovalRx, ovalRy);
             ub.push(ax, ay, aspect, in.hasFaceState ? 1.0f : 0.0f);
+            ub.push(secOvalCx, secOvalCy, secOvalRx, secOvalRy);
+            ub.push(secAx, secAy, hasSecOval ? 1.0f : 0.0f, 0.0f);
             device_.beginPass(rtBgHair_, bgW_, bgH_, LoadOp::kDontCare);
             device_.drawFullScreenQuad(ShaderId::kBgHairMerge, st, tb, ub);
             device_.endPass();
@@ -1484,7 +1486,7 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
             tb.bind(0, currentTex);
             tb.bind(1, blurredBgTex);
             tb.bind(2, effectiveMaskTex);
-            ub.push(bgBlur, 0.38f, 0.68f, in.hasFaceState ? 0.65f : 0.0f);
+            ub.push(bgBlur, 0.38f, 0.68f, (in.hasFaceState || hasSecOval) ? 0.65f : 0.0f);
             ub.push(ovalCx, ovalCy, ovalRx, ovalRy);
             ub.push(ax, ay, aspect, bgFacePresence);
             ub.push(secOvalCx, secOvalCy, secOvalRx, secOvalRy);
@@ -2063,7 +2065,8 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                        effRelight, config.relightStyle, in.tierCaps.enableRelight3d,
                        effNeckTone, in.hasBody ? in.bodyState7 : nullptr,
                        /*clearFirst=*/true,
-                       /*polyWeight=*/dualPolyMode ? primaryPolyPres : 1.0f);
+                       /*polyWeight=*/dualPolyMode ? primaryPolyPres : 1.0f,
+                       /*faceSlot=*/0);
         polySkinMaskReady = true;
         hasSemanticTex = true;
         lastActivePassesMask_ |= kPassSkinMask;
@@ -2077,7 +2080,8 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                        effRelight, config.relightStyle, in.tierCaps.enableRelight3d,
                        effNeckTone, nullptr,
                        /*clearFirst=*/!polySkinMaskReady,
-                       /*polyWeight=*/dualPolyMode ? secPolyPres : 1.0f);
+                       /*polyWeight=*/dualPolyMode ? secPolyPres : 1.0f,
+                       /*faceSlot=*/1);
         polySkinMaskReady = true;
         hasSemanticTex = true;
         lastActivePassesMask_ |= kPassSkinMask;

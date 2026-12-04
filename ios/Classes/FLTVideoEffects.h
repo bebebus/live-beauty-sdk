@@ -25,6 +25,8 @@ FOUNDATION_EXPORT const CGFloat FLTVideoEffectsGaussianWeights[9];
 /// 人脸模型加载或推理失败后置位（任意线程写，采集队列读），本实例内不复位。
 /// 置位后不再跟踪人脸：塑形与人脸遮罩停用，调色与磨皮照常。
 @property(atomic) BOOL faceTrackingFailed;
+- (instancetype)initWithFailure:(void (^)(void))onFailure faceFailure:(void (^)(void))onFaceFailure;
+- (void)resetFaceTracking;
 + (BOOL)validConfiguration:(NSDictionary *)values;
 /// 返回 +1 引用的输出帧：
 /// - 直通（未启用、对比原画、中性参数且无塑形几何）返回原 sample 本身。

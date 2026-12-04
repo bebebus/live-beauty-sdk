@@ -287,6 +287,7 @@ private:
     float stagedResidualStrength_ = 0.0f;
     std::array<uint8_t, math::FaceRoiResidualSolver::kRoiPixels * 4> stagedResidualRgba_{};
     rhi::TextureId autoOccTex_ = rhi::kInvalidTexture;
+    bool autoOccValid_ = false;
     int autoOccTexSize_ = 0;
     int64_t autoOccTsMs_ = kTimeInvalid;
     float stagedLowerFaceOcc_ = 0.0f;

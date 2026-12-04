@@ -4048,6 +4048,17 @@ void testV3911AuditPipelineFixes() {
             engine.submitFaceLandmarks(ts, mpXy.data(), 478, 720, 1280, ts);
             engine.processFrame(camTex, 720, 1280, ts, ts);
         }
+        // Verify unoccluded baseline first: teethWhiten pass encodes strength in v[0].x when v[0].y > 0.5
+        dev.calls.clear();
+        engine.processFrame(camTex, 720, 1280, 2100, 2100);
+        float unoccludedTeeth = 0.0f;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kRetouchEyeTeeth && c.uniforms.count >= 1 && c.uniforms.v[0].y > 0.5f) {
+                unoccludedTeeth = c.uniforms.v[0].x;
+            }
+        }
+        EXPECT_TRUE(unoccludedTeeth > 0.45f);
+
         // Submit 6-class logits with heavy lower-face foreign occlusion (class 5 = accessories/object everywhere)
         std::vector<float> logits(16 * 16 * 6, -5.0f);
         for (int i = 0; i < 16 * 16; ++i) logits[static_cast<size_t>(i * 6 + 5)] = 6.0f;
@@ -4056,16 +4067,289 @@ void testV3911AuditPipelineFixes() {
         dev.calls.clear();
         engine.processFrame(camTex, 720, 1280, 2132, 2132);
 
-        float teethUniform = -1.0f;
+        float teethUniform = 0.0f;
         for (const auto& c : dev.calls) {
-            if (c.shader == ShaderId::kRetouchEyeTeeth && c.uniforms.count >= 1) {
-                teethUniform = c.uniforms.v[0].z;
+            if (c.shader == ShaderId::kRetouchEyeTeeth && c.uniforms.count >= 1 && c.uniforms.v[0].y > 0.5f) {
+                teethUniform = c.uniforms.v[0].x;
             }
         }
         // Lower-face occlusion must attenuate teethWhiten significantly below 0.60 (or skip pass entirely)
         EXPECT_TRUE(teethUniform < 0.25f);
         engine.releaseGpuResources();
     }
+}
+
+void testV3912AuditPipelineFixes() {
+    // 1. #11: External neural residual survives submitAuxRgbaSample EVEN WHEN a live face IS present & blemishRemove > 0.05
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        engine.setHardwareProfile("Adreno (TM) 750", 8, 12288);
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.smoothing = 0.45f;
+        cfg.blemishRemove = 0.65f;
+        engine.setConfig(cfg);
+
+        std::array<float, FaceMeshFrame::kCoordCount> mpXy{};
+        makeMediaPipeFace(720.0f / 1280.0f, mpXy);
+        engine.submitFaceLandmarks(1000, mpXy.data(), 478, 720, 1280, 1000);
+
+        // Submit distinctive external neural residual with custom ROI (0.15, 0.15, 0.70, 0.70) and strength 0.85
+        std::vector<float> tensor(16 * 16 * 4, 0.30f);
+        EXPECT_TRUE(engine.submitNeuralResidualTensor(tensor.data(), 4, 16, 16, CropRect{0.15f, 0.15f, 0.70f, 0.70f}, 0.85f));
+
+        // Now run CPU aux micro-kernel with live face present + blemishRemove=0.65:
+        // must still compute occlusion WITHOUT overwriting external residual ROI/strength!
+        std::vector<uint8_t> auxRgba(64 * 64 * 4, 160);
+        EXPECT_TRUE(engine.submitAuxRgbaSample(auxRgba.data(), 64, 64, 0.40f));
+
+        dev.calls.clear();
+        engine.processFrame(camTex, 720, 1280, 1033, 1033);
+        bool sawExternalRoi = false;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kAiResidualBlend && c.uniforms.count >= 2) {
+                if (std::fabs(c.uniforms.v[0].x - 0.15f) < 1e-3f &&
+                    std::fabs(c.uniforms.v[0].z - 0.70f) < 1e-3f &&
+                    std::fabs(c.uniforms.v[1].x - 0.85f) < 0.05f) {
+                    sawExternalRoi = true;
+                }
+            }
+        }
+        EXPECT_TRUE(sawExternalRoi);
+        engine.releaseGpuResources();
+    }
+
+    // 2. #12: resetTracking() clears autoOccValid_ & lowerFaceOcc_ so stale occlusion never persists across camera switch
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        engine.setHardwareProfile("Adreno (TM) 750", 8, 12288);
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        BeautyConfig cfg = BeautyConfig::naturalStudio();
+        cfg.enabled = true;
+        cfg.teethWhiten = 0.65f;
+        cfg.lipstick = 0.55f;
+        engine.setConfig(cfg);
+
+        std::array<float, FaceMeshFrame::kCoordCount> mpXy{};
+        makeMediaPipeFace(720.0f / 1280.0f, mpXy);
+        engine.submitFaceLandmarks(2000, mpXy.data(), 478, 720, 1280, 2000);
+        // Upload heavy occlusion via 6-class logits (class 5 everywhere)
+        std::vector<float> logits(16 * 16 * 6, -5.0f);
+        for (int i = 0; i < 16 * 16; ++i) logits[static_cast<size_t>(i * 6 + 5)] = 6.0f;
+        EXPECT_TRUE(engine.submitMulticlass6Logits(logits.data(), 16, 16, 2000));
+        engine.processFrame(camTex, 720, 1280, 2000, 2000);
+
+        // Now resetTracking (camera switch): no new occlusion submitted -> teethWhiten must be full unoccluded strength
+        engine.resetTracking();
+        for (int f = 0; f < 3; ++f) {
+            const int64_t ts = 2100 + f * 33;
+            engine.submitFaceLandmarks(ts, mpXy.data(), 478, 720, 1280, ts);
+            dev.calls.clear();
+            engine.processFrame(camTex, 720, 1280, ts, ts);
+        }
+        float teethAfterReset = 0.0f;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kRetouchEyeTeeth && c.uniforms.count >= 1 && c.uniforms.v[0].y > 0.5f) {
+                teethAfterReset = c.uniforms.v[0].x;
+            }
+        }
+        EXPECT_TRUE(teethAfterReset > 0.50f);
+        engine.releaseGpuResources();
+    }
+
+    // 3. #13 & #14 & #36: Dual-face occlusion identity affine + secondary-only face bg mix/hair merge & relight slot
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        engine.setHardwareProfile("Adreno (TM) 750", 8, 12288);
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        const TextureId personMask = dev.createTexture2D(160, 288, TextureFormat::kR8, nullptr);
+        const TextureId hairMask = dev.createTexture2D(160, 288, TextureFormat::kR8, nullptr);
+        BeautyConfig cfg = BeautyConfig::clearColdWhite();
+        cfg.enabled = true;
+        cfg.maxFaces = 2;
+        cfg.backgroundBlur = 0.65f;
+        cfg.relight = 0.55f;
+        cfg.lipstick = 0.60f;
+        engine.setConfig(cfg);
+
+        std::array<float, FaceMeshFrame::kCoordCount> faceA{}, faceB{};
+        makeMediaPipeFace(720.0f / 1280.0f, faceA);
+        makeMediaPipeFace(720.0f / 1280.0f, faceB);
+        for (int i = 0; i < 478; ++i) {
+            faceA[i * 2] = std::max(0.05f, faceA[i * 2] - 0.18f);
+            faceB[i * 2] = std::min(0.95f, faceB[i * 2] + 0.18f);
+        }
+        math::MultiFaceTracker::RawFaceInput both[2] = {{faceA.data(), 478}, {faceB.data(), 478}};
+        for (int f = 0; f < 3; ++f) {
+            const int64_t ts = 3000 + f * 33;
+            engine.submitMultiFaceLandmarks(ts, both, 2, 720, 1280, ts);
+            engine.processFrame(camTex, 720, 1280, ts, ts, personMask, 0.45f, 1.0f, hairMask, ts);
+        }
+
+        // Verify kBgHairMerge receives secondary face oval (uU4.w > 0)
+        dev.calls.clear();
+        engine.processFrame(camTex, 720, 1280, 3100, 3100, personMask, 0.45f, 1.0f, hairMask, 3100);
+        bool sawSecOvalInHairMerge = false;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kBgHairMerge && c.uniforms.count >= 5 && c.uniforms.v[4].w > 0.01f) {
+                sawSecOvalInHairMerge = true;
+            }
+        }
+        EXPECT_TRUE(sawSecOvalInHairMerge);
+
+        // Verify kBgMix still sets uU0.w > 0.5f when ONLY secondary face is present (primary face absent)
+        {
+            MockRhiDevice pipeDev;
+            RenderPipeline pipe(pipeDev);
+            std::array<float, 41> secState41{};
+            secState41[22] = 0.70f; secState41[23] = 0.45f; secState41[24] = 0.14f; secState41[25] = 0.18f;  // oval
+            secState41[26] = 1.0f;  secState41[27] = 0.0f;  // axis
+            secState41[28] = 0.70f; secState41[29] = 0.55f; secState41[30] = 0.05f; secState41[31] = 0.02f;  // mouth
+            secState41[32] = 0.65f; secState41[33] = 0.42f; secState41[34] = 0.03f; secState41[35] = 0.02f;  // eye0
+            secState41[36] = 0.75f; secState41[37] = 0.42f; secState41[38] = 0.03f; secState41[39] = 0.02f;  // eye1
+            secState41[40] = 1.0f;
+            FrameInputs in{};
+            in.inputTexture = pipeDev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+            in.personMaskTex = pipeDev.createTexture2D(160, 288, TextureFormat::kR8, nullptr);
+            in.width = 720;
+            in.height = 1280;
+            in.hasFaceState = false;
+            in.secondaryFace.hasState = true;
+            in.secondaryFace.state41 = secState41.data();
+            in.secondaryFace.presence = 1.0f;
+            BeautyConfig pCfg{};
+            pCfg.enabled = true;
+            pCfg.backgroundBlur = 0.60f;
+            pCfg.relight = 0.50f;
+            pipeDev.calls.clear();
+            pipe.render(pCfg, in);
+            bool sawBgMixSecProtection = false;
+            for (const auto& c : pipeDev.calls) {
+                if (c.shader == ShaderId::kBgMix && c.uniforms.count >= 1 && c.uniforms.v[0].w > 0.5f) {
+                    sawBgMixSecProtection = true;
+                }
+            }
+            EXPECT_TRUE(sawBgMixSecProtection);
+            pipe.releaseGpuResources();
+        }
+        engine.releaseGpuResources();
+    }
+
+    // 4. #15: Dormant trigger sticker with frameDelayFrames=2 does not push FrameDelayRing or misreport displayedTimestampMs
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        engine.setHardwareProfile("Adreno (TM) 750", 8, 12288);
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        const TextureId stickerTex = dev.createTexture2D(64, 64, TextureFormat::kRgba8, nullptr);
+        const RenderTargetId outRt = dev.createRenderTarget(720, 1280, TextureFormat::kRgba8);
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.frameDelayFrames = 2;
+        engine.setConfig(cfg);
+
+        math::StickerLayerConfig st{};
+        st.enabled = true;
+        st.texture = stickerTex;
+        st.opacity = 1.0f;
+        // Require smile trigger while smile=0 -> dormant!
+        engine.setSticker(0, st, bundle::BundleTriggerRule::kSmile);
+
+        std::array<float, FaceMeshFrame::kCoordCount> mpXy{};
+        makeMediaPipeFace(720.0f / 1280.0f, mpXy);
+        engine.submitFaceLandmarks(5000, mpXy.data(), 478, 720, 1280, 5000);
+        engine.submitFaceBlendshapes(math::BlendshapeInput{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+
+        dev.calls.clear();
+        const TextureId res = engine.processFrame(
+            camTex, 720, 1280, 5000, 5000, kInvalidTexture, 0.5f, 1.0f, kInvalidTexture, kTimeInvalid, outRt);
+        EXPECT_TRUE(res == camTex);
+        EXPECT_TRUE(engine.stats().displayedTimestampMs == 5000);
+        EXPECT_TRUE(dev.calls.empty());
+        engine.releaseGpuResources();
+    }
+
+    // 5. #38: WebGl2Device saves & restores host GL_UNPACK_ALIGNMENT around createTexture2D / updateTexture2D
+#if 1
+    {
+        static int sUnpackAlign = 2;
+        static int sPixelStoreCalls = 0;
+        sUnpackAlign = 2;
+        sPixelStoreCalls = 0;
+        webgl::WebGl2DispatchTable tbl{};
+        tbl.genTextures = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = static_cast<uint32_t>(100 + i); };
+        tbl.deleteTextures = [](int, const uint32_t*) {};
+        tbl.bindTexture = [](uint32_t, uint32_t) {};
+        tbl.activeTexture = [](uint32_t) {};
+        tbl.texParameteri = [](uint32_t, uint32_t, int) {};
+        tbl.getIntegerv = [](uint32_t pname, int* out) {
+            if (pname == 0x0CF5u && out) *out = sUnpackAlign;
+        };
+        tbl.pixelStorei = [](uint32_t pname, int param) {
+            if (pname == 0x0CF5u) {
+                sUnpackAlign = param;
+                ++sPixelStoreCalls;
+            }
+        };
+        tbl.texImage2D = [](uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*) {};
+        tbl.texSubImage2D = [](uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*) {};
+        tbl.genFramebuffers = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = 1u; };
+        tbl.deleteFramebuffers = [](int, const uint32_t*) {};
+        tbl.bindFramebuffer = [](uint32_t, uint32_t) {};
+        tbl.framebufferTexture2D = [](uint32_t, uint32_t, uint32_t, uint32_t, int) {};
+        tbl.checkFramebufferStatus = [](uint32_t) -> uint32_t { return 0x8CD5u; };
+        tbl.genBuffers = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = 1u; };
+        tbl.deleteBuffers = [](int, const uint32_t*) {};
+        tbl.bindBuffer = [](uint32_t, uint32_t) {};
+        tbl.bufferData = [](uint32_t, ptrdiff_t, const void*, uint32_t) {};
+        tbl.createShader = [](uint32_t) -> uint32_t { return 1u; };
+        tbl.deleteShader = [](uint32_t) {};
+        tbl.shaderSource = [](uint32_t, int, const char* const*, const int*) {};
+        tbl.compileShader = [](uint32_t) {};
+        tbl.getShaderiv = [](uint32_t, uint32_t, int* out) { if (out) *out = 1; };
+        tbl.createProgram = []() -> uint32_t { return 1u; };
+        tbl.deleteProgram = [](uint32_t) {};
+        tbl.attachShader = [](uint32_t, uint32_t) {};
+        tbl.linkProgram = [](uint32_t) {};
+        tbl.getProgramiv = [](uint32_t, uint32_t, int* out) { if (out) *out = 1; };
+        tbl.useProgram = [](uint32_t) {};
+        tbl.getAttribLocation = [](uint32_t, const char*) -> int { return 0; };
+        tbl.getUniformLocation = [](uint32_t, const char*) -> int { return 0; };
+        tbl.enableVertexAttribArray = [](uint32_t) {};
+        tbl.disableVertexAttribArray = [](uint32_t) {};
+        tbl.vertexAttribPointer = [](uint32_t, int, uint32_t, uint8_t, int, const void*) {};
+        tbl.uniform1i = [](int, int) {};
+        tbl.uniform4f = [](int, float, float, float, float) {};
+        tbl.viewport = [](int, int, int, int) {};
+        tbl.enable = [](uint32_t) {};
+        tbl.disable = [](uint32_t) {};
+        tbl.blendFuncSeparate = [](uint32_t, uint32_t, uint32_t, uint32_t) {};
+        tbl.frontFace = [](uint32_t) {};
+        tbl.cullFace = [](uint32_t) {};
+        tbl.colorMask = [](uint8_t, uint8_t, uint8_t, uint8_t) {};
+        tbl.clearColor = [](float, float, float, float) {};
+        tbl.clear = [](uint32_t) {};
+        tbl.drawArrays = [](uint32_t, int, int) {};
+        tbl.drawElements = [](uint32_t, int, uint32_t, const void*) {};
+        tbl.getError = []() -> uint32_t { return 0u; };
+        tbl.enableExtension = [](const char*) -> bool { return false; };
+
+        webgl::WebGl2Device webglDev(tbl);
+        const uint8_t r8[4] = {1, 2, 3, 4};
+        const TextureId t = webglDev.createTexture2D(2, 2, TextureFormat::kR8, r8);
+        EXPECT_TRUE(t != kInvalidTexture);
+        EXPECT_TRUE(sUnpackAlign == 2);
+        EXPECT_TRUE(sPixelStoreCalls == 2);
+        webglDev.updateTexture2D(t, 2, 2, TextureFormat::kR8, r8);
+        EXPECT_TRUE(sUnpackAlign == 2);
+        EXPECT_TRUE(sPixelStoreCalls == 4);
+        webglDev.releaseAll(true);
+    }
+#endif
 }
 
 }  // namespace
@@ -4097,6 +4381,7 @@ int main() {
     testV3910Step1PipelineFixes();
     testV3910Step2PipelineAndRhiFixes();
     testV3911AuditPipelineFixes();
+    testV3912AuditPipelineFixes();
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty RHI & RenderPipeline tests passed!\n";
         return 0;

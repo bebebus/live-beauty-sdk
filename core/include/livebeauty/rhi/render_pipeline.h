@@ -203,7 +203,7 @@ private:
                         bool frontFaceCw, int width, int height,
                         float relightStrength, math::RelightStyle relightStyle, bool useRelight3d,
                         float neckToneStrength, const float* bodyState7,
-                        bool clearFirst = true, float polyWeight = 1.0f);
+                        bool clearFirst = true, float polyWeight = 1.0f, int faceSlot = 0);
     void blurSkinMask(TextureId personMaskTex = kInvalidTexture, float personWeight = 0.0f);
     void renderHairAlpha(TextureId hairMaskTex, float hairShown, const float* hairAffine8,
                          TextureId occlusionMaskTex, float occlusionShown, const float* occAffine8,

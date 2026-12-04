@@ -35,8 +35,19 @@ NS_ASSUME_NONNULL_BEGIN
 /** Copy latest OneComponent8 person segmentation CVPixelBuffer (caller must CFRelease if non-null). */
 - (nullable CVPixelBufferRef)copyLatestPersonMaskBuffer:(nullable int64_t *)outSampleTsMs CF_RETURNS_RETAINED;
 
+/** Copy latest person mask only if its sample timestamp is within maxAgeMs of nowMs. */
+- (nullable CVPixelBufferRef)copyFreshPersonMaskBufferAtMs:(int64_t)nowMs
+                                                  maxAgeMs:(int64_t)maxAgeMs
+                                             outSampleTsMs:(nullable int64_t *)outSampleTsMs CF_RETURNS_RETAINED;
+
 /** Poll latest 33-point MediaPipe-compatible top-down pose array (`33 * 3` floats: x, y, visibility) if updated since last poll. */
 - (BOOL)pollLatestBodyPose:(float *)outXyv99 sampleTimestamp:(int64_t *)outSampleTsMs;
+
+/** Poll latest body-pose miss timestamp when pose detection ran but found no person. */
+- (BOOL)pollBodyMissSampleTimestamp:(nullable int64_t *)outSampleTsMs;
+
+/** Notify tracker of app background/foreground transitions to halt Vision/ANE work safely. */
+- (void)setBackgrounded:(BOOL)backgrounded;
 
 - (void)reset;
 

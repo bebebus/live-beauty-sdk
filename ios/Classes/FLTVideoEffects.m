@@ -1,5 +1,6 @@
 #import "FLTVideoEffects.h"
 #import "FLTFaceGeometrySmoother.h"
+#import "FLTFaceLandmarkTracker.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
 #import <math.h>
@@ -185,6 +186,23 @@ static CIImage *FLTGaussian(CIImage *image, CGRect rect) {
     NSUInteger _generation;
     int _consecutiveFailures;
     NSDictionary *_countedConfiguration;
+}
+- (instancetype)initWithFailure:(void (^)(void))onFailure faceFailure:(void (^)(void))onFaceFailure {
+    if ((self = [super init])) {
+        self.onFailure = onFailure;
+        FLTFaceLandmarkTracker *tracker = [[FLTFaceLandmarkTracker alloc] init];
+        __weak typeof(self) weakSelf = self;
+        tracker.onFailure = ^{
+            __strong typeof(weakSelf) strong = weakSelf;
+            if (strong) strong.faceTrackingFailed = YES;
+            if (onFaceFailure) onFaceFailure();
+        };
+        self.faceTracker = tracker;
+    }
+    return self;
+}
+- (void)resetFaceTracking {
+    [self.faceTracker reset];
 }
 + (BOOL)validConfiguration:(NSDictionary *)values {
     if (![values isKindOfClass:NSDictionary.class]) return NO;

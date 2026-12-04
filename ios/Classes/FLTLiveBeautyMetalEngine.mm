@@ -2,8 +2,13 @@
 #import "FLTVisionTracker.h"
 
 #import <CoreGraphics/CoreGraphics.h>
+#import <TargetConditionals.h>
+#if TARGET_OS_IOS
+#import <UIKit/UIKit.h>
+#endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <mutex>
@@ -37,8 +42,10 @@ bool decodeStraightRgba(CGImageRef image, std::vector<uint8_t>& outRgba, size_t&
     const CGBitmapInfo bmpInfo = CGImageGetBitmapInfo(image);
     const CGImageAlphaInfo alphaInfo = static_cast<CGImageAlphaInfo>(bmpInfo & kCGBitmapAlphaInfoMask);
     const uint32_t byteOrder = bmpInfo & kCGBitmapByteOrderMask;
+    CGColorSpaceRef srcCs = CGImageGetColorSpace(image);
+    const bool isRgbSpace = (srcCs != nullptr && CGColorSpaceGetModel(srcCs) == kCGColorSpaceModelRGB);
 
-    if (bpc == 8 && (bpp == 32 || bpp == 24) && (bmpInfo & kCGBitmapFloatComponents) == 0) {
+    if (isRgbSpace && bpc == 8 && (bpp == 32 || bpp == 24) && (bmpInfo & kCGBitmapFloatComponents) == 0) {
         CGDataProviderRef provider = CGImageGetDataProvider(image);
         CFDataRef rawData = provider ? CGDataProviderCopyData(provider) : nullptr;
         if (rawData) {
@@ -212,6 +219,12 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
     c.teethWhiten = dictFloat(d, @"teethWhiten", 0.0f);
     c.nasolabial = dictFloat(d, @"nasolabial", 0.0f);
     c.backgroundBlur = dictFloat(d, @"backgroundBlur", 0.0f);
+    c.backgroundMode = livebeauty::parseBackgroundMode(dictString(d, @"backgroundMode", "none"));
+    c.virtualBgStrength = dictFloat(d, @"virtualBgStrength", 1.0f);
+    c.chromaKeyColor = livebeauty::parseChromaKeyColor(dictString(d, @"chromaKeyColor", "green"));
+    c.chromaKeySimilarity = dictFloat(d, @"chromaKeySimilarity", 0.38f);
+    c.chromaKeySmoothness = dictFloat(d, @"chromaKeySmoothness", 0.12f);
+    c.chromaKeyDespill = dictFloat(d, @"chromaKeyDespill", 0.75f);
     c.lutUrl = dictString(d, @"lutUrl", "");
     c.lutIntensity = dictFloat(d, @"lutIntensity", 1.0f);
     c.skinTexture = dictFloat(d, @"skinTexture", 0.0f);
@@ -261,7 +274,7 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
 @implementation FLTLiveBeautyMetalEngine {
     std::mutex _mutex;
     std::unique_ptr<livebeauty::rhi::metal::MetalDevice> _device;
-    std::unique_ptr<livebeauty::LiveBeautyEngine> _engine;
+    std::shared_ptr<livebeauty::LiveBeautyEngine> _engine;
     livebeauty::rhi::PipelineAssets _assets;
     livebeauty::rhi::TextureId _occWrappedTex;
     livebeauty::rhi::TextureId _aiResidualWrappedTex;
@@ -275,7 +288,13 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
     int64_t _lastLightSampleMs;
     float _lightLuma;
     bool _explicitBlendshapes;
+    std::atomic<bool> _inBackground;
     FLTVisionTracker* _visionTracker;
+#if TARGET_OS_IOS
+    id<NSObject> _resignObserver;
+    id<NSObject> _bgObserver;
+    id<NSObject> _fgObserver;
+#endif
 }
 
 - (instancetype)init {
@@ -292,9 +311,10 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
         _lastLightSampleMs = INT64_MIN;
         _lightLuma = 0.30f;
         _explicitBlendshapes = false;
+        _inBackground.store(false);
         _device = std::make_unique<livebeauty::rhi::metal::MetalDevice>();
         if (_device->isReady()) {
-            _engine = std::make_unique<livebeauty::LiveBeautyEngine>(*_device);
+            _engine = std::make_shared<livebeauty::LiveBeautyEngine>(*_device);
             NSProcessInfo* pi = [NSProcessInfo processInfo];
             const char* gpuName = _device->nativeDevice().name.UTF8String;
             const int cores = static_cast<int>(pi.processorCount);
@@ -303,11 +323,39 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
             CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, _device->nativeDevice(), nullptr, &_textureCache);
             _visionTracker = [[FLTVisionTracker alloc] init];
         }
+#if TARGET_OS_IOS
+        FLTLiveBeautyMetalEngine* __weak weakSelf = self;
+        NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+        _resignObserver = [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification* _Nonnull) {
+            FLTLiveBeautyMetalEngine* strong = weakSelf;
+            if (!strong) return;
+            strong->_inBackground.store(true, std::memory_order_release);
+            [strong->_visionTracker setBackgrounded:YES];
+        }];
+        _bgObserver = [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification* _Nonnull) {
+            FLTLiveBeautyMetalEngine* strong = weakSelf;
+            if (!strong) return;
+            strong->_inBackground.store(true, std::memory_order_release);
+            [strong->_visionTracker setBackgrounded:YES];
+        }];
+        _fgObserver = [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification* _Nonnull) {
+            FLTLiveBeautyMetalEngine* strong = weakSelf;
+            if (!strong) return;
+            strong->_inBackground.store(false, std::memory_order_release);
+            [strong->_visionTracker setBackgrounded:NO];
+        }];
+#endif
     }
     return self;
 }
 
 - (void)dealloc {
+#if TARGET_OS_IOS
+    NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+    if (_resignObserver) [nc removeObserver:_resignObserver];
+    if (_bgObserver) [nc removeObserver:_bgObserver];
+    if (_fgObserver) [nc removeObserver:_fgObserver];
+#endif
     std::lock_guard<std::mutex> lock(_mutex);
     if (_engine) _engine->releaseGpuResources();
     if (_outputPool) {
@@ -344,6 +392,11 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
 
 - (BOOL)setAssetImage:(nullable CGImageRef)image forSlot:(NSString*)slot {
     if (!self.isReady || !slot) return NO;
+    std::vector<uint8_t> rgba;
+    size_t w = 0, h = 0;
+    if (image != nullptr) {
+        if (!decodeStraightRgba(image, rgba, w, h)) return NO;
+    }
     std::lock_guard<std::mutex> lock(_mutex);
     livebeauty::rhi::TextureId* targetSlot = nullptr;
     if ([slot isEqualToString:@"lut"]) targetSlot = &_assets.lutTex;
@@ -359,9 +412,6 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
         *targetSlot = livebeauty::rhi::kInvalidTexture;
     }
     if (image != nullptr) {
-        std::vector<uint8_t> rgba;
-        size_t w = 0, h = 0;
-        if (!decodeStraightRgba(image, rgba, w, h)) return NO;
         *targetSlot = _device->createTexture2D(
             static_cast<int>(w), static_cast<int>(h),
             livebeauty::rhi::TextureFormat::kRgba8, rgba.data());
@@ -460,14 +510,26 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
                      height:(int)height
             retouchStrength:(float)retouchStrength {
     if (!self.isReady || !rgbaTopDown || width <= 0 || height <= 0) return NO;
-    std::lock_guard<std::mutex> lock(_mutex);
-    return _engine->submitAuxRgbaSample(rgbaTopDown, width, height, retouchStrength) ? YES : NO;
+    // LiveBeautyEngine::submitAuxRgbaSample uses its own internal auxMutex_/mapperMutex_;
+    // copy shared_ptr under _mutex and run CPU micro-kernel without blocking Metal render thread.
+    std::shared_ptr<livebeauty::LiveBeautyEngine> eng;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        eng = _engine;
+    }
+    if (!eng) return NO;
+    return eng->submitAuxRgbaSample(rgbaTopDown, width, height, retouchStrength) ? YES : NO;
 }
 
 - (BOOL)setVirtualBackgroundImage:(nullable CGImageRef)image
                              mode:(NSString*)mode
                          strength:(float)strength {
     if (!self.isReady) return NO;
+    std::vector<uint8_t> rgba;
+    size_t w = 0, h = 0;
+    if (image != nullptr) {
+        if (!decodeStraightRgba(image, rgba, w, h)) return NO;
+    }
     std::lock_guard<std::mutex> lock(_mutex);
     if (_assets.virtualBgTex != livebeauty::rhi::kInvalidTexture) {
         _device->destroyTexture(_assets.virtualBgTex);
@@ -475,14 +537,12 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
         _assets.virtualBgAspect = 0.0f;
     }
     if (image != nullptr) {
-        std::vector<uint8_t> rgba;
-        size_t w = 0, h = 0;
-        if (!decodeStraightRgba(image, rgba, w, h)) return NO;
         _assets.virtualBgTex = _device->createTexture2D(
             static_cast<int>(w), static_cast<int>(h),
             livebeauty::rhi::TextureFormat::kRgba8, rgba.data());
         _assets.virtualBgAspect = static_cast<float>(w) / static_cast<float>(h);
     }
+    ++_assets.virtualBgGeneration;
     _engine->setAssets(_assets);
     auto cfg = _engine->config();
     cfg.backgroundMode = livebeauty::parseBackgroundMode(mode ? std::string(mode.UTF8String) : std::string("none"));
@@ -493,7 +553,7 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
 
 - (void)submitVisionPixelBuffer:(CVPixelBufferRef)pixelBuffer
                frameTimestampMs:(int64_t)frameTsMs {
-    if (!self.isReady || !pixelBuffer || !_visionTracker) return;
+    if (!self.isReady || !pixelBuffer || !_visionTracker || _inBackground.load(std::memory_order_acquire)) return;
     BOOL wantSeg = NO;
     BOOL wantPose = NO;
     BOOL wantAux = NO;
@@ -514,7 +574,8 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
         wantAux = (_engine->facePresence() > 0.05f) ? YES : NO;
         retouchStr = livebeauty::detail::clampf(
             cfg.smoothing * 0.42f + cfg.blemishRemove * 0.52f + cfg.oilControl * 0.30f, 0.0f, 0.72f);
-        quality = (_engine->stats().resolvedTier <= 0 || _engine->loadLevel() >= 1) ? 0 : 1;
+        // PerformanceTier::kLite == 1, kStandard == 2, kUltra == 3.
+        quality = (_engine->stats().resolvedTier <= 1 || _engine->loadLevel() >= 1) ? 0 : 1;
     }
     _visionTracker.qualityLevel = quality;
 
@@ -532,6 +593,8 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
     int64_t poseTs = -1;
     if ([_visionTracker pollLatestBodyPose:poseXyv sampleTimestamp:&poseTs]) {
         [self submitBodyPose:poseXyv pointCount:33 width:pbW height:pbH sampleTsMs:poseTs];
+    } else if (wantPose && [_visionTracker pollBodyMissSampleTimestamp:&poseTs]) {
+        [self submitBodyMissAtMs:poseTs];
     }
 }
 
@@ -699,22 +762,23 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
 - (nullable id<MTLTexture>)processTexture:(id<MTLTexture>)inputTexture
                          frameTimestampMs:(int64_t)frameTsMs
                                     nowMs:(int64_t)nowMs {
-    CVPixelBufferRef maskPb = [_visionTracker copyLatestPersonMaskBuffer:nullptr];
+    if (!self.isReady || !inputTexture || _inBackground.load(std::memory_order_acquire)) return inputTexture;
+    CVPixelBufferRef maskPb = [_visionTracker copyFreshPersonMaskBufferAtMs:nowMs maxAgeMs:800 outSampleTsMs:nullptr];
     CVMetalTextureRef maskCvTex = nullptr;
     id<MTLTexture> autoMaskTex = nil;
-    if (maskPb && _textureCache) {
-        const size_t mw = CVPixelBufferGetWidth(maskPb);
-        const size_t mh = CVPixelBufferGetHeight(maskPb);
-        if (CVMetalTextureCacheCreateTextureFromImage(
-                kCFAllocatorDefault, _textureCache, maskPb, nullptr,
-                MTLPixelFormatR8Unorm, mw, mh, 0, &maskCvTex) == kCVReturnSuccess && maskCvTex) {
-            autoMaskTex = CVMetalTextureGetTexture(maskCvTex);
-        }
-    }
     float luma = 0.30f;
     {
         std::lock_guard<std::mutex> lock(_mutex);
         luma = _lightLuma;
+        if (maskPb && _textureCache) {
+            const size_t mw = CVPixelBufferGetWidth(maskPb);
+            const size_t mh = CVPixelBufferGetHeight(maskPb);
+            if (CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, _textureCache, maskPb, nullptr,
+                    MTLPixelFormatR8Unorm, mw, mh, 0, &maskCvTex) == kCVReturnSuccess && maskCvTex) {
+                autoMaskTex = CVMetalTextureGetTexture(maskCvTex);
+            }
+        }
     }
     id<MTLTexture> out = [self processTexture:inputTexture
                              frameTimestampMs:frameTsMs
@@ -737,7 +801,7 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
                           hairMaskStampMs:(int64_t)hairMaskStampMs
                                 lightLuma:(float)lightLuma
                              bitrateRatio:(float)bitrateRatio {
-    if (!self.isReady || !inputTexture) return inputTexture;
+    if (!self.isReady || !inputTexture || _inBackground.load(std::memory_order_acquire)) return inputTexture;
     std::lock_guard<std::mutex> lock(_mutex);
     const auto inId = _device->wrapTransientMetalTexture(inputTexture);
     const auto maskId = personMask ? _device->wrapTransientMetalTexture(personMask) : livebeauty::rhi::kInvalidTexture;
@@ -749,10 +813,11 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
         frameTsMs, nowMs, maskId, lightLuma, bitrateRatio, hairId, hairMaskStampMs);
     id<MTLTexture> outMtl = (outId == inId) ? inputTexture : _device->unwrapMetalTexture(outId);
     _device->flush();
+    const bool flushOk = _device->lastFlushSucceeded();
     if (_textureCache && (++_frameCounter % 120ULL) == 0ULL) {
         CVMetalTextureCacheFlush(_textureCache, 0);
     }
-    return outMtl ? outMtl : inputTexture;
+    return (flushOk && outMtl) ? outMtl : inputTexture;
 }
 
 - (void)sampleLightAndAmbientFromPixelBuffer:(CVPixelBufferRef)pb nowMs:(int64_t)nowMs {
@@ -847,7 +912,7 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
 - (nullable CVPixelBufferRef)copyProcessedPixelBuffer:(CVPixelBufferRef)pixelBuffer
                                      frameTimestampMs:(int64_t)frameTsMs
                                                 nowMs:(int64_t)nowMs {
-    if (!self.isReady || !pixelBuffer || !_textureCache) return nullptr;
+    if (!self.isReady || !pixelBuffer || !_textureCache || _inBackground.load(std::memory_order_acquire)) return nullptr;
     const size_t w = CVPixelBufferGetWidth(pixelBuffer);
     const size_t h = CVPixelBufferGetHeight(pixelBuffer);
     if (w == 0 || h == 0) return nullptr;
@@ -856,73 +921,68 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
     if (inFmt != kCVPixelFormatType_32BGRA && inFmt != kCVPixelFormatType_32RGBA) {
         return nullptr;
     }
-    const OSType ioFmt = inFmt;
-    const MTLPixelFormat mtlFmt = (ioFmt == kCVPixelFormatType_32RGBA)
+    const MTLPixelFormat inMtlFmt = (inFmt == kCVPixelFormatType_32RGBA)
         ? MTLPixelFormatRGBA8Unorm
         : MTLPixelFormatBGRA8Unorm;
-
-    CVMetalTextureRef inCvTex = nullptr;
-    if (CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, _textureCache, pixelBuffer, nullptr,
-            mtlFmt, w, h, 0, &inCvTex) != kCVReturnSuccess || !inCvTex) {
-        return nullptr;
-    }
+    // Always allocate output IOSurface pool in BGRA8 so Metal render target attachment is guaranteed compatible.
+    const OSType outFmt = kCVPixelFormatType_32BGRA;
+    const MTLPixelFormat outMtlFmt = MTLPixelFormatBGRA8Unorm;
 
     [self sampleLightAndAmbientFromPixelBuffer:pixelBuffer nowMs:nowMs];
     [self submitVisionPixelBuffer:pixelBuffer frameTimestampMs:frameTsMs];
 
-    CVPixelBufferRef outPb = [self dequeueOutputPixelBufferWithWidth:w height:h format:ioFmt];
-    if (!outPb) {
-        CFRelease(inCvTex);
-        return nullptr;
-    }
+    CVPixelBufferRef outPb = [self dequeueOutputPixelBufferWithWidth:w height:h format:outFmt];
+    if (!outPb) return nullptr;
 
+    CVPixelBufferRef maskPb = [_visionTracker copyFreshPersonMaskBufferAtMs:nowMs maxAgeMs:800 outSampleTsMs:nullptr];
     NSDictionary* dstTexAttrs = @{
         (NSString*)kCVMetalTextureUsage : @(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead),
     };
+
+    CVMetalTextureRef inCvTex = nullptr;
     CVMetalTextureRef outCvTex = nullptr;
-    if (CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, _textureCache, outPb, (__bridge CFDictionaryRef)dstTexAttrs,
-            mtlFmt, w, h, 0, &outCvTex) != kCVReturnSuccess || !outCvTex) {
-        CFRelease(inCvTex);
-        CVPixelBufferRelease(outPb);
-        return nullptr;
-    }
-
-    CVPixelBufferRef maskPb = [_visionTracker copyLatestPersonMaskBuffer:nullptr];
     CVMetalTextureRef maskCvTex = nullptr;
-    id<MTLTexture> autoMaskTex = nil;
-    if (maskPb) {
-        const size_t mw = CVPixelBufferGetWidth(maskPb);
-        const size_t mh = CVPixelBufferGetHeight(maskPb);
-        if (CVMetalTextureCacheCreateTextureFromImage(
-                kCFAllocatorDefault, _textureCache, maskPb, nullptr,
-                MTLPixelFormatR8Unorm, mw, mh, 0, &maskCvTex) == kCVReturnSuccess && maskCvTex) {
-            autoMaskTex = CVMetalTextureGetTexture(maskCvTex);
-        }
-    }
-
-    id<MTLTexture> inMtl = CVMetalTextureGetTexture(inCvTex);
-    id<MTLTexture> dstMtl = CVMetalTextureGetTexture(outCvTex);
     bool rendered = false;
     {
         std::lock_guard<std::mutex> lock(_mutex);
-        const auto inId = _device->wrapTransientMetalTexture(inMtl);
-        const auto maskId = autoMaskTex ? _device->wrapTransientMetalTexture(autoMaskTex) : livebeauty::rhi::kInvalidTexture;
-        const auto outId = _engine->processFrame(
-            inId, static_cast<int>(w), static_cast<int>(h),
-            frameTsMs, nowMs, maskId, _lightLuma, 1.0f);
-        rendered = _device->renderToExternalTexture(outId, dstMtl);
-        _device->flush();
-        if ((++_frameCounter % 120ULL) == 0ULL) {
-            CVMetalTextureCacheFlush(_textureCache, 0);
+        if (!_inBackground.load(std::memory_order_acquire) && _textureCache) {
+            if (CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, _textureCache, pixelBuffer, nullptr,
+                    inMtlFmt, w, h, 0, &inCvTex) == kCVReturnSuccess && inCvTex &&
+                CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault, _textureCache, outPb, (__bridge CFDictionaryRef)dstTexAttrs,
+                    outMtlFmt, w, h, 0, &outCvTex) == kCVReturnSuccess && outCvTex) {
+                id<MTLTexture> autoMaskTex = nil;
+                if (maskPb) {
+                    const size_t mw = CVPixelBufferGetWidth(maskPb);
+                    const size_t mh = CVPixelBufferGetHeight(maskPb);
+                    if (CVMetalTextureCacheCreateTextureFromImage(
+                            kCFAllocatorDefault, _textureCache, maskPb, nullptr,
+                            MTLPixelFormatR8Unorm, mw, mh, 0, &maskCvTex) == kCVReturnSuccess && maskCvTex) {
+                        autoMaskTex = CVMetalTextureGetTexture(maskCvTex);
+                    }
+                }
+                id<MTLTexture> inMtl = CVMetalTextureGetTexture(inCvTex);
+                id<MTLTexture> dstMtl = CVMetalTextureGetTexture(outCvTex);
+                const auto inId = _device->wrapTransientMetalTexture(inMtl);
+                const auto maskId = autoMaskTex ? _device->wrapTransientMetalTexture(autoMaskTex) : livebeauty::rhi::kInvalidTexture;
+                const auto outId = _engine->processFrame(
+                    inId, static_cast<int>(w), static_cast<int>(h),
+                    frameTsMs, nowMs, maskId, _lightLuma, 1.0f);
+                rendered = _device->renderToExternalTexture(outId, dstMtl);
+                _device->flush();
+                if (!_device->lastFlushSucceeded()) rendered = false;
+                if ((++_frameCounter % 120ULL) == 0ULL) {
+                    CVMetalTextureCacheFlush(_textureCache, 0);
+                }
+            }
         }
     }
 
     if (maskCvTex) CFRelease(maskCvTex);
     if (maskPb) CFRelease(maskPb);
-    CFRelease(outCvTex);
-    CFRelease(inCvTex);
+    if (outCvTex) CFRelease(outCvTex);
+    if (inCvTex) CFRelease(inCvTex);
     if (!rendered) {
         CVPixelBufferRelease(outPb);
         return nullptr;

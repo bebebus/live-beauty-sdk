@@ -107,6 +107,8 @@ void LiveBeautyEngine::resetTracking() {
         lastSemanticSubmitMs_ = kTimeInvalid;
         stagedOccDirty_ = false;
         stagedOccTsMs_ = kTimeInvalid;
+        stagedLowerFaceOcc_ = 0.0f;
+        stagedSecLowerFaceOcc_ = 0.0f;
         stagedParseHairDirty_ = false;
         stagedParseHairTsMs_ = kTimeInvalid;
         stagedParsePersonDirty_ = false;
@@ -116,7 +118,10 @@ void LiveBeautyEngine::resetTracking() {
         stagedResidualIsExternal_ = false;
     }
     cameraShaking_.store(false, std::memory_order_relaxed);
+    autoOccValid_ = false;
     autoOccTsMs_ = kTimeInvalid;
+    lowerFaceOcc_ = 0.0f;
+    secLowerFaceOcc_ = 0.0f;
     autoResidualStrength_ = 0.0f;
     autoResidualIsExternal_ = false;
     autoParseHairValid_ = false;
@@ -132,6 +137,10 @@ void LiveBeautyEngine::releaseGpuResources() {
         autoOccTex_ = rhi::kInvalidTexture;
         autoOccTexSize_ = 0;
     }
+    autoOccValid_ = false;
+    autoOccTsMs_ = kTimeInvalid;
+    lowerFaceOcc_ = 0.0f;
+    secLowerFaceOcc_ = 0.0f;
     if (autoParseHairTex_ != rhi::kInvalidTexture) {
         device_.destroyTexture(autoParseHairTex_);
         autoParseHairTex_ = rhi::kInvalidTexture;
@@ -345,12 +354,14 @@ bool LiveBeautyEngine::submitAuxRgbaSample(
     CropRect bounds{};
     float rollRad = 0.0f;
     bool semanticAlive = false;
+    bool externalResidualActive = false;
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
         hasBounds = hasLatestFaceBounds_;
         bounds = latestFaceBounds_;
         rollRad = latestFaceRollRad_;
         semanticAlive = semanticOccActive_;
+        externalResidualActive = stagedResidualIsExternal_;
         if (!hasBounds) {
             // v3.9.11 (#11): Never clear an externally-submitted neural residual tensor on temporary face loss.
             if (!stagedResidualIsExternal_) {
@@ -368,7 +379,9 @@ bool LiveBeautyEngine::submitAuxRgbaSample(
     bool computedOcc = false;
 
     const float clampedStrength = detail::clampf(retouchStrength, 0.0f, 1.0f);
-    const bool wantResidual = (clampedStrength > 0.02f) && blemishActive_.load(std::memory_order_relaxed);
+    // v3.9.12 (#11): Do not overwrite an externally-submitted neural residual tensor with CPU micro-kernel output.
+    const bool wantResidual = !externalResidualActive && (clampedStrength > 0.02f) &&
+                              blemishActive_.load(std::memory_order_relaxed);
     std::array<uint8_t, math::FaceRoiResidualSolver::kRoiPixels * 4> localResidual{};
     bool computedResidual = false;
     {
@@ -406,7 +419,7 @@ bool LiveBeautyEngine::submitAuxRgbaSample(
             stagedSecLowerFaceOcc_ = 0.0f;
             stagedOccDirty_ = true;
         }
-        if (computedResidual) {
+        if (computedResidual && !stagedResidualIsExternal_) {
             stagedResidualRgba_ = localResidual;
             stagedResidualActive_ = true;
             stagedResidualIsExternal_ = false;
@@ -765,10 +778,22 @@ int LiveBeautyEngine::submitMultiFaceLandmarks(
             if (foundSec) latestSecFaceBounds_ = secFb;
         }
     } else if (valid > 0 && fw <= 0.0f) {
-        // Primary slot 0 was not assigned in this submission (only secondary face present): clear stale primary bounds.
+        // v3.9.12 (#13): Primary slot 0 was not assigned in this submission (only secondary face present):
+        // clear stale primary bounds AND refresh secondary face bounds for occlusion gating.
+        bool foundSec = false;
+        CropRect secFb{};
+        for (int i = 0; i < cappedCount; ++i) {
+            if (!faces[i].mpXy || faces[i].pointCount < 468) continue;
+            if (math::FaceOcclusionSolver::boundsFromLandmarks(faces[i].mpXy, faces[i].pointCount, secFb, nullptr, aspect)) {
+                foundSec = true;
+                break;
+            }
+        }
         std::lock_guard<std::mutex> lock(auxMutex_);
         hasLatestFaceBounds_ = false;
         latestFaceRollRad_ = 0.0f;
+        hasLatestSecFaceBounds_ = foundSec;
+        if (foundSec) latestSecFaceBounds_ = secFb;
     } else if (valid == 0) {
         std::lock_guard<std::mutex> lock(auxMutex_);
         hasLatestFaceBounds_ = false;
@@ -879,10 +904,12 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     Vec4 handShield{-10.0f, -10.0f, -10.0f, -10.0f};
     int particleQuads = 0;
     bool faceBoundsAlive = false;
+    bool secFaceBoundsAlive = false;
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
         exprReaction = expressionBus_.latest();
         faceBoundsAlive = hasLatestFaceBounds_;
+        secFaceBoundsAlive = hasLatestSecFaceBounds_;
         handShield = handShieldCoords_;
         if (activeGestureUntilMs_ != kTimeInvalid && nowMs <= activeGestureUntilMs_) {
             activeGesture = activeGesture_;
@@ -903,6 +930,7 @@ rhi::TextureId LiveBeautyEngine::processFrame(
             } else {
                 device_.updateTexture2D(autoOccTex_, occS, occS, rhi::TextureFormat::kR8, stagedOccMask_.data());
             }
+            autoOccValid_ = (autoOccTex_ != rhi::kInvalidTexture);
             autoOccTsMs_ = stagedOccTsMs_;
             lowerFaceOcc_ = stagedLowerFaceOcc_;
             secLowerFaceOcc_ = stagedSecLowerFaceOcc_;
@@ -948,11 +976,80 @@ rhi::TextureId LiveBeautyEngine::processFrame(
         }
     }
 
+    // v3.9.12 (#15): Evaluate trigger-gated stickers/AR3D and residual load fading BEFORE pushing FrameDelayRing
+    // so dormant trigger bundles don't pay ring copies or misreport displayedTimestampMs on bypass frames.
+    std::array<math::StickerLayerConfig, math::kMaxStickerLayers> modulatedStickers = stickers_;
+    bool hasActiveSticker = false;
+    for (int i = 0; i < stickerCount_; ++i) {
+        if (!modulatedStickers[i].enabled) continue;
+        if (stickerTriggers_[i] != bundle::BundleTriggerRule::kAlways) {
+            const float gain = bundle::EffectBundleParser::evaluateTriggerGain(
+                stickerTriggers_[i], exprReaction, activeGesture);
+            modulatedStickers[i].opacity *= gain;
+            if (modulatedStickers[i].opacity <= 1e-4f) modulatedStickers[i].enabled = false;
+        }
+        if (modulatedStickers[i].enabled && modulatedStickers[i].texture != rhi::kInvalidTexture &&
+            modulatedStickers[i].opacity > 1e-4f) {
+            hasActiveSticker = true;
+        }
+    }
+
+    std::array<math::Ar3dAccessoryConfig, math::kMaxAr3dLayers> modulatedAr3d{};
+    bool hasActiveAr3d = false;
+    for (int i = 0; i < ar3dCount_; ++i) {
+        const auto& src = ar3dAccessories_[i];
+        auto& dst = modulatedAr3d[i];
+        dst.enabled = src.enabled;
+        dst.anchor = src.anchor;
+        dst.meshPreset = src.meshPreset;
+        dst.texture = src.texture;
+        dst.scale = src.scale;
+        dst.offsetX = src.offsetX;
+        dst.offsetY = src.offsetY;
+        dst.offsetZ = src.offsetZ;
+        dst.yawOffsetRad = src.yawOffsetRad;
+        dst.pitchOffsetRad = src.pitchOffsetRad;
+        dst.rollOffsetRad = src.rollOffsetRad;
+        dst.opacity = src.opacity;
+        dst.textureAspect = src.textureAspect;
+        dst.springStiffness = src.springStiffness;
+        dst.springDamping = src.springDamping;
+        dst.headOcclusion = src.headOcclusion;
+        dst.customVertices = !src.ownedVertices.empty() ? src.ownedVertices.data() : src.customVertices;
+        dst.customVertexCount = !src.ownedVertices.empty() ? static_cast<int>(src.ownedVertices.size()) : src.customVertexCount;
+        dst.customIndices = !src.ownedIndices.empty() ? src.ownedIndices.data() : src.customIndices;
+        dst.customIndexCount = !src.ownedIndices.empty() ? static_cast<int>(src.ownedIndices.size()) : src.customIndexCount;
+        dst.customMeshGeneration = src.customMeshGeneration;
+        if (!dst.enabled) continue;
+        if (ar3dTriggers_[i] != bundle::BundleTriggerRule::kAlways) {
+            const float gain = bundle::EffectBundleParser::evaluateTriggerGain(
+                ar3dTriggers_[i], exprReaction, activeGesture);
+            dst.opacity *= gain;
+            if (dst.opacity <= 1e-4f) {
+                dst.enabled = false;
+                continue;
+            }
+        }
+        if (expressionReactive_) {
+            dst.scale *= exprReaction.scaleMultiplier;
+            dst.offsetY += exprReaction.offsetYBoost;
+            dst.opacity = detail::clampf(dst.opacity * exprReaction.opacityBoost, 0.0f, 1.0f);
+        }
+        if (dst.enabled && dst.texture != rhi::kInvalidTexture && dst.opacity > 1e-4f) {
+            hasActiveAr3d = true;
+        }
+    }
+
+    const float resLoadKeep = loadFades_.body();
+    const bool hasAnyPotentialResidual =
+        (aiResidualTex_ != rhi::kInvalidTexture && aiResidualStrength_ * resLoadKeep > 1e-4f) ||
+        (autoResidualIsExternal_ && autoResidualTex_ != rhi::kInvalidTexture && autoResidualStrength_ * resLoadKeep > 1e-4f) ||
+        (config_.blemishRemove > 0.05f && faceBoundsAlive && autoResidualTex_ != rhi::kInvalidTexture &&
+         autoResidualStrength_ * resLoadKeep > 1e-4f);
+
     const bool processing = config_.isProcessing() ||
         (config_.enabled && !config_.compareOriginal &&
-         (stickerCount_ > 0 || ar3dCount_ > 0 || particleQuads > 0 ||
-          (aiResidualTex_ != rhi::kInvalidTexture && aiResidualStrength_ > 1e-4f) ||
-          (autoResidualTex_ != rhi::kInvalidTexture && autoResidualStrength_ > 1e-4f)));
+         (hasActiveSticker || hasActiveAr3d || particleQuads > 0 || hasAnyPotentialResidual));
 
     // Optional cross-backend FrameDelayRing (0..4 frames; aligns displayed camera frame with async MediaPipe landmarks)
     rhi::TextureId displayTex = inputTexture;
@@ -1035,20 +1132,21 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     }
     const float shakeGate = shaking ? 0.0f : 1.0f;
 
-    auto computePoseAffine = [&](int64_t stamp, std::array<float, math::HairMaskTuning::kAffineSize>& outAff) -> bool {
+    auto computePoseAffineFor = [&](const math::FaceTimeline& tl, const float* st41, int64_t stamp,
+                                    std::array<float, math::HairMaskTuning::kAffineSize>& outAff) -> bool {
         math::HairMaskTuning::identity(outAff.data());
-        if (state41 == nullptr || stamp == kTimeInvalid) return true;
+        if (st41 == nullptr || stamp == kTimeInvalid) return true;
         float poseDisplay[math::HairMaskTuning::kPoseSize];
         for (int i = 0; i < math::HairMaskTuning::kPoseSize; ++i) {
-            poseDisplay[i] = state41[22 + i];
+            poseDisplay[i] = st41[22 + i];
         }
         float poseMask[math::HairMaskTuning::kPoseSize];
-        const int64_t newest = primaryTl.latest();
+        const int64_t newest = tl.latest();
         bool hasMaskPose = false;
         if (newest != kTimeInvalid) {
             if (stamp <= newest) {
-                hasMaskPose = primaryTl.poseAt(stamp, poseMask);
-            } else if (primaryTl.poseAt(newest, poseMask)) {
+                hasMaskPose = tl.poseAt(stamp, poseMask);
+            } else if (tl.poseAt(newest, poseMask)) {
                 if (displayTsMs > newest) {
                     const float g = std::min(1.0f,
                         static_cast<float>(stamp - newest) / static_cast<float>(displayTsMs - newest));
@@ -1069,14 +1167,26 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     math::HairMaskTuning::identity(hairAffine.data());
     bool hairAffineValid = true;
     if (hasHairTex && hairLevel > 1e-4f) {
-        hairAffineValid = computePoseAffine(effHairStamp, hairAffine);
+        hairAffineValid = computePoseAffineFor(primaryTl, state41, effHairStamp, hairAffine);
     }
 
     std::array<float, math::HairMaskTuning::kAffineSize> occAffine{};
     math::HairMaskTuning::identity(occAffine.data());
     bool occAffineValid = true;
-    if (autoOccTex_ != rhi::kInvalidTexture && autoOccTsMs_ != kTimeInvalid) {
-        occAffineValid = computePoseAffine(autoOccTsMs_, occAffine);
+    bool secOccAffineValid = true;
+    if (autoOccValid_ && autoOccTex_ != rhi::kInvalidTexture && autoOccTsMs_ != kTimeInvalid) {
+        if (hasMesh && !(hasSecMesh && effectiveMaxFaces >= 2)) {
+            occAffineValid = computePoseAffineFor(primaryTl, state41, autoOccTsMs_, occAffine);
+        } else if (!hasMesh && hasSecMesh && effectiveMaxFaces >= 2) {
+            secOccAffineValid = computePoseAffineFor(secondaryTl, secState41, autoOccTsMs_, occAffine);
+        } else if (hasMesh && hasSecMesh && effectiveMaxFaces >= 2) {
+            // Dual-face active: check motion validity independently, keep screen-space identity affine for shared
+            // occlusionMaskTex so primary head shift never displaces the secondary person's occlusion mask (#13).
+            std::array<float, math::HairMaskTuning::kAffineSize> tmpAff{};
+            occAffineValid = computePoseAffineFor(primaryTl, state41, autoOccTsMs_, tmpAff);
+            secOccAffineValid = computePoseAffineFor(secondaryTl, secState41, autoOccTsMs_, tmpAff);
+            math::HairMaskTuning::identity(occAffine.data());
+        }
     }
 
     rhi::FrameInputs in{};
@@ -1171,31 +1281,46 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     if (occlusionMaskTex_ != rhi::kInvalidTexture) {
         in.occlusionMaskTex = occlusionMaskTex_;
         in.occlusionShown = 1.0f;
-    } else if (wantLowerOccGate && (faceBoundsAlive || semanticOccAlive) && hasMesh && autoOccTex_ != rhi::kInvalidTexture) {
+    } else if (wantLowerOccGate && autoOccValid_ && autoOccTex_ != rhi::kInvalidTexture) {
         const float occFresh = (autoOccTsMs_ != kTimeInvalid)
             ? math::HairMaskTuning::fresh(static_cast<float>(autoOccTsMs_ - displayTsMs))
             : 1.0f;
-        const float occMotionKeep = (occAffineValid ? 1.0f : 0.0f) * shakeGate * in.steadyFace;
-        const float occShown = detail::clampf(occFresh * occMotionKeep, 0.0f, 1.0f);
-        if (wantMakeupOcc) {
-            in.occlusionShown = occShown;
-            in.occlusionMaskTex = (occShown > 1e-4f) ? autoOccTex_ : rhi::kInvalidTexture;
+        // v3.9.12 (#12/#13): Decouple primary & secondary face occlusion gating so secondary face
+        // retains hand/cup lower-face gating even when primary is missing or moving quickly.
+        const bool priOccAlive = hasMesh && (faceBoundsAlive || semanticOccAlive);
+        const bool secOccAlive = hasSecMesh && effectiveMaxFaces >= 2 && (secFaceBoundsAlive || semanticOccAlive);
+        float priOccShown = 0.0f;
+        if (priOccAlive) {
+            const float occMotionKeep = (occAffineValid ? 1.0f : 0.0f) * shakeGate * in.steadyFace;
+            priOccShown = detail::clampf(occFresh * occMotionKeep, 0.0f, 1.0f);
+            if (priOccShown > 1e-4f) {
+                in.lowerMakeupKeep = math::BeautyQualityTuning::lowerFaceMakeupKeep(lowerFaceOcc_ * priOccShown);
+            }
         }
-        if (occShown > 1e-4f) {
-            in.lowerMakeupKeep = math::BeautyQualityTuning::lowerFaceMakeupKeep(lowerFaceOcc_ * occShown);
-            if (hasSecMesh && effectiveMaxFaces >= 2) {
-                const float secOccShown = detail::clampf(occFresh * shakeGate * in.secondaryFace.steadyFace, 0.0f, 1.0f);
+        float secOccShown = 0.0f;
+        if (secOccAlive) {
+            const float secMotionKeep = (secOccAffineValid ? 1.0f : 0.0f) * shakeGate * in.secondaryFace.steadyFace;
+            secOccShown = detail::clampf(occFresh * secMotionKeep, 0.0f, 1.0f);
+            if (secOccShown > 1e-4f) {
                 in.secondaryFace.lowerMakeupKeep =
                     math::BeautyQualityTuning::lowerFaceMakeupKeep(secLowerFaceOcc_ * secOccShown);
             }
+        }
+        if (wantMakeupOcc) {
+            const float maskOccShown = std::max(priOccShown, secOccShown);
+            in.occlusionShown = maskOccShown;
+            in.occlusionMaskTex = (maskOccShown > 1e-4f) ? autoOccTex_ : rhi::kInvalidTexture;
         }
     }
     in.hairShown = effHairShown;
     in.hairBgShown = effHairBgShown;
     in.hairAffine = hairAffine;
+    const bool dualFacesForOcc = hasMesh && hasSecMesh && effectiveMaxFaces >= 2;
     const bool useAutoOccAffine = (in.occlusionMaskTex == autoOccTex_ &&
+                                   autoOccValid_ &&
                                    autoOccTex_ != rhi::kInvalidTexture &&
-                                   autoOccTsMs_ != kTimeInvalid);
+                                   autoOccTsMs_ != kTimeInvalid &&
+                                   !dualFacesForOcc);
     if (useAutoOccAffine) {
         in.occAffine = occAffine;
         in.hasOccAffine = true;
@@ -1206,7 +1331,6 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     in.ambientRgb = ambientRgb_;
     const bool wantAutoResidual = config_.enabled && !config_.compareOriginal &&
                                   config_.blemishRemove > 0.05f;
-    const float resLoadKeep = loadFades_.body();
     if (aiResidualTex_ != rhi::kInvalidTexture && aiResidualStrength_ * resLoadKeep > 1e-4f) {
         in.aiResidualTex = aiResidualTex_;
         in.aiResidualRect = aiResidualRect_;
@@ -1237,61 +1361,9 @@ rhi::TextureId LiveBeautyEngine::processFrame(
             in.aiResidualStrength = effResStrength;
         }
     }
-    std::array<math::StickerLayerConfig, math::kMaxStickerLayers> modulatedStickers = stickers_;
-    for (int i = 0; i < stickerCount_; ++i) {
-        if (!modulatedStickers[i].enabled) continue;
-        if (stickerTriggers_[i] != bundle::BundleTriggerRule::kAlways) {
-            const float gain = bundle::EffectBundleParser::evaluateTriggerGain(
-                stickerTriggers_[i], exprReaction, activeGesture);
-            modulatedStickers[i].opacity *= gain;
-            if (modulatedStickers[i].opacity <= 1e-4f) modulatedStickers[i].enabled = false;
-        }
-    }
     in.stickers = modulatedStickers;
     in.stickerCount = stickerCount_;
-
-    // Populate FrameInputs::ar3dAccessories without deep-copying ownedVertices/ownedIndices vectors per frame;
-    // pass stable non-owning pointers into ar3dAccessories_[i] (alive for the entire pipeline_.render() call).
-    for (int i = 0; i < ar3dCount_; ++i) {
-        const auto& src = ar3dAccessories_[i];
-        auto& dst = in.ar3dAccessories[i];
-        dst.enabled = src.enabled;
-        dst.anchor = src.anchor;
-        dst.meshPreset = src.meshPreset;
-        dst.texture = src.texture;
-        dst.scale = src.scale;
-        dst.offsetX = src.offsetX;
-        dst.offsetY = src.offsetY;
-        dst.offsetZ = src.offsetZ;
-        dst.yawOffsetRad = src.yawOffsetRad;
-        dst.pitchOffsetRad = src.pitchOffsetRad;
-        dst.rollOffsetRad = src.rollOffsetRad;
-        dst.opacity = src.opacity;
-        dst.textureAspect = src.textureAspect;
-        dst.springStiffness = src.springStiffness;
-        dst.springDamping = src.springDamping;
-        dst.headOcclusion = src.headOcclusion;
-        dst.customVertices = !src.ownedVertices.empty() ? src.ownedVertices.data() : src.customVertices;
-        dst.customVertexCount = !src.ownedVertices.empty() ? static_cast<int>(src.ownedVertices.size()) : src.customVertexCount;
-        dst.customIndices = !src.ownedIndices.empty() ? src.ownedIndices.data() : src.customIndices;
-        dst.customIndexCount = !src.ownedIndices.empty() ? static_cast<int>(src.ownedIndices.size()) : src.customIndexCount;
-        dst.customMeshGeneration = src.customMeshGeneration;
-        if (!dst.enabled) continue;
-        if (ar3dTriggers_[i] != bundle::BundleTriggerRule::kAlways) {
-            const float gain = bundle::EffectBundleParser::evaluateTriggerGain(
-                ar3dTriggers_[i], exprReaction, activeGesture);
-            dst.opacity *= gain;
-            if (dst.opacity <= 1e-4f) {
-                dst.enabled = false;
-                continue;
-            }
-        }
-        if (expressionReactive_) {
-            dst.scale *= exprReaction.scaleMultiplier;
-            dst.offsetY += exprReaction.offsetYBoost;
-            dst.opacity = detail::clampf(dst.opacity * exprReaction.opacityBoost, 0.0f, 1.0f);
-        }
-    }
+    in.ar3dAccessories = modulatedAr3d;
     in.ar3dCount = ar3dCount_;
     in.particleVertices = (particleQuads > 0) ? particleVerts_.data() : nullptr;
     in.particleQuadCount = particleQuads;
@@ -1329,7 +1401,10 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     stats_.activePassesMask = pipeline_.lastActivePassesMask() | (delayFrames > 0 ? rhi::kPassFrameDelay : 0u);
     stats_.frameCount++;
     stats_.activeFaces = faces_.activeFaceCount();
-    stats_.displayedTimestampMs = displayTsMs;
+    // v3.9.12 (#15): If render() bypassed writing outputRt (host will present raw inputTexture directly),
+    // report frameTimestampMs instead of an older delayed displayTsMs so A/V timestamps stay aligned.
+    const bool bypassedExternalFbo = (outputRt != rhi::kInvalidRenderTarget && !pipeline_.lastWroteOutputRt());
+    stats_.displayedTimestampMs = bypassedExternalFbo ? frameTimestampMs : displayTsMs;
 
     return outTex;
 }

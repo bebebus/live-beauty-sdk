@@ -828,9 +828,9 @@ fragment float4 fs_composite_pro(QuadOut in [[stage_in]],
         float priPres = clamp(uFrame.w - 8.0f, 0.0f, 1.0f);
         float secPres = (uEye1.z > 0.5f) ? clamp(uEyeMask1.w, 0.0f, 1.0f) : 0.0f;
         float dPri = (uOval.z > 0.001f && uOval.w > 0.001f)
-            ? ellipseE(uv, uOval, float2(uEye0.w, uEye1.w), max(uFrame.z, 0.0001f)) : 1e6f;
+            ? ellipseE(uv, uOval, float2(uEye0.w, uEye1.w), max(uFrame.z, 0.0001f)) : 100.0f;
         float dSec = (uEye1.z > 0.5f && uEyeMask0.z > 0.001f && uEyeMask0.w > 0.001f)
-            ? ellipseE(uv, uEyeMask0, uEyeMask1.xy, max(uFrame.z, 0.0001f)) : 1e6f;
+            ? ellipseE(uv, uEyeMask0, uEyeMask1.xy, max(uFrame.z, 0.0001f)) : 100.0f;
         float localPres = (dSec < dPri) ? secPres : priPres;
         pres = localPres;
         faceM = sem.r;
@@ -1153,9 +1153,13 @@ fragment float4 fs_bg_mix(QuadOut in [[stage_in]],
     float person = tex2.sample(kLinearClamp, muv).r;
     float4 blurSample = tex1.sample(kLinearClamp, muv);
     float3 blurred = blurSample.a > 0.02f ? clamp(blurSample.rgb / blurSample.a, 0.0f, 1.0f) : color.rgb;
-    float rFace = sqrt(ellipseE(in.uv, uni.u[1], uni.u[2].xy, max(uni.u[2].z, 0.0001f)));
-    float head = 1.0f - smoothstep(2.0f, 2.8f, rFace);
-    float faceCore = (1.0f - smoothstep(0.84f, 1.08f, rFace)) * clamp(uni.u[2].w, 0.0f, 1.0f) * 0.98f;
+    float head = 0.0f;
+    float faceCore = 0.0f;
+    if (uni.u[2].w > 0.001f) {
+        float rFace = sqrt(ellipseE(in.uv, uni.u[1], uni.u[2].xy, max(uni.u[2].z, 0.0001f)));
+        head = 1.0f - smoothstep(2.0f, 2.8f, rFace);
+        faceCore = (1.0f - smoothstep(0.84f, 1.08f, rFace)) * clamp(uni.u[2].w, 0.0f, 1.0f) * 0.98f;
+    }
     if (uni.u[4].z > 0.001f) {
         float rFace2 = sqrt(ellipseE(in.uv, uni.u[3], uni.u[4].xy, max(uni.u[2].z, 0.0001f)));
         head = max(head, 1.0f - smoothstep(2.0f, 2.8f, rFace2));
@@ -1235,9 +1239,15 @@ fragment float4 fs_bg_hair_merge(QuadOut in [[stage_in]],
                         uni.u[1].x * in.uv.x + uni.u[1].y * in.uv.y + uni.u[1].z);
     float inBounds = step(0.0f, muv.x) * step(muv.x, 1.0f) * step(0.0f, muv.y) * step(muv.y, 1.0f);
     float hair = tex1.sample(kLinearClamp, toMtlUv(muv)).r * inBounds;
-    float head = uni.u[3].w > 0.5f
-        ? (1.0f - smoothstep(2.0f, 2.8f, sqrt(ellipseE(in.uv, uni.u[2], uni.u[3].xy, max(uni.u[3].z, 0.0001f)))))
-        : 1.0f;
+    bool hasPri = (uni.u[3].w > 0.5f);
+    bool hasSec = (uni.u[5].z > 0.5f);
+    float head = 1.0f;
+    if (hasPri || hasSec) {
+        float asp = max(uni.u[3].z, 0.0001f);
+        head = 0.0f;
+        if (hasPri) head = max(head, 1.0f - smoothstep(2.0f, 2.8f, sqrt(ellipseE(in.uv, uni.u[2], uni.u[3].xy, asp))));
+        if (hasSec) head = max(head, 1.0f - smoothstep(2.0f, 2.8f, sqrt(ellipseE(in.uv, uni.u[4], uni.u[5].xy, asp))));
+    }
     float merged = max(person, head * uni.u[0].w * smoothstep(0.30f, 0.65f, hair));
     return float4(merged, merged, merged, 1.0f);
 }

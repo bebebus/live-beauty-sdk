@@ -50,7 +50,9 @@ internal class LiveBeautyCppEngine(
     override val latencyFrames: Int
         get() = frameDelayFrames.coerceIn(0, 4)
 
-    private var handle: Long = 0L
+    private val lifecycleLock = Any()
+    private val extLock = Any()
+    @Volatile private var handle: Long = 0L
     private var appContext: Context? = null
     private var assets: AssetManager? = null
     private var currentConfig: VideoEffectsConfig = VideoEffectsConfig.original
@@ -120,6 +122,8 @@ internal class LiveBeautyCppEngine(
     @Volatile private var maxFaces = 1
     @Volatile private var frameDelayFrames = 0
     private var pipelineOptionsDirty = false
+    private var cameraShaking = false
+    private var cameraShakingDirty = false
 
     private val light = LowLightDetector()
     private var lastLightSampleMs = Long.MIN_VALUE
@@ -141,7 +145,9 @@ internal class LiveBeautyCppEngine(
         if (created == 0L) {
             throw IllegalStateException("NativeBeautyBridge.nativeCreate returned 0")
         }
-        handle = created
+        synchronized(lifecycleLock) {
+            handle = created
+        }
         appContext = context.applicationContext
         assets = lutAssets ?: appContext?.assets
         resetPending.set(false)
@@ -162,12 +168,15 @@ internal class LiveBeautyCppEngine(
         lightHealthy = true
         lightLuma = Float.NaN
         invalidateBoundAssets()
-        virtualBgDirty = (virtualBgMode != VirtualBackgroundMode.NONE || virtualBgTex != 0)
-        stickersDirty = stickers.any { it != null }
-        ar3dDirty = ar3dAccessories.any { it != null }
-        occlusionDirty = (occlusionMaskTex != 0)
-        aiResidualDirty = (aiResidualTex != 0 && aiResidualStrength > 0f)
-        pipelineOptionsDirty = (maxFaces != 1 || frameDelayFrames != 0)
+        synchronized(extLock) {
+            virtualBgDirty = (virtualBgMode != VirtualBackgroundMode.NONE || virtualBgTex != 0)
+            stickersDirty = stickers.any { it != null }
+            ar3dDirty = ar3dAccessories.any { it != null }
+            occlusionDirty = (occlusionMaskTex != 0)
+            aiResidualDirty = (aiResidualTex != 0 && aiResidualStrength > 0f)
+            pipelineOptionsDirty = (maxFaces != 1 || frameDelayFrames != 0)
+            cameraShakingDirty = cameraShaking
+        }
         // P4: Automatically report GPU renderer + CPU cores + RAM for hardware tier classification
         val renderer = try { glGetString(GL_RENDERER) ?: "" } catch (_: Exception) { "" }
         val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
@@ -214,31 +223,39 @@ internal class LiveBeautyCppEngine(
         mode: VirtualBackgroundMode = VirtualBackgroundMode.VIRTUAL_IMAGE,
         strength: Float = 1.0f,
     ) {
-        virtualBgTex = glTextureId
-        virtualBgAspect = aspect
-        virtualBgMode = if (glTextureId == 0 && (mode == VirtualBackgroundMode.VIRTUAL_IMAGE || mode == VirtualBackgroundMode.VIRTUAL_BLUR)) {
-            VirtualBackgroundMode.NONE
-        } else {
-            mode
+        synchronized(extLock) {
+            virtualBgTex = glTextureId
+            virtualBgAspect = aspect
+            virtualBgMode = if (glTextureId == 0 && (mode == VirtualBackgroundMode.VIRTUAL_IMAGE || mode == VirtualBackgroundMode.VIRTUAL_BLUR)) {
+                VirtualBackgroundMode.NONE
+            } else {
+                mode
+            }
+            virtualBgStrength = strength.coerceIn(0f, 1f)
+            virtualBgDirty = true
         }
-        virtualBgStrength = strength.coerceIn(0f, 1f)
-        virtualBgDirty = true
     }
 
     fun setSticker(slot: Int, sticker: LiveBeautySticker?) {
         if (slot !in 0 until MAX_STICKERS) return
-        stickers[slot] = sticker
-        stickersDirty = true
+        synchronized(extLock) {
+            stickers[slot] = sticker
+            stickersDirty = true
+        }
     }
 
     fun clearStickers() {
-        stickers.fill(null)
-        stickersDirty = true
+        synchronized(extLock) {
+            stickers.fill(null)
+            stickersDirty = true
+        }
     }
 
     fun setOcclusionMaskTexture(glTextureId: Int) {
-        occlusionMaskTex = glTextureId
-        occlusionDirty = true
+        synchronized(extLock) {
+            occlusionMaskTex = glTextureId
+            occlusionDirty = true
+        }
     }
 
     fun setAiResidualTexture(
@@ -249,42 +266,47 @@ internal class LiveBeautyCppEngine(
         roiHeight: Float = 1f,
         strength: Float = 1f,
     ) {
-        aiResidualTex = glTextureId
-        aiRoiLeft = roiLeft
-        aiRoiTop = roiTop
-        aiRoiWidth = roiWidth
-        aiRoiHeight = roiHeight
-        aiResidualStrength = strength.coerceIn(0f, 1f)
-        aiResidualDirty = true
+        synchronized(extLock) {
+            aiResidualTex = glTextureId
+            aiRoiLeft = roiLeft
+            aiRoiTop = roiTop
+            aiRoiWidth = roiWidth
+            aiRoiHeight = roiHeight
+            aiResidualStrength = strength.coerceIn(0f, 1f)
+            aiResidualDirty = true
+        }
     }
 
     fun setAr3dAccessory(slot: Int, accessory: LiveBeautyAr3dAccessory?) {
         if (slot !in 0 until MAX_STICKERS) return
-        ar3dAccessories[slot] = accessory
-        ar3dDirty = true
+        synchronized(extLock) {
+            ar3dAccessories[slot] = accessory
+            ar3dDirty = true
+        }
     }
 
     fun clearAr3dAccessories() {
-        ar3dAccessories.fill(null)
-        ar3dDirty = true
+        synchronized(extLock) {
+            ar3dAccessories.fill(null)
+            ar3dDirty = true
+        }
     }
 
-    /** 配置双人同屏人数上限（1..2）与零滞后帧对齐环帧数（0..2）。 */
+    /** 配置双人同屏人数上限（1..2）与零滞后帧对齐环帧数（0..4）。 */
     fun setPipelineOptions(maxFaces: Int = 1, frameDelayFrames: Int = 0) {
         val clampedFaces = maxFaces.coerceIn(1, 2)
         val clampedDelay = frameDelayFrames.coerceIn(0, 4)
-        if (this.maxFaces != clampedFaces) {
+        synchronized(extLock) {
             this.maxFaces = clampedFaces
-            faceWorker?.setMaxFaces(clampedFaces)
+            this.frameDelayFrames = clampedDelay
+            pipelineOptionsDirty = true
         }
-        this.frameDelayFrames = clampedDelay
-        pipelineOptionsDirty = true
     }
 
     fun setCameraShaking(shaking: Boolean) {
-        val h = handle
-        if (h != 0L) {
-            try { NativeBeautyBridge.nativeSetCameraShaking(h, shaking) } catch (_: Throwable) {}
+        synchronized(extLock) {
+            cameraShaking = shaking
+            cameraShakingDirty = true
         }
     }
 
@@ -340,12 +362,12 @@ internal class LiveBeautyCppEngine(
             lastBodySampleMs = Long.MIN_VALUE
         }
 
-        syncDynamicExtensions(h)
+        val extState = syncDynamicExtensions(h)
 
         val cfg = currentConfig
-        val hasStickers = stickers.any { it != null && it.enabled && it.glTextureId != 0 }
-        val hasAr3d = ar3dAccessories.any { it != null && it.enabled && it.glTextureId != 0 }
-        val wantVirtualBg = (virtualBgMode == VirtualBackgroundMode.VIRTUAL_IMAGE || virtualBgMode == VirtualBackgroundMode.VIRTUAL_BLUR) && virtualBgTex != 0
+        val hasStickers = extState.hasStickers
+        val hasAr3d = extState.hasAr3d
+        val wantVirtualBg = extState.wantVirtualBg
         val wantFace = faceHealthy && (needsFace(cfg) || (cfg.enabled && !cfg.compareOriginal && (hasStickers || hasAr3d)))
         val wantBody = bodyHealthy && needsBody(cfg)
         val wantSeg = segHealthy && (needsSegmentation(cfg) || (cfg.enabled && !cfg.compareOriginal && wantVirtualBg))
@@ -354,50 +376,41 @@ internal class LiveBeautyCppEngine(
         val wantBlendshapes = cfg.enabled && !cfg.compareOriginal && (hasStickers || hasAr3d)
         faceWorker?.setOutputBlendshapes(wantBlendshapes)
 
+        // v3.9.12 (#10): Convert OES external texture into 2D texture upfront so ML sampling
+        // (face, body, aux, segmentation, hair, low-light) runs identically on processOes().
+        val input2dTex = if (isOes) {
+            val converted = NativeBeautyBridge.nativeConvertOesTo2D(h, texId, stMatrix16, width, height)
+            if (converted == 0) return 0
+            converted
+        } else {
+            texId
+        }
+
         consumeFaceResult(h, wantFace)
         consumeBodyResult(h, wantBody)
         val activeMaskTex = consumePersonMask(wantSeg, frameTsMs, nowMs)
         val (activeHairTex, activeHairStamp) = consumeHairMask(wantHair, frameTsMs, nowMs)
 
-        if (!isOes) {
-            driveSampling(h, texId, width, height, frameTsMs, nowMs, wantFace, wantBody, wantSeg, wantHair, wantBlendshapes)
-        }
+        driveSampling(h, input2dTex, width, height, frameTsMs, nowMs, wantFace, wantBody, wantSeg, wantHair, wantBlendshapes)
 
         val activeLutTex = updateLutTexture(cfg, nowMs)
         if (wantMakeup) updateMakeupAtlases()
         syncNativeAssets(h, activeLutTex)
 
         val ratio = try { bitrateRatio() } catch (_: Exception) { 1f }
-        val outTex = if (isOes) {
-            NativeBeautyBridge.nativeProcessOesFrame(
-                handle = h,
-                oesGlTex = texId,
-                stMatrix16 = stMatrix16,
-                width = width,
-                height = height,
-                frameTsMs = frameTsMs,
-                nowMs = nowMs,
-                personMaskGlTex = activeMaskTex,
-                hairMaskGlTex = activeHairTex,
-                hairMaskStampMs = activeHairStamp,
-                lightLuma = lightLuma,
-                bitrateRatio = ratio,
-            )
-        } else {
-            NativeBeautyBridge.nativeProcessFrameEx(
-                handle = h,
-                inputGlTex = texId,
-                width = width,
-                height = height,
-                frameTsMs = frameTsMs,
-                nowMs = nowMs,
-                personMaskGlTex = activeMaskTex,
-                hairMaskGlTex = activeHairTex,
-                hairMaskStampMs = activeHairStamp,
-                lightLuma = lightLuma,
-                bitrateRatio = ratio,
-            )
-        }
+        val outTex = NativeBeautyBridge.nativeProcessFrameEx(
+            handle = h,
+            inputGlTex = input2dTex,
+            width = width,
+            height = height,
+            frameTsMs = frameTsMs,
+            nowMs = nowMs,
+            personMaskGlTex = activeMaskTex,
+            hairMaskGlTex = activeHairTex,
+            hairMaskStampMs = activeHairStamp,
+            lightLuma = lightLuma,
+            bitrateRatio = ratio,
+        )
 
         NativeBeautyBridge.nativeGetStats(h, statsScratch)
         cachedStats = BeautyPerfStats.fromRaw(statsScratch)
@@ -406,29 +419,120 @@ internal class LiveBeautyCppEngine(
         glDisable(GL_BLEND)
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D, 0)
-        return if (outTex != 0) outTex else if (isOes) 0 else texId
+        return if (outTex != 0) outTex else if (isOes) input2dTex else texId
     }
 
-    private fun syncDynamicExtensions(h: Long) {
-        if (virtualBgDirty) {
-            virtualBgDirty = false
+    private data class ExtensionSnapshot(
+        val hasStickers: Boolean,
+        val hasAr3d: Boolean,
+        val wantVirtualBg: Boolean,
+    )
+
+    private fun syncDynamicExtensions(h: Long): ExtensionSnapshot {
+        var doVbg = false
+        var vbgTex = 0
+        var vbgAspect = 0f
+        var vbgMode = VirtualBackgroundMode.NONE
+        var vbgStrength = 1f
+
+        var doPipeOpts = false
+        var optMaxFaces = 1
+        var optDelayFrames = 0
+
+        var doShaking = false
+        var shakingVal = false
+
+        var doStickers = false
+        var stickerCopy: Array<LiveBeautySticker?>? = null
+
+        var doAr3d = false
+        var ar3dCopy: Array<LiveBeautyAr3dAccessory?>? = null
+
+        var doOcc = false
+        var occTex = 0
+
+        var doAiRes = false
+        var resTex = 0
+        var resL = 0f
+        var resT = 0f
+        var resW = 1f
+        var resH = 1f
+        var resStr = 0f
+
+        val hasStickers: Boolean
+        val hasAr3d: Boolean
+        val wantVirtualBg: Boolean
+
+        synchronized(extLock) {
+            if (virtualBgDirty) {
+                virtualBgDirty = false
+                doVbg = true
+                vbgTex = virtualBgTex
+                vbgAspect = virtualBgAspect
+                vbgMode = virtualBgMode
+                vbgStrength = virtualBgStrength
+            }
+            if (pipelineOptionsDirty) {
+                pipelineOptionsDirty = false
+                doPipeOpts = true
+                optMaxFaces = maxFaces
+                optDelayFrames = frameDelayFrames
+            }
+            if (cameraShakingDirty) {
+                cameraShakingDirty = false
+                doShaking = true
+                shakingVal = cameraShaking
+            }
+            if (stickersDirty) {
+                stickersDirty = false
+                doStickers = true
+                stickerCopy = stickers.copyOf()
+            }
+            if (ar3dDirty) {
+                ar3dDirty = false
+                doAr3d = true
+                ar3dCopy = ar3dAccessories.copyOf()
+            }
+            if (occlusionDirty) {
+                occlusionDirty = false
+                doOcc = true
+                occTex = occlusionMaskTex
+            }
+            if (aiResidualDirty) {
+                aiResidualDirty = false
+                doAiRes = true
+                resTex = aiResidualTex
+                resL = aiRoiLeft
+                resT = aiRoiTop
+                resW = aiRoiWidth
+                resH = aiRoiHeight
+                resStr = aiResidualStrength
+            }
+            hasStickers = stickers.any { it != null && it.enabled && it.glTextureId != 0 }
+            hasAr3d = ar3dAccessories.any { it != null && it.enabled && it.glTextureId != 0 }
+            wantVirtualBg = (virtualBgMode == VirtualBackgroundMode.VIRTUAL_IMAGE || virtualBgMode == VirtualBackgroundMode.VIRTUAL_BLUR) && virtualBgTex != 0
+        }
+
+        if (doVbg) {
             NativeBeautyBridge.nativeSetVirtualBackground(
                 handle = h,
-                bgGlTex = virtualBgTex,
-                bgAspect = virtualBgAspect,
-                mode = virtualBgMode.wireName,
-                strength = virtualBgStrength,
+                bgGlTex = vbgTex,
+                bgAspect = vbgAspect,
+                mode = vbgMode.wireName,
+                strength = vbgStrength,
             )
         }
-        if (pipelineOptionsDirty) {
-            pipelineOptionsDirty = false
-            NativeBeautyBridge.nativeSetPipelineOptions(h, maxFaces, frameDelayFrames)
+        if (doPipeOpts) {
+            faceWorker?.setMaxFaces(optMaxFaces)
+            NativeBeautyBridge.nativeSetPipelineOptions(h, optMaxFaces, optDelayFrames)
         }
-        if (stickersDirty) {
-            stickersDirty = false
+        if (doShaking) {
+            try { NativeBeautyBridge.nativeSetCameraShaking(h, shakingVal) } catch (_: Throwable) {}
+        }
+        if (doStickers && stickerCopy != null) {
             NativeBeautyBridge.nativeClearStickers(h)
             for (slot in 0 until MAX_STICKERS) {
-                val s = stickers[slot] ?: continue
+                val s = stickerCopy!![slot] ?: continue
                 if (s.enabled && s.glTextureId != 0) {
                     NativeBeautyBridge.nativeSetSticker(
                         handle = h,
@@ -446,11 +550,10 @@ internal class LiveBeautyCppEngine(
                 }
             }
         }
-        if (ar3dDirty) {
-            ar3dDirty = false
+        if (doAr3d && ar3dCopy != null) {
             NativeBeautyBridge.nativeClearAr3dAccessories(h)
             for (slot in 0 until MAX_STICKERS) {
-                val a = ar3dAccessories[slot] ?: continue
+                val a = ar3dCopy!![slot] ?: continue
                 if (a.enabled && a.glTextureId != 0) {
                     NativeBeautyBridge.nativeSetAr3dAccessoryEx(
                         handle = h,
@@ -476,16 +579,13 @@ internal class LiveBeautyCppEngine(
                 }
             }
         }
-        if (occlusionDirty) {
-            occlusionDirty = false
-            NativeBeautyBridge.nativeSetOcclusionMask(h, occlusionMaskTex)
+        if (doOcc) {
+            NativeBeautyBridge.nativeSetOcclusionMask(h, occTex)
         }
-        if (aiResidualDirty) {
-            aiResidualDirty = false
-            NativeBeautyBridge.nativeSetAiResidual(
-                h, aiResidualTex, aiRoiLeft, aiRoiTop, aiRoiWidth, aiRoiHeight, aiResidualStrength,
-            )
+        if (doAiRes) {
+            NativeBeautyBridge.nativeSetAiResidual(h, resTex, resL, resT, resW, resH, resStr)
         }
+        return ExtensionSnapshot(hasStickers = hasStickers, hasAr3d = hasAr3d, wantVirtualBg = wantVirtualBg)
     }
 
     override fun onGlReleased(contextAlive: Boolean) {
@@ -516,8 +616,11 @@ internal class LiveBeautyCppEngine(
         }
         invalidateBoundAssets()
 
-        val h = handle
-        handle = 0L
+        val h = synchronized(lifecycleLock) {
+            val prev = handle
+            handle = 0L
+            prev
+        }
         if (h != 0L) {
             try { NativeBeautyBridge.nativeReleaseGpu(h, contextAlive) } catch (_: Exception) {}
             try { NativeBeautyBridge.nativeDestroy(h, contextAlive) } catch (_: Exception) {}

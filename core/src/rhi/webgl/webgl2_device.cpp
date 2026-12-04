@@ -345,9 +345,12 @@ TextureId WebGl2Device::createTexture2D(int width, int height, TextureFormat for
         : (format == TextureFormat::kRgba16f ? static_cast<int>(kGlRgba16f) : static_cast<int>(kGlRgba8));
     const uint32_t baseFmt = (format == TextureFormat::kR8) ? kGlRed : kGlRgba;
     const uint32_t dataType = (format == TextureFormat::kRgba16f) ? kGlHalfFloat : kGlUnsignedByte;
-    gl_.pixelStorei(kGlUnpackAlignment, (format == TextureFormat::kR8) ? 1 : 4);
+    int prevAlign = 4;
+    if (gl_.getIntegerv) gl_.getIntegerv(kGlUnpackAlignment, &prevAlign);
+    const int wantAlign = (format == TextureFormat::kR8) ? 1 : 4;
+    if (prevAlign != wantAlign) gl_.pixelStorei(kGlUnpackAlignment, wantAlign);
     gl_.texImage2D(kGlTexture2D, 0, internalFmt, width, height, 0, baseFmt, dataType, pixels);
-    if (format == TextureFormat::kR8) gl_.pixelStorei(kGlUnpackAlignment, 4);
+    if (prevAlign != wantAlign) gl_.pixelStorei(kGlUnpackAlignment, prevAlign);
     gl_.bindTexture(kGlTexture2D, 0);
     const TextureId id = nextId_++;
     textures_[id] = TexRecord{glTex, false};
@@ -361,9 +364,12 @@ void WebGl2Device::updateTexture2D(TextureId tex, int width, int height, Texture
     gl_.bindTexture(kGlTexture2D, glTex);
     const uint32_t baseFmt = (format == TextureFormat::kR8) ? kGlRed : kGlRgba;
     const uint32_t dataType = (format == TextureFormat::kRgba16f) ? kGlHalfFloat : kGlUnsignedByte;
-    gl_.pixelStorei(kGlUnpackAlignment, (format == TextureFormat::kR8) ? 1 : 4);
+    int prevAlign = 4;
+    if (gl_.getIntegerv) gl_.getIntegerv(kGlUnpackAlignment, &prevAlign);
+    const int wantAlign = (format == TextureFormat::kR8) ? 1 : 4;
+    if (prevAlign != wantAlign) gl_.pixelStorei(kGlUnpackAlignment, wantAlign);
     gl_.texSubImage2D(kGlTexture2D, 0, 0, 0, width, height, baseFmt, dataType, pixels);
-    if (format == TextureFormat::kR8) gl_.pixelStorei(kGlUnpackAlignment, 4);
+    if (prevAlign != wantAlign) gl_.pixelStorei(kGlUnpackAlignment, prevAlign);
     gl_.bindTexture(kGlTexture2D, 0);
 }
 

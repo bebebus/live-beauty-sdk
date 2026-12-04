@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.9.12] - 2026-12-04
+
+### Fixed
+- **C++ Core, Shaders, RHI & JNI (`LiveBeautyEngine`, `RenderPipeline`, `gles_shaders.cpp`, `metal_shaders.h`, `webgl2_device.cpp`, `live_beauty_jni.cpp`)**:
+  - Guarded `submitAuxRgbaSample` against overwriting externally staged neural residual tensors even when a live face and `blemishRemove > 0.05` are active (`#11`).
+  - Added `autoOccValid_` lifecycle tracking in `LiveBeautyEngine` and cleared `autoOccValid_`, `autoOccTsMs_`, `lowerFaceOcc_`, and `secLowerFaceOcc_` in `resetTracking()` / `releaseGpuResources()` (`#12`).
+  - Decoupled primary/secondary dual-face occlusion gating, updated `latestSecFaceBounds_` when only the secondary face is present, and kept screen-space identity `occAffine` during dual-face rendering so primary head motion never displaces the secondary face's occlusion mask (`#13`).
+  - Added secondary face oval head protection to `kBgHairMerge` and enabled `kBgMix` face protection when only the secondary face is present while gating absent primary ellipses (`#14`).
+  - Pre-evaluated trigger-modulated stickers/AR3D layers and `resLoadKeep` before deciding `processing`/`delayFrames`, and aligned `stats_.displayedTimestampMs` when `outputRt` was bypassed (`#15`).
+  - Added explicit `faceSlot` parameter to `RenderPipeline::renderSkinMask` so secondary-only face relighting never corrupts primary pose slot `0` (`#36`).
+  - Replaced `1e6` dual-face distance sentinels in GLES/WebGL2/Metal shaders with FP16-safe `100.0` (`#37`).
+  - Saved and restored host `GL_UNPACK_ALIGNMENT` in `WebGl2Device::createTexture2D` and `updateTexture2D` (`#38`).
+  - Added `nativeConvertOesTo2D` JNI/Kotlin bridge so `LiveBeautyCppEngine::processOes()` runs full ML sampling (`driveSampling`) on the converted 2D texture before `nativeProcessFrameEx` (`#10`).
+- **Standalone Android & iOS Bridges (`LiveBeautyCppEngine.kt`, `LiveBeautyProcessor.kt`, `FLTLiveBeautyMetalEngine.mm`, `FLTVisionTracker.mm`, `FLTFaceLandmarkTracker.m`, `LiveBeautySdkPlugin.m`)**:
+  - Synchronized `LiveBeautyCppEngine` handle lifecycle & dynamic extensions and cached/replayed extension state across GL context rebuilds in `LiveBeautyProcessor` (`#9`).
+  - Parsed `backgroundMode`, `virtualBgStrength`, `chromaKeyColor`, `chromaKeySimilarity`, `chromaKeySmoothness`, and `chromaKeyDespill` in standalone `parseObjcConfig` (`#8`).
+  - Hardened standalone `FLTLiveBeautyMetalEngine.mm` / `FLTVisionTracker.mm` / `FLTFaceLandmarkTracker.m` with `CGColorSpaceModelRGB` fast-path guard (`#41`), background/foreground notification gating, `CVMetalTextureCache` mutex serialization, `lastFlushSucceeded()` checks, `virtualBgGeneration` bump, `BGRA8` output pool, fresh-mask filtering, body-miss reporting, epoch guards, 256×256 multiclass letterbox, and software `CIContext` (`#20`).
+  - Implemented `setPipelineOptions`, `setVirtualBackgroundTexture`, `setSticker`, `clearStickers`, `getPerfStats`, `FLTVideoEffects.initWithFailure:faceFailure:`, and `resetFaceTracking` in the Flutter iOS plugin (`#40`).
+
 ## [3.9.11] - 2026-12-04
 
 ### Fixed

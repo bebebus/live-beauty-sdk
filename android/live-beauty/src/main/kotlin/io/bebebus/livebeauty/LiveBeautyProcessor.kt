@@ -21,7 +21,27 @@ class LiveBeautyProcessor(
     useNativeCppCore: Boolean = true,
 ) : BeautyEngine {
 
-    private var activeCppEngine: LiveBeautyCppEngine? = null
+    private val extLock = Any()
+    @Volatile private var activeCppEngine: LiveBeautyCppEngine? = null
+
+    private var cachedVbgSet = false
+    private var cachedVbgTex = 0
+    private var cachedVbgAspect = 0f
+    private var cachedVbgMode = VirtualBackgroundMode.NONE
+    private var cachedVbgStrength = 1f
+    private val cachedStickers = arrayOfNulls<LiveBeautySticker>(4)
+    private val cachedAr3d = arrayOfNulls<LiveBeautyAr3dAccessory>(4)
+    private var cachedOcclusionTex = 0
+    private var cachedAiResSet = false
+    private var cachedAiResTex = 0
+    private var cachedAiRoiLeft = 0f
+    private var cachedAiRoiTop = 0f
+    private var cachedAiRoiWidth = 1f
+    private var cachedAiRoiHeight = 1f
+    private var cachedAiResStrength = 0f
+    private var cachedMaxFaces = 1
+    private var cachedFrameDelayFrames = 0
+    private var cachedCameraShaking = false
 
     val filter = VideoEffectsFilter(
         onFailure = onFailure,
@@ -41,7 +61,37 @@ class LiveBeautyProcessor(
                     lutAssets = appContext?.assets,
                     onFaceFailure = onFaceFailure,
                     onLowLight = onLowLight,
-                ).also { activeCppEngine = it }
+                ).also { engine ->
+                    synchronized(extLock) {
+                        if (cachedVbgSet) {
+                            engine.setVirtualBackgroundTexture(
+                                cachedVbgTex, cachedVbgAspect, cachedVbgMode, cachedVbgStrength,
+                            )
+                        }
+                        for (i in cachedStickers.indices) {
+                            cachedStickers[i]?.let { engine.setSticker(i, it) }
+                        }
+                        for (i in cachedAr3d.indices) {
+                            cachedAr3d[i]?.let { engine.setAr3dAccessory(i, it) }
+                        }
+                        if (cachedOcclusionTex != 0) {
+                            engine.setOcclusionMaskTexture(cachedOcclusionTex)
+                        }
+                        if (cachedAiResSet) {
+                            engine.setAiResidualTexture(
+                                cachedAiResTex, cachedAiRoiLeft, cachedAiRoiTop,
+                                cachedAiRoiWidth, cachedAiRoiHeight, cachedAiResStrength,
+                            )
+                        }
+                        if (cachedMaxFaces != 1 || cachedFrameDelayFrames != 0) {
+                            engine.setPipelineOptions(cachedMaxFaces, cachedFrameDelayFrames)
+                        }
+                        if (cachedCameraShaking) {
+                            engine.setCameraShaking(true)
+                        }
+                        activeCppEngine = engine
+                    }
+                }
             }
         } else null,
     )
@@ -61,22 +111,39 @@ class LiveBeautyProcessor(
         mode: VirtualBackgroundMode = VirtualBackgroundMode.VIRTUAL_IMAGE,
         strength: Float = 1.0f,
     ) {
-        activeCppEngine?.setVirtualBackgroundTexture(glTextureId, aspect, mode, strength)
+        synchronized(extLock) {
+            cachedVbgSet = true
+            cachedVbgTex = glTextureId
+            cachedVbgAspect = aspect
+            cachedVbgMode = mode
+            cachedVbgStrength = strength
+            activeCppEngine?.setVirtualBackgroundTexture(glTextureId, aspect, mode, strength)
+        }
     }
 
     /** 配置人脸锚定 2D AR 挂件贴纸层（slot 0..3，传 null 清除该层）。 */
     fun setSticker(slot: Int, sticker: LiveBeautySticker?) {
-        activeCppEngine?.setSticker(slot, sticker)
+        if (slot !in cachedStickers.indices) return
+        synchronized(extLock) {
+            cachedStickers[slot] = sticker
+            activeCppEngine?.setSticker(slot, sticker)
+        }
     }
 
     /** 清除全部 2D AR 贴纸层。 */
     fun clearStickers() {
-        activeCppEngine?.clearStickers()
+        synchronized(extLock) {
+            cachedStickers.fill(null)
+            activeCppEngine?.clearStickers()
+        }
     }
 
     /** P2: 绑定外部人脸解析/手部遮挡 R8 纹理（255=可见皮肤，0=遮挡区）。 */
     fun setOcclusionMaskTexture(glTextureId: Int) {
-        activeCppEngine?.setOcclusionMaskTexture(glTextureId)
+        synchronized(extLock) {
+            cachedOcclusionTex = glTextureId
+            activeCppEngine?.setOcclusionMaskTexture(glTextureId)
+        }
     }
 
     /** P3: 绑定可选人脸 ROI 神经网络残差纹理（RGBA8，0.5=零残差，A=置信度）。 */
@@ -88,27 +155,50 @@ class LiveBeautyProcessor(
         roiHeight: Float = 1f,
         strength: Float = 1f,
     ) {
-        activeCppEngine?.setAiResidualTexture(glTextureId, roiLeft, roiTop, roiWidth, roiHeight, strength)
+        synchronized(extLock) {
+            cachedAiResSet = true
+            cachedAiResTex = glTextureId
+            cachedAiRoiLeft = roiLeft
+            cachedAiRoiTop = roiTop
+            cachedAiRoiWidth = roiWidth
+            cachedAiRoiHeight = roiHeight
+            cachedAiResStrength = strength
+            activeCppEngine?.setAiResidualTexture(glTextureId, roiLeft, roiTop, roiWidth, roiHeight, strength)
+        }
     }
 
     /** P4: 配置 3D 头部遮挡 AR 挂件（slot 0..3，传 null 清除该层）。 */
     fun setAr3dAccessory(slot: Int, accessory: LiveBeautyAr3dAccessory?) {
-        activeCppEngine?.setAr3dAccessory(slot, accessory)
+        if (slot !in cachedAr3d.indices) return
+        synchronized(extLock) {
+            cachedAr3d[slot] = accessory
+            activeCppEngine?.setAr3dAccessory(slot, accessory)
+        }
     }
 
     /** P4: 清除全部 3D AR 挂件层。 */
     fun clearAr3dAccessories() {
-        activeCppEngine?.clearAr3dAccessories()
+        synchronized(extLock) {
+            cachedAr3d.fill(null)
+            activeCppEngine?.clearAr3dAccessories()
+        }
     }
 
-    /** 配置双人同屏人数上限（1..2）与 C++ 零滞后帧对齐环帧数（0..2）。 */
+    /** 配置双人同屏人数上限（1..2）与 C++ 零滞后帧对齐环帧数（0..4）。 */
     fun setPipelineOptions(maxFaces: Int = 1, frameDelayFrames: Int = 0) {
-        activeCppEngine?.setPipelineOptions(maxFaces, frameDelayFrames)
+        synchronized(extLock) {
+            cachedMaxFaces = maxFaces.coerceIn(1, 2)
+            cachedFrameDelayFrames = frameDelayFrames.coerceIn(0, 4)
+            activeCppEngine?.setPipelineOptions(cachedMaxFaces, cachedFrameDelayFrames)
+        }
     }
 
     /** v3.6.2: 上报陀螺仪/加速度计快速晃动状态，消除镜头摇晃残影。 */
     fun setCameraShaking(shaking: Boolean) {
-        activeCppEngine?.setCameraShaking(shaking)
+        synchronized(extLock) {
+            cachedCameraShaking = shaking
+            activeCppEngine?.setCameraShaking(shaking)
+        }
     }
 
     /** 读取 C++17 内核实时性能遥测快照。 */
@@ -147,6 +237,9 @@ class LiveBeautyProcessor(
         filter.release()
         if (contextAlive) {
             filter.releaseRenderTarget()
+        }
+        synchronized(extLock) {
+            activeCppEngine = null
         }
     }
 }
