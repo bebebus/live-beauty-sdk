@@ -5,10 +5,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
@@ -17,6 +20,8 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * 在后台线程准备 LUT，支持两类来源：
@@ -36,6 +41,7 @@ internal class LutLoader(
     private val worker = ThreadPoolExecutor(0, 1, 5, TimeUnit.SECONDS, LinkedBlockingQueue())
     @Volatile private var requested = ""
     @Volatile private var released = false
+    @Volatile private var staleCleaned = false
     private val ready = AtomicReference<Result?>(null)
     // 仅 worker 线程访问：缓存最近使用过的内置 LUT PNG 原始字节（每张 ~60-110 KB），每次产出全新 Bitmap 防 recycle 冲突。
     private val assetBytesCache = object : LinkedHashMap<String, ByteArray>(ASSET_CACHE_LIMIT + 1, 0.75f, true) {
@@ -119,17 +125,27 @@ internal class LutLoader(
     private fun cached(url: String): File? {
         if (!isSafeRemoteUrl(url)) return null
         val dir = File(cacheDir ?: return null, "luts").apply { mkdirs() }
+        // v3.10.5 (#15): Reclaim orphaned .part download temps left by crashes/process kills once per loader.
+        if (!staleCleaned) {
+            staleCleaned = true
+            cleanOrphanedPartFiles(dir)
+        }
         val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray()).joinToString("") { "%02x".format(it) }
         val file = File(dir, "$digest.png")
-        if (file.isFile && file.length() in 1..MAX_BYTES) return file
+        if (file.isFile && file.length() in 1..MAX_BYTES) {
+            file.setLastModified(System.currentTimeMillis())
+            return file
+        }
         if (file.isFile) file.delete()
         var currentUrl = url
         var redirects = 0
         var temp: File? = null
         while (true) {
             if (!isSafeRemoteUrl(currentUrl) || !resolvesToPublicAddresses(currentUrl)) return null
-            val connection = URL(currentUrl).openConnection() as HttpURLConnection
+            // v3.10.5 (#15): Reject non-HTTPS connections and pin TLS socket endpoints to verified public IPs.
+            val connection = (URL(currentUrl).openConnection() as? HttpsURLConnection) ?: return null
             try {
+                connection.sslSocketFactory = PublicAddressSslSocketFactory()
                 connection.connectTimeout = TIMEOUT_MS
                 connection.readTimeout = TIMEOUT_MS
                 // v3.9.15 (#5): Disable automatic redirects and validate every hop against SSRF & HTTPS policy.
@@ -164,6 +180,8 @@ internal class LutLoader(
                 }
                 if (temp.renameTo(file)) {
                     temp = null
+                    file.setLastModified(System.currentTimeMillis())
+                    pruneLutCache(dir, keepFile = file)
                     return file
                 }
                 // 若另一并发下载刚刚完成落盘，复用已就绪文件
@@ -225,8 +243,42 @@ internal class LutLoader(
         const val ASSET_PREFIX = "asset://"
         const val ASSET_CACHE_LIMIT = 4
         const val MAX_BYTES = 2L * 1024 * 1024
+        const val MAX_CACHE_FILES = 32
+        const val MAX_CACHE_BYTES = 64L * 1024 * 1024
         const val TIMEOUT_MS = 10_000
         const val MAX_REDIRECTS = 3
+
+        /** v3.10.5 (#15): Remove orphaned temporary download files left behind by interrupted runs. */
+        internal fun cleanOrphanedPartFiles(dir: File) {
+            dir.listFiles()?.forEach { child ->
+                if (child.isFile && child.name.endsWith(".part")) {
+                    child.delete()
+                }
+            }
+        }
+
+        /** v3.10.5 (#15): Evict oldest cached LUT files when total count or byte size exceeds bounds. */
+        internal fun pruneLutCache(
+            dir: File,
+            keepFile: File? = null,
+            maxFiles: Int = MAX_CACHE_FILES,
+            maxBytes: Long = MAX_CACHE_BYTES,
+        ) {
+            val entries = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".png") } ?: return
+            var totalBytes = entries.sumOf { it.length() }
+            var count = entries.size
+            if (count <= maxFiles && totalBytes <= maxBytes) return
+            val keepPath = keepFile?.absolutePath
+            for (candidate in entries.sortedBy { it.lastModified() }) {
+                if (count <= maxFiles && totalBytes <= maxBytes) break
+                if (keepPath != null && candidate.absolutePath == keepPath) continue
+                val sz = candidate.length()
+                if (candidate.delete()) {
+                    count--
+                    totalBytes = (totalBytes - sz).coerceAtLeast(0L)
+                }
+            }
+        }
 
         /** 校验远程 LUT 地址：仅允许无凭据、非内网/回环域名的标准 HTTPS URL (#5/#29)。 */
         internal fun isSafeRemoteUrl(url: String): Boolean {
@@ -407,5 +459,72 @@ internal class LutLoader(
         /** 生成唯一临时文件名，避免多实例或重入下载竞争写同一 `.part` 文件导致截断损坏。 */
         internal fun createTempDownloadFile(dir: File, digest: String): File =
             File.createTempFile("$digest.", ".part", dir)
+    }
+
+    /** v3.10.5 (#15): Pin TLS sockets strictly to verified public IPs to defeat DNS rebinding TOCTOU. */
+    internal class PublicAddressSslSocketFactory(
+        private val delegate: SSLSocketFactory = HttpsURLConnection.getDefaultSSLSocketFactory(),
+    ) : SSLSocketFactory() {
+        override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+        override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+        private fun verifyConnectedSocket(socket: Socket): Socket {
+            val addr = socket.inetAddress
+            if (addr == null || !isPublicAddress(addr)) {
+                try { socket.close() } catch (_: Exception) {}
+                throw IOException("Blocked non-public LUT address: ${addr?.hostAddress}")
+            }
+            return socket
+        }
+
+        private fun resolveAndConnectPublicSocket(
+            host: String,
+            port: Int,
+            localHost: InetAddress? = null,
+            localPort: Int = 0,
+        ): Socket {
+            val addrs = try { InetAddress.getAllByName(host) } catch (_: Exception) {
+                throw IOException("Unable to resolve LUT host: $host")
+            }
+            if (addrs.isEmpty() || addrs.any { !isPublicAddress(it) }) {
+                throw IOException("Blocked non-public LUT host: $host")
+            }
+            val raw = Socket()
+            return try {
+                if (localHost != null) {
+                    raw.bind(InetSocketAddress(localHost, localPort))
+                }
+                raw.connect(InetSocketAddress(addrs[0], port), TIMEOUT_MS)
+                delegate.createSocket(raw, host, port, true)
+            } catch (t: Throwable) {
+                try { raw.close() } catch (_: Exception) {}
+                if (t is IOException) throw t else throw IOException(t)
+            }
+        }
+
+        override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket {
+            val addr = s.inetAddress
+            if (addr == null || !isPublicAddress(addr)) {
+                try { s.close() } catch (_: Exception) {}
+                throw IOException("Blocked non-public LUT address: ${addr?.hostAddress}")
+            }
+            return delegate.createSocket(s, host, port, autoClose)
+        }
+
+        override fun createSocket(host: String, port: Int): Socket =
+            verifyConnectedSocket(resolveAndConnectPublicSocket(host, port))
+
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+            verifyConnectedSocket(resolveAndConnectPublicSocket(host, port, localHost, localPort))
+
+        override fun createSocket(host: InetAddress, port: Int): Socket {
+            if (!isPublicAddress(host)) throw IOException("Blocked non-public LUT address: ${host.hostAddress}")
+            return verifyConnectedSocket(delegate.createSocket(host, port))
+        }
+
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket {
+            if (!isPublicAddress(address)) throw IOException("Blocked non-public LUT address: ${address.hostAddress}")
+            return verifyConnectedSocket(delegate.createSocket(address, port, localAddress, localPort))
+        }
     }
 }

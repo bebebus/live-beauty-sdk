@@ -378,6 +378,11 @@ class VideoEffectsFilter(
         if (composite == 0) failEffects()
         originalRetried = false
         use(if (healthy) composite else original)
+        // v3.10.5 (#14): Reset saved host vertex state across EGL context rebuilds.
+        hostVertexStateSaved = false
+        savedHostVao = 0
+        savedHostVbo = 0
+        savedHostEbo = 0
         engineFactory?.let { factory ->
             var created: BeautyEngine? = null
             try {
@@ -499,7 +504,12 @@ class VideoEffectsFilter(
             drawEngineDirect(external, value, stamp)
         }
         if (!engineDirectRendered) {
-            super.draw()
+            // v3.10.5 (#14): Guarantee host VAO/VBO/EBO restoration even if drawFilter() throws mid-pass.
+            try {
+                super.draw()
+            } finally {
+                restoreHostVertexState()
+            }
         }
         // 合成之后：实时美妆（若开启）从中间纹理画回本滤镜输出 FBO（基类结束时绑的是 FBO 0，这里同样收尾）。
         // LUT 已在主合成内查表（纹理单元 3），在美妆之前。
@@ -1373,6 +1383,11 @@ class VideoEffectsFilter(
      *   （submit 容忍已关闭）；旧 id 由下一次 initGlFilter 在新上下文里忘记，GL 对象随旧上下文销毁。
      */
     override fun release() {
+        releaseReturningHandledEngine()
+    }
+
+    /** v3.10.5 (#29): Release GL resources and return whichever external BeautyEngine instance was just torn down. */
+    internal fun releaseReturningHandledEngine(): BeautyEngine? {
         attachedTarget.set(null)
         val current = try {
             EGL14.eglGetCurrentContext()
@@ -1411,10 +1426,11 @@ class VideoEffectsFilter(
             if (composite != 0) glDeleteProgram(composite)
             if (original != 0) glDeleteProgram(original)
             fallbackTexture = 0; composite = 0; original = 0; use(0)
+            hostVertexStateSaved = false; savedHostVao = 0; savedHostVbo = 0; savedHostEbo = 0
             resetFaceState(); resetBodyState()
             reuse.invalidate()
             glContext = null
-            return
+            return activeEng
         }
         tracker?.close()
         bodyTracker?.close()
@@ -1423,8 +1439,16 @@ class VideoEffectsFilter(
         // v3.10.3 (#17): 非 GL 线程仅取消后台贴图解码，不无锁篡改 GL 线程正在使用的句柄字段。
         makeupPass.cancelPending()
         lutLoader.clearPending()
+        hostVertexStateSaved = false; savedHostVao = 0; savedHostVbo = 0; savedHostEbo = 0
         // v3.9.6 (gpuperf-m2/cpuperf-m4): EGL 已销毁时无法触碰 GL 对象，但必须通知外部引擎关闭后台线程与热监控。
-        engine?.let { try { it.onHostDetached() } catch (_: Exception) {} }
+        val activeEng = engine
+        activeEng?.let { try { it.onHostDetached() } catch (_: Exception) {} }
+        return activeEng
+    }
+
+    /** v3.10.5 (#29): Shutdown LutLoader executor when host already released GL resources. */
+    internal fun releaseLutLoader() {
+        lutLoader.release()
     }
 
     /** v3.10.1 (#35): Terminal teardown when host permanently disposes this filter. */

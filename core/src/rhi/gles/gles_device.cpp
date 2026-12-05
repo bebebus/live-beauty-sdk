@@ -455,6 +455,9 @@ RenderTargetId GlesDevice::createRenderTarget(int width, int height, TextureForm
         constexpr GLenum kGlHalfFloat = 0x140B;
         constexpr GLenum kGlHalfFloatOes = 0x8D61;
 
+        // v3.10.5 (#10): Unbind any host GL_PIXEL_UNPACK_BUFFER before nullptr glTexImage2D storage allocation.
+        ensureExtensionsProbed();
+        ScopedGlesUnpackState unpackGuard(isEs3_, 4);
         bool ok = false;
         if (halfFloatMode_ == 0 || halfFloatMode_ == 1) {
             // 1. Try GLES 3.0 sized GL_RGBA16F (0x881A) + GL_HALF_FLOAT (0x140B)
@@ -564,12 +567,10 @@ TextureId GlesDevice::createTexture2D(int width, int height, TextureFormat forma
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    if (pixels) ensureExtensionsProbed();
+    // v3.10.5 (#10): Unconditionally guard unpack state (including GL_PIXEL_UNPACK_BUFFER=0) even when pixels == nullptr.
+    ensureExtensionsProbed();
     {
-        std::unique_ptr<ScopedGlesUnpackState> unpackGuard;
-        if (pixels) {
-            unpackGuard = std::make_unique<ScopedGlesUnpackState>(isEs3_, (format == TextureFormat::kR8) ? 1 : 4);
-        }
+        ScopedGlesUnpackState unpackGuard(isEs3_, (format == TextureFormat::kR8) ? 1 : 4);
         if (format == TextureFormat::kRgba16f) {
             constexpr GLint kGlRgba16f = 0x881A;
             constexpr GLenum kGlHalfFloat = 0x140B;

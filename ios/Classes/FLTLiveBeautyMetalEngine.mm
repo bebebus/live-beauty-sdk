@@ -274,6 +274,8 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
     c.chromaKeySimilarity = livebeauty::detail::clampf(dictFloat(d, @"chromaKeySimilarity", 0.38f), 0.05f, 0.95f);
     c.chromaKeySmoothness = livebeauty::detail::clampf(dictFloat(d, @"chromaKeySmoothness", 0.12f), 0.01f, 0.80f);
     c.chromaKeyDespill = livebeauty::detail::clampf(dictFloat(d, @"chromaKeyDespill", 0.75f), 0.0f, 1.0f);
+    // v3.10.5 (#12): Parse explicit virtualBgStrength even when virtualBgPreset == "none" (e.g. standalone manual VBG).
+    c.virtualBgStrength = livebeauty::detail::clampf(dictFloat(d, @"virtualBgStrength", 1.0f), 0.0f, 1.0f);
     return c;
 }
 
@@ -547,6 +549,37 @@ static bool isBlockedIPv6Address(const struct in6_addr* v6) {
     return false;
 }
 
+static bool isAsciiHostAllowed(NSString* lower) {
+    // v3.10.5 (#3): Disallow NUL/control/non-ASCII characters (e.g. %00 or fullwidth U+3002).
+    for (NSUInteger i = 0; i < lower.length; ++i) {
+        unichar ch = [lower characterAtIndex:i];
+        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                  ch == '.' || ch == '-' || ch == ':';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool isPublicResolvedIpString(NSString* ip) {
+    if (!ip || ip.length == 0 || ip.length > 64) return false;
+    NSString* lower = [ip lowercaseString];
+    if ([lower hasPrefix:@"["] && [lower hasSuffix:@"]"] && lower.length > 2) {
+        lower = [lower substringWithRange:NSMakeRange(1, lower.length - 2)];
+    }
+    if ([lower containsString:@"%"] || !isAsciiHostAllowed(lower)) return false;
+    const char* cIp = [lower UTF8String];
+    if (!cIp || std::strlen(cIp) != lower.length) return false;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, cIp, &v4) == 1) {
+        return !isBlockedIPv4Address(&v4);
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, cIp, &v6) == 1) {
+        return !isBlockedIPv6Address(&v6);
+    }
+    return false;
+}
+
 static bool isSafeRemoteLutUrl(NSURL* url) {
     if (!url) return false;
     NSString* abs = url.absoluteString;
@@ -558,13 +591,18 @@ static bool isSafeRemoteLutUrl(NSURL* url) {
     NSURLComponents* comp = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES];
     if (!comp || !comp.scheme || ![[comp.scheme lowercaseString] isEqualToString:@"https"]) return false;
     if (comp.user != nil || comp.password != nil) return false;
+    // v3.10.5 (#3): Check percentEncodedHost before decoding so %00 / %E3%80%82 / %20 cannot slip past.
+    NSString* encodedHost = comp.percentEncodedHost;
+    if (!encodedHost || encodedHost.length == 0 || encodedHost.length > 255 || [encodedHost containsString:@"%"]) {
+        return false;
+    }
     if (!comp.host || comp.host.length == 0 || comp.host.length > 255) return false;
     NSString* lower = [comp.host lowercaseString];
     if ([lower hasPrefix:@"["] && [lower hasSuffix:@"]"] && lower.length > 2) {
         lower = [lower substringWithRange:NSMakeRange(1, lower.length - 2)];
     }
-    // v3.10.4 (#4): Reject IPv6 Zone IDs (e.g. fe80::1%en0 / %25en0) and percent-encoded hosts before IP parsing.
-    if ([lower containsString:@"%"]) return false;
+    // v3.10.4 (#4) + v3.10.5 (#3): Reject IPv6 Zone IDs, percent signs, and non-ASCII/NUL characters before IP parsing.
+    if ([lower containsString:@"%"] || !isAsciiHostAllowed(lower)) return false;
     // v3.10.1 (#31): Strip trailing FQDN dots so "localhost." / "foo.local." cannot bypass SSRF checks.
     while ([lower hasSuffix:@"."]) {
         lower = [lower substringToIndex:lower.length - 1];
@@ -709,6 +747,7 @@ static void pruneLutCacheDirectory(NSString* dir, NSUInteger maxFiles, unsigned 
     NSMutableDictionary<NSNumber*, NSMutableData*>* _buffers;
     NSMutableDictionary<NSNumber*, NSNumber*>* _redirectCounts;
     NSMutableDictionary<NSNumber*, void (^)(NSData* _Nullable, NSURLResponse* _Nullable, NSError* _Nullable)>* _completions;
+    NSMutableSet<NSNumber*>* _unsafeTasks;
 }
 
 - (instancetype)init {
@@ -717,6 +756,7 @@ static void pruneLutCacheDirectory(NSString* dir, NSUInteger maxFiles, unsigned 
         _buffers = [NSMutableDictionary dictionary];
         _redirectCounts = [NSMutableDictionary dictionary];
         _completions = [NSMutableDictionary dictionary];
+        _unsafeTasks = [NSMutableSet set];
     }
     return self;
 }
@@ -729,6 +769,7 @@ static void pruneLutCacheDirectory(NSString* dir, NSUInteger maxFiles, unsigned 
     @synchronized(self) {
         _buffers[key] = [NSMutableData data];
         _redirectCounts[key] = @0;
+        [_unsafeTasks removeObject:key];
         if (completion) _completions[key] = [completion copy];
     }
     [task resume];
@@ -794,6 +835,24 @@ didReceiveResponse:(NSURLResponse*)response
     }
 }
 
+// v3.10.5 (#3): Verify actual connected socket remote IP from URLSessionTaskMetrics to defeat DNS rebinding TOCTOU.
+- (void)URLSession:(NSURLSession*)session
+              task:(NSURLSessionTask*)task
+didFinishCollectingMetrics:(NSURLSessionTaskMetrics*)metrics {
+    (void)session;
+    if (@available(iOS 13.0, macOS 10.15, *)) {
+        for (NSURLSessionTaskTransactionMetrics* tx in metrics.transactionMetrics) {
+            NSString* remoteIp = tx.remoteAddress;
+            if (remoteIp.length > 0 && !isPublicResolvedIpString(remoteIp)) {
+                @synchronized(self) {
+                    [_unsafeTasks addObject:@(task.taskIdentifier)];
+                }
+                break;
+            }
+        }
+    }
+}
+
 - (void)URLSession:(NSURLSession*)session
               task:(NSURLSessionTask*)task
 didCompleteWithError:(nullable NSError*)error {
@@ -801,15 +860,24 @@ didCompleteWithError:(nullable NSError*)error {
     NSNumber* key = @(task.taskIdentifier);
     NSMutableData* buf = nil;
     void (^completion)(NSData* _Nullable, NSURLResponse* _Nullable, NSError* _Nullable) = nil;
+    BOOL unsafeRemote = NO;
     @synchronized(self) {
         buf = _buffers[key];
         completion = _completions[key];
+        unsafeRemote = [_unsafeTasks containsObject:key];
         [_buffers removeObjectForKey:key];
         [_redirectCounts removeObjectForKey:key];
         [_completions removeObjectForKey:key];
+        [_unsafeTasks removeObject:key];
     }
     if (completion) {
-        completion(error ? nil : buf, task.response, error);
+        NSError* finalErr = error;
+        if (!finalErr && unsafeRemote) {
+            finalErr = [NSError errorWithDomain:NSURLErrorDomain
+                                           code:NSURLErrorNoPermissionsToReadFile
+                                       userInfo:@{NSLocalizedDescriptionKey : @"Blocked non-public remote LUT peer"}];
+        }
+        completion(finalErr ? nil : buf, task.response, finalErr);
     }
 }
 @end
@@ -888,6 +956,8 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     int64_t _lastVbgTickMs;
     std::atomic<bool> _vbgTickInFlight;
     dispatch_queue_t _vbgQueue;
+    // v3.10.5 (#2): Dedicated serial LUT queue isolated from DidEnterBackground dispatch_sync(_vbgQueue).
+    dispatch_queue_t _lutQueue;
     // Accessed EXCLUSIVELY on serial _vbgQueue (never on _dispatchQueue or main thread).
     AVAssetReader* _vbgVideoReader;
     AVAssetReaderTrackOutput* _vbgVideoOutput;
@@ -972,6 +1042,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         dispatch_queue_attr_t vbgAttr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
         _vbgQueue = dispatch_queue_create("com.bebebus.livebeauty.vbg", vbgAttr);
+        _lutQueue = dispatch_queue_create("com.bebebus.livebeauty.lut", vbgAttr);
         _vbgVideoTransform = CGAffineTransformIdentity;
         _stagedVbgW = 0;
         _stagedVbgH = 0;
@@ -1148,7 +1219,10 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
 
 - (BOOL)hasActiveExternalLayers {
     std::lock_guard<std::mutex> lock(_mutex);
-    if (_assets.virtualBgTex != livebeauty::rhi::kInvalidTexture) return YES;
+    if (_assets.virtualBgTex != livebeauty::rhi::kInvalidTexture &&
+        _engine && _engine->config().backgroundMode != livebeauty::BackgroundMode::kNone) {
+        return YES;
+    }
     if (_ownedArTex != livebeauty::rhi::kInvalidTexture) return YES;
     if (!_ownedBundleTextures.empty()) return YES;
     for (const auto& t : _ar3dWrappedTex) {
@@ -1476,8 +1550,8 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                         strongSelf->_lastFailedLutMs = failMs;
                     }
                 };
-                // Check disk cache off the camera queue before hitting the network (#26/#46)
-                dispatch_async(_vbgQueue, ^{
+                // v3.10.5 (#2): Check disk cache and run DNS check off _vbgQueue so DidEnterBackground dispatch_sync never deadlocks.
+                dispatch_async(_lutQueue ?: dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                     @autoreleasepool {
                         FLTLiveBeautyMetalEngine* strongSelf = weakSelf;
                         if (!strongSelf) return;
@@ -1879,21 +1953,36 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     const std::string effAr = arActive ? arId : "none";
 
     std::lock_guard<std::mutex> lock(_mutex);
-    const bool hasVbgTex = (_assets.virtualBgTex != livebeauty::rhi::kInvalidTexture);
+    bool hasVbgTex = (_assets.virtualBgTex != livebeauty::rhi::kInvalidTexture);
     if (!vbgActive && config[@"backgroundMode"] == nil && _hasManualVbg && hasVbgTex) {
         // v3.10.3 (#12): Preserve manual setVirtualBackgroundImage: mode/strength across unrelated setConfiguration: calls.
         ioParsed->backgroundMode = _manualVbgMode;
         ioParsed->virtualBgStrength = _manualVbgStrength;
     } else {
-        ioParsed->backgroundMode = resolveBackgroundModeForConfig(config, *ioParsed, vbgActive, hasVbgTex);
-        if (!vbgActive && config[@"backgroundMode"] != nil &&
-            (ioParsed->backgroundMode == livebeauty::BackgroundMode::kNone ||
-             ioParsed->backgroundMode == livebeauty::BackgroundMode::kBlur)) {
-            // v3.10.4 (#26): Explicit backgroundMode="none"/"blur" clears manual VBG so later configs cannot resurrect it.
-            _hasManualVbg = false;
-            _manualVbgMode = livebeauty::BackgroundMode::kNone;
+        if (!vbgActive && config[@"backgroundMode"] != nil) {
+            const auto explicitMode = livebeauty::parseBackgroundMode(dictString(config, @"backgroundMode", "none"));
+            if (explicitMode == livebeauty::BackgroundMode::kNone ||
+                explicitMode == livebeauty::BackgroundMode::kBlur) {
+                // v3.10.4 (#26) + v3.10.5 (#12): Destroy stale manual VBG texture so neutral bypass & GPU memory recover cleanly.
+                _hasManualVbg = false;
+                _manualVbgMode = livebeauty::BackgroundMode::kNone;
+                if (_assets.virtualBgTex != livebeauty::rhi::kInvalidTexture) {
+                    _device->destroyTexture(_assets.virtualBgTex);
+                    _assets.virtualBgTex = livebeauty::rhi::kInvalidTexture;
+                    _assets.virtualBgAspect = 0.0f;
+                    _vbgTexW = 0;
+                    _vbgTexH = 0;
+                    ++_assets.virtualBgGeneration;
+                    _engine->setAssets(_assets);
+                    hasVbgTex = false;
+                }
+            } else if (_hasManualVbg && hasVbgTex) {
+                _manualVbgMode = explicitMode;
+                _manualVbgStrength = vbgStrength;
+            }
         }
-        if (vbgActive && hasVbgTex) {
+        ioParsed->backgroundMode = resolveBackgroundModeForConfig(config, *ioParsed, vbgActive, hasVbgTex);
+        if (hasVbgTex) {
             ioParsed->virtualBgStrength = vbgStrength;
         }
     }
@@ -2589,21 +2678,8 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         NSString* nsPath = [NSString stringWithUTF8String:assetPath.c_str()];
         if (!nsPath || nsPath.length == 0) return livebeauty::rhi::kInvalidTexture;
         CGImageRef img = nullptr;
-        NSString* resolvedPath = nil;
-        if (isAllowedSandboxImagePath(nsPath, &resolvedPath) &&
-            [[NSFileManager defaultManager] isReadableFileAtPath:resolvedPath]) {
-            NSURL* url = [NSURL fileURLWithPath:resolvedPath];
-            CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
-            if (src) {
-                // v3.9.15 (#18): Pre-check dimensions before decoding to block image bombs.
-                size_t propW = 0, propH = 0;
-                if (readImageDimensions(src, propW, propH) && propW <= 2048 && propH <= 2048) {
-                    img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
-                }
-                CFRelease(src);
-            }
-        } else if (bundle && [nsPath rangeOfString:@"/"].location == NSNotFound &&
-                   [nsPath rangeOfString:@".."].location == NSNotFound) {
+        if (bundle && [nsPath rangeOfString:@"/"].location == NSNotFound &&
+            [nsPath rangeOfString:@".."].location == NSNotFound) {
             img = [self createPngImageNamed:nsPath inBundle:bundle];
         }
         if (!img) return livebeauty::rhi::kInvalidTexture;
@@ -2645,6 +2721,8 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
             if (oldTex != livebeauty::rhi::kInvalidTexture) _device->destroyTexture(oldTex);
         }
         _ownedBundleTextures = std::move(newTextures);
+        // v3.10.5 (#13): Immediately prune bundle textures that were overridden by duplicate slots or skipped on validation.
+        [self pruneUnusedBundleTexturesLocked];
     } else {
         for (auto tex : newTextures) {
             if (tex != livebeauty::rhi::kInvalidTexture) _device->destroyTexture(tex);
@@ -2807,7 +2885,8 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     cfg.enabled = (enabled == YES);
     cfg.anchor = static_cast<livebeauty::math::Ar3dAnchor>(std::clamp(anchor, 0, 5));
     cfg.meshPreset = static_cast<livebeauty::math::Ar3dMeshPreset>(std::clamp(meshPreset, 0, 2));
-    if (texture) {
+    // v3.10.5 (#13): Disabled AR3D/sticker slots must not wrap textures or keep neutral bypass blocked.
+    if (enabled && texture) {
         _ar3dWrappedTex[static_cast<size_t>(slot)] = _device->wrapMetalTexture(texture);
         cfg.texture = _ar3dWrappedTex[static_cast<size_t>(slot)];
     }
@@ -2866,7 +2945,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     livebeauty::math::StickerLayerConfig cfg{};
     cfg.enabled = (enabled == YES);
     cfg.anchor = static_cast<livebeauty::math::StickerAnchor>(std::clamp(anchor, 0, 4));
-    if (texture) {
+    if (enabled && texture) {
         _stickerWrappedTex[static_cast<size_t>(slot)] = _device->wrapMetalTexture(texture);
         cfg.texture = _stickerWrappedTex[static_cast<size_t>(slot)];
     }
@@ -2925,6 +3004,11 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     [self pumpDynamicVirtualBgAtMs:nowMs];
     {
         std::lock_guard<std::mutex> lock(_mutex);
+        // v3.10.5 (#31): Recheck _inBackground after locking _mutex to skip stale uploads during background transitions.
+        if (_inBackground.load(std::memory_order_acquire) || !_device || !_engine) {
+            if (maskPb) CFRelease(maskPb);
+            return inputTexture;
+        }
         if (maskPb && _textureCache) {
             const size_t mw = CVPixelBufferGetWidth(maskPb);
             const size_t mh = CVPixelBufferGetHeight(maskPb);

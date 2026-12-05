@@ -367,8 +367,10 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetConfig(
     cfg.relightStyle = handle->relightStyleOverride;
     cfg.performanceTier = handle->performanceTierOverride;
     cfg.hairDye = (n >= 52) ? s[51] : handle->hairDyeOverride;
+    if (n >= 52) handle->hairDyeOverride = s[51];
     cfg.hairDyeColor = handle->hairDyeColorOverride;
     cfg.hairShine = (n >= 53) ? s[52] : handle->hairShineOverride;
+    if (n >= 53) handle->hairShineOverride = s[52];
     if (n >= 58) {
         cfg.bloom = s[53];
         cfg.filmGrain = s[54];
@@ -751,6 +753,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSubmitNeuralResidualTensor(
 static jboolean applyBundleInternal(
     JNIEnv* env, JniEngineHandle* handle, jstring manifestJsonStr,
     jobjectArray assetPathsArr, jintArray texGlIdsArr) {
+    std::vector<livebeauty::rhi::TextureId> newBundleTexs;
     try {
         std::string json;
         // v3.9.16 (#22): Abort cleanly without mutating engine state on JNI OOM / pending Java exception.
@@ -802,7 +805,6 @@ static jboolean applyBundleInternal(
                 }
             }
         }
-        std::vector<livebeauty::rhi::TextureId> newBundleTexs;
         livebeauty::bundle::BundleTextureResolver resolver = [&](const std::string& path) -> livebeauty::rhi::TextureId {
             for (const auto& kv : texTable) {
                 if (kv.first == path && kv.second != 0) {
@@ -817,11 +819,12 @@ static jboolean applyBundleInternal(
         };
         const bool ok = handle->engine.applyEffectBundleJson(json, resolver, nullptr);
         if (ok) {
-            // v3.10.3 (#1): applyEffectBundleJson replaces stickers & AR3D; unpin previous manual + bundle pins.
+            // v3.10.3 (#1) + v3.10.5 (#13): applyEffectBundleJson replaces stickers & AR3D; unpin previous pins and prune overridden slots.
             handle->unpinAllStickers();
             handle->unpinAllAr3d();
             handle->unpinAllBundleTexs();
             handle->bundleTexs = std::move(newBundleTexs);
+            handle->pruneUnusedBundleTexs();
             const auto& cfg = handle->engine.config();
             handle->hairDyeOverride = cfg.hairDye;
             handle->hairDyeColorOverride = cfg.hairDyeColor;
@@ -844,6 +847,10 @@ static jboolean applyBundleInternal(
         }
         return ok ? JNI_TRUE : JNI_FALSE;
     } catch (...) {
+        // v3.10.5 (#13): Ensure exception path also unpins all newly wrapped bundle textures to prevent pinCount leaks.
+        for (auto tid : newBundleTexs) {
+            handle->device.unpinExternalTexture(tid);
+        }
         return JNI_FALSE;
     }
 }

@@ -300,23 +300,25 @@ class LiveBeautyProcessor(
             lastOesReportedLoad = 0
             onLoadReducedCallback(0)
         }
-        filter.release()
+        // v3.10.5 (#29): Let filter.releaseReturningHandledEngine() handle its mounted engine once,
+        // only falling back to prevEngine if filter had not mounted or already detached it.
+        val handledByFilter = filter.releaseReturningHandledEngine()
         if (contextAlive) {
             filter.releaseRenderTarget()
         }
         // v3.9.13 (#2) + v3.10.4 (#9): When contextAlive=false (e.g. main-thread dispose), use non-blocking onHostDetached()
         // so we never block the UI thread on lifecycleLock / video decode thread join(250ms).
-        prevEngine?.let {
+        if (prevEngine != null && prevEngine !== handledByFilter) {
             try {
-                if (contextAlive) it.onGlReleased(true) else it.onHostDetached()
+                if (contextAlive) prevEngine.onGlReleased(true) else prevEngine.onHostDetached()
             } catch (_: Exception) {}
         }
     }
 
-    /** v3.10.2 (#12): Terminal teardown releasing GL resources and shutting down LutLoader executor. */
+    /** v3.10.2 (#12) + v3.10.5 (#29): Terminal teardown releasing GL resources and shutting down LutLoader executor once. */
     fun destroy(contextAlive: Boolean = false) {
         onGlReleased(contextAlive)
-        filter.destroy()
+        filter.releaseLutLoader()
     }
 }
 

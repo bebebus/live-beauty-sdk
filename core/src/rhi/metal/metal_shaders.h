@@ -1772,7 +1772,8 @@ fragment float4 fs_particle_burst(RetouchOut in [[stage_in]]) {
     float halo = exp(-max(sd, 0.0f) * 6.5f) * 0.36f;
     float finalA = clamp((bodyMask + halo) * alpha, 0.0f, 1.0f);
     if (finalA <= 0.003f) discard_fragment();
-    float core = smoothstep(-0.02f, -0.32f, sd) * 0.55f;
+    // v3.10.5 (#9): Monotonic smoothstep edges (edge0 < edge1) so Metal shader compiler never hits UB.
+    float core = (1.0f - smoothstep(-0.32f, -0.02f, sd)) * 0.55f;
     float3 outRgb = clamp(mix(in.attr.rgb, float3(1.0f, 0.99f, 0.96f), core), 0.0f, 1.0f);
     return float4(outRgb, finalA);
 }

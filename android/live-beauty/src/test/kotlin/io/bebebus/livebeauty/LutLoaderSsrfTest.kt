@@ -2,8 +2,12 @@ package io.bebebus.livebeauty
 
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.IOException
 import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 
 class LutLoaderSsrfTest {
 
@@ -46,5 +50,21 @@ class LutLoaderSsrfTest {
         assertTrue(LutLoader.isSafeRemoteUrl("https://cdn.example.com/luts/natural.png"))
         assertTrue(LutLoader.isSafeRemoteUrl("https://8.8.8.8/luts/natural.png"))
         assertTrue(LutLoader.isSafeRemoteUrl("https://[2606:4700:4700::1111]/luts/natural.png"))
+    }
+
+    @Test
+    fun sslSocketFactoryRejectsLoopbackSocketBeforeTlsHandshake() {
+        val factory = LutLoader.PublicAddressSslSocketFactory()
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val raw = Socket("127.0.0.1", server.localPort)
+            try {
+                factory.createSocket(raw, "example.com", server.localPort, true)
+                fail("Expected IOException when wrapping loopback socket")
+            } catch (_: IOException) {
+                assertTrue(raw.isClosed)
+            } finally {
+                try { raw.close() } catch (_: Exception) {}
+            }
+        }
     }
 }

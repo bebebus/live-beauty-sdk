@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.10.5] - 2026-12-05
+
+### 修复
+- **C++ 核心、RHI 与 JNI（`engine.h`, `gles_shaders.cpp`, `metal_shaders.h`, `gles_device.cpp`, `webgl2_device.cpp`, `live_beauty_jni.cpp`）**：
+  - 将 GLES / Metal 粒子爆发着色器中的 `smoothstep` 改为单调边界，消除 `edge0 >= edge1` 驱动未定义行为（`#9`）。
+  - 在 `GlesDevice` 与 `WebGl2Device` 的 `createRenderTarget` / `createTexture2D`（含 `pixels == nullptr` 空存储分配）中无条件启用 PBO 解包保护，解绑并恢复宿主 `GL_PIXEL_UNPACK_BUFFER`（`#10`）。
+  - `Engine::stickerTextureAt` / `ar3dTextureAt` 改为仅返回 `enabled == true` 槽位纹理；JNI `applyBundleInternal` 将 `newBundleTexs` 移出 `try` 块以保证异常与失败路径均完整 unpin，并在成功后调用 `pruneUnusedBundleTexs()`（`#13`）；`nativeSetConfig` 在 `n >= 52/53` 读取 `hairDye`/`hairShine` 时同步写回 override 缓存（`#28`）。
+- **iOS SDK（`FLTLiveBeautyMetalEngine.mm`, `FLTVideoEffects.m`）**：
+  - 拆分独立的 `_lutQueue` 专门承担 LUT 磁盘缓存与 `getaddrinfo` 公网解析校验，避免 `DidEnterBackground` 同步排空 `_vbgQueue` 时被慢 DNS 阻塞触发 Watchdog `0x8badf00d`（`#2`）。
+  - 在 `isSafeRemoteLutUrl` / `FLTIsBlockedHost` 中优先检查 `comp.percentEncodedHost` 禁止 `%` 并拒绝非 ASCII/NUL 字符，同时在 `FLTLutSessionDelegate` 中实现 `didFinishCollectingMetrics:` 校对实际对端 IP 杜绝 DNS Rebinding TOCTOU（`#3`）。
+  - 完善手动虚拟背景开关切换时的纹理销毁与 `virtualBgStrength` / `_manualVbgMode` 同步（`#12`）；对齐禁用外挂层不 wrap 与 `applyEffectBundleJson` 后立即 prune（`#13`）；`processTexture:` 持 `_mutex` 后重检 `_inBackground`（`#31`）；`validConfiguration:` 补全 `backgroundMode` 白名单（`#33`）。
+- **Android SDK（`LiveBeautyCppEngine`, `LiveBeautyProcessor`, `VideoEffectsFilter`, `LutLoader`）**：
+  - 将 `LiveBeautyCppEngine.onGlCreated()` 的旧句柄/worker 回收、`virtualBgManager`/`lutLoader` 重建、热监听获取与 `nativeSetHardwareProfile` 原子纳入同一 `lifecycleLock` 临界区，彻底消除 `onHostDetached()` 并发析构导致的 C++ UAF（`#1`）；同步补齐 `restorePacingState()` 持锁与 `onGlReleased()` 递增 `lifecycleGen`（`#11`）。
+  - 修复 `LiveBeautyProcessor.destroy()`/`onGlReleased()` 与 `VideoEffectsFilter.release()` 对同一引擎重复 2–3 次触发 teardown 的冗余调用（`#29`）。
+  - `VideoEffectsFilter.render()` 为 `super.draw()` 补充 `try/finally { restoreHostVertexState() }`，并在 `initGlFilter()`/`release()` 复位宿主顶点保存状态（`#14`）。
+  - 为 `LutLoader` 接入 `PublicAddressSslSocketFactory` 将 TLS Socket 固定到公网校验 IP 并清理 `.part` 与执行缓存容量 LRU 淘汰（`#15`）。
+
 ## [3.10.4] - 2026-12-05
 
 ### Fixed

@@ -1957,7 +1957,8 @@ void main() {
     float halo = exp(-max(sd, 0.0) * 6.5) * 0.36;
     float finalA = clamp((bodyMask + halo) * alpha, 0.0, 1.0);
     if (finalA <= 0.003) { discard; }
-    float core = smoothstep(-0.02, -0.32, sd) * 0.55;
+    // v3.10.5 (#9): Monotonic smoothstep edges (edge0 < edge1) so drivers never hit GLSL UB on inverse bounds.
+    float core = (1.0 - smoothstep(-0.32, -0.02, sd)) * 0.55;
     vec3 outRgb = clamp(mix(vRetouchAttr.rgb, vec3(1.0, 0.99, 0.96), core), 0.0, 1.0);
     gl_FragColor = vec4(outRgb, finalA);
 }

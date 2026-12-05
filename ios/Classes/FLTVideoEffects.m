@@ -568,14 +568,24 @@ static BOOL FLTIsBlockedIPv4Address(const struct in_addr *addr) {
     if (a >= 224) return YES;                                                // Multicast / reserved / broadcast
     return NO;
 }
+static BOOL FLTIsAsciiHostAllowed(NSString *lower) {
+    // v3.10.5 (#3): Reject NUL/control/non-ASCII lookalike chars (e.g. U+3002 fullwidth dot) in decoded host.
+    for (NSUInteger i = 0; i < lower.length; ++i) {
+        unichar ch = [lower characterAtIndex:i];
+        BOOL ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                  ch == '.' || ch == '-' || ch == ':';
+        if (!ok) return NO;
+    }
+    return YES;
+}
 static BOOL FLTIsBlockedHost(NSString *host) {
     if (!host || host.length == 0 || host.length > 255) return YES;
     NSString *lower = [host lowercaseString];
     if ([lower hasPrefix:@"["] && [lower hasSuffix:@"]"] && lower.length > 2) {
         lower = [lower substringWithRange:NSMakeRange(1, lower.length - 2)];
     }
-    // v3.10.4 (#4): Reject IPv6 Zone IDs (e.g. fe80::1%en0 / %25en0) and percent-encoded hosts before IP parsing.
-    if ([lower containsString:@"%"]) return YES;
+    // v3.10.4 (#4) + v3.10.5 (#3): Reject IPv6 Zone IDs, percent signs, and non-ASCII/NUL characters.
+    if ([lower containsString:@"%"] || !FLTIsAsciiHostAllowed(lower)) return YES;
     // v3.10.1 (#31): Strip trailing FQDN dots so "localhost." / "foo.local." / "metadata.google.internal." cannot bypass SSRF checks.
     while ([lower hasSuffix:@"."]) {
         lower = [lower substringToIndex:lower.length - 1];
@@ -667,6 +677,11 @@ static BOOL FLTIsBlockedHost(NSString *host) {
     NSURLComponents *comp = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES];
     if (!comp || !comp.scheme || ![[comp.scheme lowercaseString] isEqualToString:@"https"]) return NO;
     if (comp.user != nil || comp.password != nil) return NO;
+    // v3.10.5 (#3): Inspect percentEncodedHost before percent-decoding so %00 / %E3%80%82 / %20 cannot slip past.
+    NSString *encodedHost = comp.percentEncodedHost;
+    if (!encodedHost || encodedHost.length == 0 || encodedHost.length > 255 || [encodedHost containsString:@"%"]) {
+        return NO;
+    }
     if (!comp.host || comp.host.length == 0) return NO;
     if (FLTIsBlockedHost(comp.host)) return NO;
     return YES;
@@ -788,6 +803,8 @@ static BOOL FLTIsBlockedHost(NSString *host) {
         @"relightStyle": @[@"natural", @"studio_softbox", @"butterfly", @"rembrandt"],
         @"performanceTier": @[@"auto", @"lite", @"standard", @"ultra"],
         @"virtualBgPreset": @[@"none", @"studio_warm", @"cyber_neon", @"cream_room", @"minimal_slate", @"aurora_motion", @"custom", @"custom_video"],
+        // v3.10.5 (#33): Reject arbitrary invalid backgroundMode enum strings instead of falling through.
+        @"backgroundMode": @[@"none", @"blur", @"virtual_image", @"virtual_blur", @"chroma_key"],
         @"arAccessory": @[@"none", @"sunglasses", @"bunny_ears", @"star_crown", @"angel_halo"],
         @"hairDyeColor": @[@"milk_tea_brown", @"haze_blue", @"ash_purple", @"rose_gold", @"cool_black", @"caramel_copper"],
         @"chromaKeyColor": @[@"green", @"blue"],

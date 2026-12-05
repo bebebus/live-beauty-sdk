@@ -100,7 +100,8 @@ internal class LiveBeautyCppEngine(
         if (alignEngaged && alignHealthy) frameDelay.schedule.lock.snapshot() else null
     }
 
-    override fun restorePacingState(state: BeautyEnginePacingState) {
+    override fun restorePacingState(state: BeautyEnginePacingState) = synchronized(lifecycleLock) {
+        // v3.10.5 (#11): Hold lifecycleLock across pacing state restoration.
         frameDelay.schedule.lock.restore(state)
         alignEngaged = true
         alignHealthy = true
@@ -203,7 +204,7 @@ internal class LiveBeautyCppEngine(
     private var lastHairValidAtMs = Long.MIN_VALUE
     private var lastFullFrameProbeMs = Long.MIN_VALUE
 
-    private val lutLoader = LutLoader(lutCacheDir, lutAssets)
+    private var lutLoader = LutLoader(lutCacheDir, lutAssets)
     private val lutPass = LutPass()
     private var lutHealthy = true
     private var lutFailed = ""
@@ -237,7 +238,7 @@ internal class LiveBeautyCppEngine(
 
     private val ar3dAccessories = arrayOfNulls<LiveBeautyAr3dAccessory>(MAX_STICKERS)
     @Volatile private var ar3dDirty = false
-    private val virtualBgManager = VirtualBackgroundManager()
+    private var virtualBgManager = VirtualBackgroundManager()
     private val arAccessoryManager = ArAccessoryManager()
     private val expressionTrigger = FaceExpressionTrigger()
     @Volatile private var latestExpressionReaction = FaceExpressionTrigger.Reaction()
@@ -270,83 +271,126 @@ internal class LiveBeautyCppEngine(
         if (!NativeBeautyBridge.isAvailable) {
             throw IllegalStateException("livebeauty_jni is not available on this ABI")
         }
+        val appCtx = context.applicationContext
+        val renderer = try { glGetString(GL_RENDERER) ?: "" } catch (_: Exception) { "" }
+        val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        val ramMb = try {
+            val am = appCtx?.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            if (am != null) { am.getMemoryInfo(mi); (mi.totalMem / (1024L * 1024L)).toInt() } else 4096
+        } catch (_: Exception) { 4096 }
+
         val created = NativeBeautyBridge.nativeCreate()
         if (created == 0L) {
             throw IllegalStateException("NativeBeautyBridge.nativeCreate returned 0")
         }
+        // v3.10.5 (#1): Atomically reclaim any prior handle/workers, publish handle, acquire thermal/LUT,
+        // and invoke nativeSetHardwareProfile(created, ...) inside lifecycleLock so a concurrent onHostDetached()
+        // teardown cannot free `created` mid-initialization (C++ UAF).
         synchronized(lifecycleLock) {
             lifecycleGen.incrementAndGet()
+            if (handle != 0L || virtualBgManager.isClosed || lutLoader.isReleased) {
+                teardownWorkersAndHandleLocked(contextAlive = false)
+            }
+            if (virtualBgManager.isClosed) {
+                virtualBgManager = VirtualBackgroundManager()
+            }
+            if (lutLoader.isReleased) {
+                lutLoader = LutLoader(lutCacheDir, lutAssets)
+            }
             handle = created
             detached = false
+            appContext = appCtx
+            assets = lutAssets ?: appContext?.assets
+            resetPending.set(false)
+            lastFrameTsMs = Long.MIN_VALUE
+            lastFaceSampleMs = Long.MIN_VALUE
+            lastBodySampleMs = Long.MIN_VALUE
+            lastMaskStamp = Long.MIN_VALUE
+            lastMaskValidAtMs = Long.MIN_VALUE
+            lastHairStamp = Long.MIN_VALUE
+            lastHairValidAtMs = Long.MIN_VALUE
+            lastFullFrameProbeMs = Long.MIN_VALUE
+            faceCompletedMs = Long.MIN_VALUE
+            hasFaceAnchor = false
+            lastCameraStampNs = 0L
+            lastCameraFrameMs = Long.MIN_VALUE
+            lastProcessMs = Long.MIN_VALUE
+            lastOutTex = 0; lastOutW = 0; lastOutH = 0; lastDirectRendered = false
+            emaFrameIntervalMs = 33f
+            resumeFaceValidAfterMs = Long.MIN_VALUE
+            prevFaceGpu = true
+            hostLoadLevel = 0
+            lastSyncedHostLoad = -1
+            acquireThermalMonitor(appCtx)
+            try {
+                prewarmCursor = 0
+                faceIdleSinceMs = Long.MIN_VALUE
+                lastPoseHandShieldActive = false
+                clearStaged()
+                faceSampler.deferred = false
+                val onAir = try { streaming() } catch (_: Exception) { false }
+                val keepLock = alignEngaged && onAir
+                frameDelay.release(keepLock)
+                alignEngaged = keepLock
+                alignHealthy = true
+                alignOffSince = Long.MIN_VALUE
+                refreshPublishedLatencyFrames()
+                hairTex.release()
+                lutHealthy = true
+                lutFailed = ""
+                lutRetryAt = Long.MIN_VALUE
+                lutPass.release()
+                lutLoader.restart { currentConfig.let { if (it.enabled) it.lutUrl else "" } }
+                light.reset()
+                lastLightSampleMs = Long.MIN_VALUE
+                lightHealthy = true
+                lightLuma = Float.NaN
+                invalidateBoundAssets()
+                lastSyncedShaking = false
+                pipelineOptionsDirty = (maxFaces != 1 || frameDelayFrames != 0)
+                virtualBgDirty = (virtualBgMode != VirtualBackgroundMode.NONE || virtualBgTex != 0)
+                stickersDirty = stickers.any { it != null }
+                ar3dDirty = ar3dAccessories.any { it != null }
+                occlusionDirty = (occlusionMaskTex != 0)
+                aiResidualDirty = (aiResidualTex != 0 && aiResidualStrength > 0f)
+                // P4: 自动上报 GPU 渲染器名 / CPU 核心数 / 总内存，供 C++17 DeviceTierPolicy 自动分级调度
+                NativeBeautyBridge.nativeSetHardwareProfile(created, renderer, cores, ramMb)
+            } catch (t: Throwable) {
+                releaseThermalMonitor()
+                if (handle == created) {
+                    teardownWorkersAndHandleLocked(contextAlive = true)
+                }
+                throw t
+            }
         }
-        appContext = context.applicationContext
-        assets = lutAssets ?: appContext?.assets
-        resetPending.set(false)
-        lastFrameTsMs = Long.MIN_VALUE
-        lastFaceSampleMs = Long.MIN_VALUE
-        lastBodySampleMs = Long.MIN_VALUE
-        lastMaskStamp = Long.MIN_VALUE
-        lastMaskValidAtMs = Long.MIN_VALUE
-        lastHairStamp = Long.MIN_VALUE
-        lastHairValidAtMs = Long.MIN_VALUE
-        lastFullFrameProbeMs = Long.MIN_VALUE
-        faceCompletedMs = Long.MIN_VALUE
-        hasFaceAnchor = false
-        lastCameraStampNs = 0L
-        lastCameraFrameMs = Long.MIN_VALUE
-        lastProcessMs = Long.MIN_VALUE
-        lastOutTex = 0; lastOutW = 0; lastOutH = 0; lastDirectRendered = false
-        emaFrameIntervalMs = 33f
-        resumeFaceValidAfterMs = Long.MIN_VALUE
-        prevFaceGpu = true
-        hostLoadLevel = 0
-        lastSyncedHostLoad = -1
-        acquireThermalMonitor(context.applicationContext)
-        try {
-            prewarmCursor = 0
-            faceIdleSinceMs = Long.MIN_VALUE
-            lastPoseHandShieldActive = false
-            clearStaged()
-            faceSampler.deferred = false
-            val onAir = try { streaming() } catch (_: Exception) { false }
-            val keepLock = alignEngaged && onAir
-            frameDelay.release(keepLock)
-            alignEngaged = keepLock
-            alignHealthy = true
-            alignOffSince = Long.MIN_VALUE
-            refreshPublishedLatencyFrames()
-            hairTex.release()
-            lutHealthy = true
-            lutFailed = ""
-            lutRetryAt = Long.MIN_VALUE
-            lutPass.release()
-            lutLoader.restart { currentConfig.let { if (it.enabled) it.lutUrl else "" } }
-            light.reset()
-            lastLightSampleMs = Long.MIN_VALUE
-            lightHealthy = true
-            lightLuma = Float.NaN
-            invalidateBoundAssets()
-            lastSyncedShaking = false
-            pipelineOptionsDirty = (maxFaces != 1 || frameDelayFrames != 0)
-            virtualBgDirty = (virtualBgMode != VirtualBackgroundMode.NONE || virtualBgTex != 0)
-            stickersDirty = stickers.any { it != null }
-            ar3dDirty = ar3dAccessories.any { it != null }
-            occlusionDirty = (occlusionMaskTex != 0)
-            aiResidualDirty = (aiResidualTex != 0 && aiResidualStrength > 0f)
-            // P4: 自动上报 GPU 渲染器名 / CPU 核心数 / 总内存，供 C++17 DeviceTierPolicy 自动分级调度
-            val renderer = try { glGetString(GL_RENDERER) ?: "" } catch (_: Exception) { "" }
-            val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
-            val ramMb = try {
-                val am = appContext?.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-                val mi = ActivityManager.MemoryInfo()
-                if (am != null) { am.getMemoryInfo(mi); (mi.totalMem / (1024L * 1024L)).toInt() } else 4096
-            } catch (_: Exception) { 4096 }
-            NativeBeautyBridge.nativeSetHardwareProfile(created, renderer, cores, ramMb)
-        } catch (t: Throwable) {
-            releaseThermalMonitor()
-            destroyNativeHandle(contextAlive = true)
-            throw t
+    }
+
+    private fun teardownWorkersAndHandleLocked(contextAlive: Boolean) {
+        clearFaceBoundsIfActive()
+        faceWorker?.close(); faceWorker = null
+        bodyWorker?.close(); bodyWorker = null
+        rawAuxWorker?.close(); rawAuxWorker = null
+        multiclassWorker?.close(); multiclassWorker = null
+        handWorker?.close(); handWorker = null
+        personSegmenter?.close(); personSegmenter = null
+        hairSegmenter?.close(); hairSegmenter = null
+        virtualBgManager.close(contextAlive = contextAlive)
+        arAccessoryManager.release(contextAlive = contextAlive)
+        lutLoader.release()
+        atlasDecoder.cancel()
+        val h = handle
+        if (h != 0L) {
+            handle = 0L
+            val hook = nativeDestroyHookForTest
+            if (hook != null) {
+                hook(h, contextAlive)
+            } else {
+                try { NativeBeautyBridge.nativeReleaseGpu(h, contextAlive) } catch (_: Throwable) {}
+                try { NativeBeautyBridge.nativeDestroy(h, contextAlive) } catch (_: Throwable) {}
+            }
         }
+        publishedLatencyFrames = 0
     }
 
     private fun destroyNativeHandle(contextAlive: Boolean) {
@@ -1095,20 +1139,7 @@ internal class LiveBeautyCppEngine(
         val teardown = Runnable {
             synchronized(lifecycleLock) {
                 if (!detached || lifecycleGen.get() != detachGen) return@synchronized
-                clearFaceBoundsIfActive()
-                faceWorker?.close(); faceWorker = null
-                bodyWorker?.close(); bodyWorker = null
-                rawAuxWorker?.close(); rawAuxWorker = null
-                multiclassWorker?.close(); multiclassWorker = null
-                handWorker?.close(); handWorker = null
-                personSegmenter?.close(); personSegmenter = null
-                hairSegmenter?.close(); hairSegmenter = null
-                virtualBgManager.close(contextAlive = false)
-                arAccessoryManager.release(contextAlive = false)
-                lutLoader.release()
-                atlasDecoder.cancel()
-                destroyNativeHandle(contextAlive = false)
-                publishedLatencyFrames = 0
+                teardownWorkersAndHandleLocked(contextAlive = false)
             }
         }
         val onMainThread = try {
@@ -1382,6 +1413,8 @@ internal class LiveBeautyCppEngine(
     }
 
     override fun onGlReleased(contextAlive: Boolean) {
+        // v3.10.5 (#11): Bump lifecycleGen so any queued async detach teardown skips double release.
+        lifecycleGen.incrementAndGet()
         detached = true
         releaseThermalMonitor()
         var wasDark = false

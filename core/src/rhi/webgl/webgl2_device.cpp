@@ -415,6 +415,8 @@ RenderTargetId WebGl2Device::createRenderTarget(int width, int height, TextureFo
         gl_.texParameteri(kGlTexture2D, kGlTextureMagFilter, static_cast<int>(kGlLinear));
         gl_.texParameteri(kGlTexture2D, kGlTextureWrapS, static_cast<int>(kGlClampToEdge));
         gl_.texParameteri(kGlTexture2D, kGlTextureWrapT, static_cast<int>(kGlClampToEdge));
+        // v3.10.5 (#10): Ensure host PIXEL_UNPACK_BUFFER is unbound before nullptr glTexImage2D allocation.
+        ScopedWebGlUnpackState unpackGuard(gl_, 4);
         gl_.texImage2D(kGlTexture2D, 0, static_cast<int>(kGlRgba16f), width, height, 0,
                        kGlRgba, kGlHalfFloat, nullptr);
         gl_.bindFramebuffer(kGlFramebuffer, fbo);
@@ -513,11 +515,10 @@ TextureId WebGl2Device::createTexture2D(int width, int height, TextureFormat for
     const uint32_t baseFmt = (format == TextureFormat::kR8) ? kGlRed : kGlRgba;
     const uint32_t dataType = (format == TextureFormat::kRgba16f) ? kGlHalfFloat : kGlUnsignedByte;
     const int wantAlign = (format == TextureFormat::kR8) ? 1 : 4;
-    if (pixels) {
+    // v3.10.5 (#10): Unconditionally guard unpack state (including PIXEL_UNPACK_BUFFER=0) even when pixels == nullptr.
+    {
         ScopedWebGlUnpackState unpackGuard(gl_, wantAlign);
         gl_.texImage2D(kGlTexture2D, 0, internalFmt, width, height, 0, baseFmt, dataType, pixels);
-    } else {
-        gl_.texImage2D(kGlTexture2D, 0, internalFmt, width, height, 0, baseFmt, dataType, nullptr);
     }
     gl_.bindTexture(kGlTexture2D, static_cast<uint32_t>(prevTex2d));
     if (gl_.activeTexture && prevActiveTex >= static_cast<int>(kGlTexture0)) {
