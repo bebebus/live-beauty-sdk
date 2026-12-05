@@ -96,8 +96,9 @@ internal class LiveBeautyCppEngine(
     internal fun pacingDelayForTest(): Int = frameDelay.schedule.lock.delay
     internal fun pacingDeferredForTest(): Boolean = frameDelay.schedule.lock.deferredReadback
 
-    override fun snapshotPacingState(): BeautyEnginePacingState? =
+    override fun snapshotPacingState(): BeautyEnginePacingState? = synchronized(lifecycleLock) {
         if (alignEngaged && alignHealthy) frameDelay.schedule.lock.snapshot() else null
+    }
 
     override fun restorePacingState(state: BeautyEnginePacingState) {
         frameDelay.schedule.lock.restore(state)
@@ -120,6 +121,8 @@ internal class LiveBeautyCppEngine(
     // in-flight GL frame can never respawn background workers after OpenGlView.stop() detaches the engine.
     @Volatile internal var detached = false
         private set
+    // v3.10.4 (#9): Monotonic lifecycle generation prevents a delayed async teardown from destroying a recreated handle.
+    private val lifecycleGen = AtomicLong(0L)
     @Volatile private var faceHealthy = true
     @Volatile private var bodyHealthy = true
     @Volatile private var segHealthy = true
@@ -272,6 +275,7 @@ internal class LiveBeautyCppEngine(
             throw IllegalStateException("NativeBeautyBridge.nativeCreate returned 0")
         }
         synchronized(lifecycleLock) {
+            lifecycleGen.incrementAndGet()
             handle = created
             detached = false
         }
@@ -1081,15 +1085,16 @@ internal class LiveBeautyCppEngine(
     }
 
     override fun onHostDetached() {
-        // v3.9.11 (#8) + v3.10.3 (#20): 主线程仅做非阻塞快速标记与唤醒，将争锁与视频解码线程 join(250ms) 卸载至后台守护线程，
-        // 避免 surfaceDestroyed/dispose 触发主线程掉帧或 ANR（非主线程/JVM 单测路径保持同步执行）。
+        // v3.9.11 (#8) + v3.10.3 (#20) + v3.10.4 (#9): 主线程仅做非阻塞快速标记与唤醒，将争锁与视频解码线程 join(250ms) 卸载至后台守护线程；
+        // 用 lifecycleGen 守卫异步 teardown，避免快速重建后被滞后任务误毁新句柄，同时删除锁外 clearFaceBoundsIfActive 数据竞态。
+        val detachGen = lifecycleGen.incrementAndGet()
         detached = true
         releaseThermalMonitor()
-        clearFaceBoundsIfActive()
         atlasDecoder.cancel()
         virtualBgManager.requestStop()
         val teardown = Runnable {
             synchronized(lifecycleLock) {
+                if (!detached || lifecycleGen.get() != detachGen) return@synchronized
                 clearFaceBoundsIfActive()
                 faceWorker?.close(); faceWorker = null
                 bodyWorker?.close(); bodyWorker = null
@@ -2308,13 +2313,22 @@ internal class LiveBeautyCppEngine(
                 var outPts = 0
                 var outBlendshapes: FaceExpressionTrigger.BlendshapeSample? = null
                 try {
+                    // v3.10.4 (#8): Guarantee strictly monotonic timestamps for MediaPipe RunningMode.VIDEO across resetTracking/dual-res frames.
+                    val det = task()
+                    val videoTsMs = if (lastVideoTimestampMs == Long.MIN_VALUE || sampleTsMs > lastVideoTimestampMs) {
+                        sampleTsMs
+                    } else {
+                        lastVideoTimestampMs + 1L
+                    }
+                    lastVideoTimestampMs = videoTsMs
                     val result = try {
-                        task().detectForVideo(image, sampleTsMs)
+                        det.detectForVideo(image, videoTsMs)
                     } catch (e: Throwable) {
                         if (!gpu) throw e
                         disableGpu()
                         try { detector?.close() } catch (_: Throwable) {}
                         detector = null
+                        lastVideoTimestampMs = Long.MIN_VALUE
                         return
                     }
                     // v3.9.14 (#23): Confirm GPU delegate success immediately after detectForVideo succeeds
@@ -2458,6 +2472,7 @@ internal class LiveBeautyCppEngine(
             if (detector != null && (detectorNumFaces != wantedDetFaces || detectorBlendshapes != wantedBs)) {
                 try { detector?.close() } catch (_: Throwable) {}
                 detector = null
+                lastVideoTimestampMs = Long.MIN_VALUE
             }
             detector?.let { return it }
             detectorNumFaces = wantedDetFaces
@@ -2496,9 +2511,11 @@ internal class LiveBeautyCppEngine(
             if (!closed.compareAndSet(false, true)) return
             epoch.incrementAndGet()
             latest.set(null)
-            try { worker.execute { detector?.close(); detector = null } } catch (_: Exception) {}
+            try { worker.execute { detector?.close(); detector = null; lastVideoTimestampMs = Long.MIN_VALUE } } catch (_: Exception) {}
             worker.shutdown()
         }
+
+        private var lastVideoTimestampMs = Long.MIN_VALUE
     }
 
     /** 后台单线程 MediaPipe 原始 33 点姿态推理：直接产出 `(x, y, visibility)` 扁平数组交由 C++17 核心。 */
@@ -2521,6 +2538,7 @@ internal class LiveBeautyCppEngine(
             Thread(r, "livebeauty-cpp-body").apply { isDaemon = true }
         }
         private var detector: PoseLandmarker? = null
+        private var lastVideoTimestampMs = Long.MIN_VALUE
 
         fun canAccept(): Boolean = !closed.get() && !inFlight.get()
 
@@ -2567,8 +2585,14 @@ internal class LiveBeautyCppEngine(
                 val image = ByteBufferImageBuilder(
                     sample.pixels, sample.width, sample.height, MPImage.IMAGE_FORMAT_RGBA,
                 ).build()
+                val videoTsMs = if (lastVideoTimestampMs == Long.MIN_VALUE || sampleTsMs > lastVideoTimestampMs) {
+                    sampleTsMs
+                } else {
+                    lastVideoTimestampMs + 1L
+                }
+                lastVideoTimestampMs = videoTsMs
                 val raw = try {
-                    task.detectForVideo(image, sampleTsMs).landmarks().firstOrNull()?.let { pose ->
+                    task.detectForVideo(image, videoTsMs).landmarks().firstOrNull()?.let { pose ->
                         val n = minOf(pose.size, 33)
                         val out = FloatArray(n * 3)
                         for (i in 0 until n) {
@@ -2605,7 +2629,7 @@ internal class LiveBeautyCppEngine(
             if (!closed.compareAndSet(false, true)) return
             epoch.incrementAndGet()
             latest.set(null)
-            try { worker.execute { detector?.close(); detector = null } } catch (_: Exception) {}
+            try { worker.execute { detector?.close(); detector = null; lastVideoTimestampMs = Long.MIN_VALUE } } catch (_: Exception) {}
             worker.shutdown()
         }
     }

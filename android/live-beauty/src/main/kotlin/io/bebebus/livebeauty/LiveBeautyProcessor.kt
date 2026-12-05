@@ -304,9 +304,13 @@ class LiveBeautyProcessor(
         if (contextAlive) {
             filter.releaseRenderTarget()
         }
-        // v3.9.13 (#2): Ensure C++ engine + 5 workers are always released even when contextAlive=false
-        // or release() is invoked off the GL thread (onGlReleased is idempotent once handle == 0L).
-        prevEngine?.let { try { it.onGlReleased(contextAlive) } catch (_: Exception) {} }
+        // v3.9.13 (#2) + v3.10.4 (#9): When contextAlive=false (e.g. main-thread dispose), use non-blocking onHostDetached()
+        // so we never block the UI thread on lifecycleLock / video decode thread join(250ms).
+        prevEngine?.let {
+            try {
+                if (contextAlive) it.onGlReleased(true) else it.onHostDetached()
+            } catch (_: Exception) {}
+        }
     }
 
     /** v3.10.2 (#12): Terminal teardown releasing GL resources and shutting down LutLoader executor. */

@@ -234,6 +234,18 @@ public:
     int activeFaceCount() const { return faces_.activeFaceCount(); }
     const PerfStats& stats() const { return stats_; }
 
+    /** v3.10.4 (#5/#6): Query currently active texture bound to sticker/AR3D slot for bundle texture pruning. */
+    rhi::TextureId stickerTextureAt(int slot) const {
+        return (slot >= 0 && slot < math::kMaxStickerLayers)
+            ? stickers_[static_cast<size_t>(slot)].texture
+            : rhi::kInvalidTexture;
+    }
+    rhi::TextureId ar3dTextureAt(int slot) const {
+        return (slot >= 0 && slot < math::kMaxAr3dLayers)
+            ? ar3dAccessories_[static_cast<size_t>(slot)].texture
+            : rhi::kInvalidTexture;
+    }
+
 private:
     rhi::IRhiDevice& device_;
     BeautyConfig config_;

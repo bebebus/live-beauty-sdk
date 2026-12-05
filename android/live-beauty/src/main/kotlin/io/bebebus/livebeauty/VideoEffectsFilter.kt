@@ -82,6 +82,7 @@ class VideoEffectsFilter(
     private var isEs3Context = false
     private var savedHostVao = 0
     private var savedHostVbo = 0
+    private var savedHostEbo = 0
     private var hostVertexStateSaved = false
     private var originalRetried = false
     private var context: Context? = null
@@ -507,20 +508,23 @@ class VideoEffectsFilter(
         var postBroken = false
         if (doMakeup && !stale) {
             try {
-                makeupPass.render(
-                    outputFbo = renderHandler.fboId[0],
-                    width = width,
-                    height = height,
-                    landmarks = makeupLandmarks,
-                    aspect = width.toFloat() / height.coerceAtLeast(1),
-                    rightIrisGate = makeupRightIrisGate,
-                    leftIrisGate = makeupLeftIrisGate,
-                    presence = makeupPresence,
-                    steadyFace = makeupSteadyFace,
-                    steadyEye = makeupSteadyEye,
-                    config = makeupConfig,
-                    eyeMakeupKeep = makeupEyeKeep,
-                )
+                // v3.10.4 (#7): disableResources() already restored host VAO/VBO/EBO; re-unbind before client-buffer makeup pass.
+                withUnboundVaoAndVbo(isEs3Context) {
+                    makeupPass.render(
+                        outputFbo = renderHandler.fboId[0],
+                        width = width,
+                        height = height,
+                        landmarks = makeupLandmarks,
+                        aspect = width.toFloat() / height.coerceAtLeast(1),
+                        rightIrisGate = makeupRightIrisGate,
+                        leftIrisGate = makeupLeftIrisGate,
+                        presence = makeupPresence,
+                        steadyFace = makeupSteadyFace,
+                        steadyEye = makeupSteadyEye,
+                        config = makeupConfig,
+                        eyeMakeupKeep = makeupEyeKeep,
+                    )
+                }
             } catch (_: Exception) {
                 postBroken = true
                 if (!stale) makeupHealthy = false
@@ -1046,6 +1050,9 @@ class VideoEffectsFilter(
             HairMaskGate.compensate(timeline, hairGate.stamp, rawGeometry, displayTime, aspect, hairPoseMask, hairPoseDisplay,
                 hairAffine)
         }
+        // v3.10.4 (#7): 在全部 Kotlin 回退预处理 Pass（client-side FloatBuffer/ShortBuffer）运行前解绑宿主 ES 3.0 VAO/VBO/EBO，
+        // 统一由 disableResources() 恢复现场，防止任一预处理 Pass 首帧触发 GL_INVALID_OPERATION 永久降级。
+        saveAndUnbindHostVertexState()
         // 2a. 时域降噪（开着磨皮且画面偏暗，或码率被压低）：先对要画的那一帧降噪，之后各道都读它；故障只停用降噪。
         var source = displayed
         // 码率被压低时同样降噪（噪点最耗码率），不要求开着磨皮。
@@ -1685,12 +1692,20 @@ class VideoEffectsFilter(
         glGetIntegerv(GL_ARRAY_BUFFER_BINDING, buf, 0)
         savedHostVbo = buf[0]
         if (savedHostVbo != 0) glBindBuffer(GL_ARRAY_BUFFER, 0)
+        buf[0] = 0
+        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, buf, 0)
+        savedHostEbo = buf[0]
+        if (savedHostEbo != 0) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
         hostVertexStateSaved = true
     }
 
     private fun restoreHostVertexState() {
         if (!hostVertexStateSaved) return
         hostVertexStateSaved = false
+        if (savedHostEbo != 0) {
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, savedHostEbo)
+            savedHostEbo = 0
+        }
         if (savedHostVbo != 0) {
             glBindBuffer(GL_ARRAY_BUFFER, savedHostVbo)
             savedHostVbo = 0
@@ -1884,7 +1899,7 @@ internal fun probeEs3Context(): Boolean = try {
 }
 
 /**
- * v3.10.3 (#11): 保护客户端 FloatBuffer 顶点绘制不受宿主 ES 3.0 非零 VAO / VBO 影响，并在结束后恢复现场。
+ * v3.10.3 (#11) + v3.10.4 (#7): 保护客户端 FloatBuffer/ShortBuffer 顶点绘制不受宿主 ES 3.0 非零 VAO / VBO / EBO 影响，并在结束后恢复现场。
  */
 internal inline fun withUnboundVaoAndVbo(es3: Boolean, block: () -> Unit) {
     val buf = IntArray(1)
@@ -1902,9 +1917,14 @@ internal inline fun withUnboundVaoAndVbo(es3: Boolean, block: () -> Unit) {
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, buf, 0)
     val prevVbo = buf[0]
     if (prevVbo != 0) glBindBuffer(GL_ARRAY_BUFFER, 0)
+    buf[0] = 0
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, buf, 0)
+    val prevEbo = buf[0]
+    if (prevEbo != 0) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0)
     try {
         block()
     } finally {
+        if (prevEbo != 0) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prevEbo)
         if (prevVbo != 0) glBindBuffer(GL_ARRAY_BUFFER, prevVbo)
         if (es3 && prevVao != 0) {
             try { GLES30.glBindVertexArray(prevVao) } catch (_: Throwable) {}

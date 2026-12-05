@@ -574,6 +574,8 @@ static BOOL FLTIsBlockedHost(NSString *host) {
     if ([lower hasPrefix:@"["] && [lower hasSuffix:@"]"] && lower.length > 2) {
         lower = [lower substringWithRange:NSMakeRange(1, lower.length - 2)];
     }
+    // v3.10.4 (#4): Reject IPv6 Zone IDs (e.g. fe80::1%en0 / %25en0) and percent-encoded hosts before IP parsing.
+    if ([lower containsString:@"%"]) return YES;
     // v3.10.1 (#31): Strip trailing FQDN dots so "localhost." / "foo.local." / "metadata.google.internal." cannot bypass SSRF checks.
     while ([lower hasSuffix:@"."]) {
         lower = [lower substringToIndex:lower.length - 1];
@@ -599,8 +601,9 @@ static BOOL FLTIsBlockedHost(NSString *host) {
         if (aOk && FLTIsBlockedIPv4Address(&v4a)) return YES;
         return NO;
     }
-    struct in6_addr v6;
-    if (inet_pton(AF_INET6, cHost, &v6) == 1) {
+    if ([lower containsString:@":"]) {
+        struct in6_addr v6;
+        if (inet_pton(AF_INET6, cHost, &v6) != 1) return YES;
         const uint8_t *bytes = v6.s6_addr;
         BOOL allZero = YES;
         for (int i = 0; i < 16; ++i) {
@@ -649,6 +652,7 @@ static BOOL FLTIsBlockedHost(NSString *host) {
                 if (FLTIsBlockedIPv4Address(&mapped)) return YES;            // NAT64 well-known 64:ff9b::/96
             }
         }
+        return NO;
     }
     return NO;
 }

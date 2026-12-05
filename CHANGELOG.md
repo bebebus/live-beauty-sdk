@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.10.4] - 2026-12-05
+
+### Fixed
+- **C++ Core & JNI (`engine.h`, `engine.cpp`, `config.h`, `config.cpp`, `live_beauty_jni.cpp`)**:
+  - Updated `sanitizeConfig` upper clamps for `chromaKeySimilarity` (`0.95f`) and `chromaKeySmoothness` (`0.80f`) so `[0.05, 0.95]` and `[0.01, 0.80]` are no longer truncated inside `LiveBeautyEngine::setConfig()` (`#3`).
+  - Aligned `BeautyConfig::relightStyle` default and `parseRelightStyle()` unknown-value fallback to `RelightStyle::kNatural` across all platforms (`#24`).
+  - Added `stickerTextureAt` / `ar3dTextureAt` accessors and `pruneUnusedBundleTexs()` in JNI so bundle-owned pinned textures unpin immediately when sticker/AR3D slots are cleared or overwritten (`#6`).
+- **iOS SDK (`FLTLiveBeautyMetalEngine.mm`, `FLTVideoEffects.m`)**:
+  - Closed IPv6 Zone ID (`%25...` / `%...`) and malformed IPv6 SSRF bypasses and added off-main-thread `getaddrinfo` public-IP validation prior to remote LUT download and HTTP redirects (`#4`).
+  - Added `pruneUnusedBundleTexturesLocked` so `_ownedBundleTextures` releases unreferenced Metal textures on sticker/AR3D clear or overwrite, preventing GPU leaks and permanent neutral-passthrough bypass lockout (`#5`).
+  - Cleared `_hasManualVbg` on explicit `backgroundMode: @"none"` / `"blur"` so later unrelated `setConfiguration:` calls cannot resurrect a disabled virtual background (`#26`).
+- **Android SDK (`VideoEffectsFilter`, `LiveBeautyCppEngine`, `HandGestureTracker`, `LiveBeautyProcessor`, `VideoBackgroundPlayer`, `LutLoader`)**:
+  - Extended ES 3.0 vertex state protection to save/unbind/restore `GL_ELEMENT_ARRAY_BUFFER_BINDING`, moved `saveAndUnbindHostVertexState()` ahead of all 10 Kotlin fallback passes, and wrapped `makeupPass.render()` in `withUnboundVaoAndVbo` (`#7`).
+  - Added strictly monotonic `RunningMode.VIDEO` timestamp guards in `RawFaceWorker`, `RawBodyWorker`, and `HandGestureTracker` (`#8`).
+  - Routed `LiveBeautyProcessor.onGlReleased(false)` to non-blocking `onHostDetached()`, removed unlocked `clearFaceBoundsIfActive()`, added `lifecycleGen` teardown guard (`#9`), synchronized `snapshotPacingState()` (`#28`), marked `VideoBackgroundPlayer.activeSession`/`decodeThread` `@Volatile` and published before `start()` (`#10`), and replaced `LutLoader.isSafeRemoteUrl()` `InetAddress.getByName` with a zero-DNS local IPv4/IPv6 literal parser (`#29`).
+
 ## [3.10.3] - 2026-12-05
 
 ### Fixed

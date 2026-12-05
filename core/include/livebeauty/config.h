@@ -151,7 +151,7 @@ struct BeautyConfig {
     float skinTexture = 0.0f;
     float radiance = 0.0f;
     float relight = 0.0f;                                             // P1: 3D normal studio relighting [0..1]
-    math::RelightStyle relightStyle = math::RelightStyle::kStudioSoftbox;
+    math::RelightStyle relightStyle = math::RelightStyle::kNatural;
     float oilControl = 0.0f;                                          // P1: T-zone oil/specular removal [0..1]
     float neckTone = 0.0f;                                            // P1: neck-face tone continuity [0..1] (auto-assisted when whiten/smoothing > 0)
     float ambientMakeupBlend = 0.55f;                                 // P1: ambient white-balance adaptation for makeup [0..1]

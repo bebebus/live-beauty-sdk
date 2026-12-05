@@ -77,8 +77,8 @@ internal class VideoBackgroundPlayer {
         }
     }
 
-    private var activeSession: DecodeSession? = null
-    private var decodeThread: Thread? = null
+    @Volatile private var activeSession: DecodeSession? = null
+    @Volatile private var decodeThread: Thread? = null
     private val deferredOesDeletes = mutableListOf<Pair<DecodeSession, Int>>()
     private val stMatrix = FloatArray(16)
 
@@ -262,10 +262,11 @@ internal class VideoBackgroundPlayer {
         st.setOnFrameAvailableListener { session.frameAvailable.set(true) }
         activeSession = session
 
-        decodeThread = Thread({ runDecodeLoop(path, session) }, "livebeauty-vbg-video").apply {
+        val thread = Thread({ runDecodeLoop(path, session) }, "livebeauty-vbg-video").apply {
             isDaemon = true
-            start()
         }
+        decodeThread = thread
+        thread.start()
         return true
     }
 

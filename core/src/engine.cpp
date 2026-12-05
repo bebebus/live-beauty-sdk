@@ -116,8 +116,8 @@ BeautyConfig sanitizeConfig(BeautyConfig c) {
     c.nasolabial = sanitizeUnit(c.nasolabial);
     c.backgroundBlur = sanitizeUnit(c.backgroundBlur);
     c.virtualBgStrength = sanitizeUnit(c.virtualBgStrength, 1.0f);
-    c.chromaKeySimilarity = sanitizeRange(c.chromaKeySimilarity, 0.05f, 0.90f, 0.38f);
-    c.chromaKeySmoothness = sanitizeRange(c.chromaKeySmoothness, 0.01f, 0.50f, 0.12f);
+    c.chromaKeySimilarity = sanitizeRange(c.chromaKeySimilarity, 0.05f, 0.95f, 0.38f);
+    c.chromaKeySmoothness = sanitizeRange(c.chromaKeySmoothness, 0.01f, 0.80f, 0.12f);
     c.chromaKeyDespill = sanitizeUnit(c.chromaKeyDespill, 0.75f);
     c.maxFaces = std::clamp(c.maxFaces, 1, 2);
     c.frameDelayFrames = std::clamp(c.frameDelayFrames, 0, 4);

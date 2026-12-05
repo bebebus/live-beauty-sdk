@@ -238,19 +238,99 @@ internal class LutLoader(
             val rawHost = uri.host ?: return false
             // v3.10.2 (#14): Strip trailing FQDN dots so "localhost." / "foo.local." / "metadata.google.internal." cannot bypass SSRF checks.
             val host = rawHost.trim().lowercase().removePrefix("[").removeSuffix("]").trimEnd('.')
-            if (host.isEmpty() || host.length > 255 || host.contains("..")) return false
+            if (host.isEmpty() || host.length > 255 || host.contains("..") || host.contains('%')) return false
             if (host == "localhost" || host.endsWith(".localhost") ||
                 host.endsWith(".local") || host.endsWith(".internal") ||
                 host == "metadata.google.internal"
             ) return false
-            // v3.10.3 (#10): Reject hex/octal/short non-canonical IPv4 literals (e.g. 0x7f000001, 0177.0.0.1, 2130706433).
-            if (isNonCanonicalIpv4Literal(host)) return false
-            // Literal IP check without DNS lookup so offline config validation also blocks private IPs.
-            if (isIpLiteral(host)) {
-                val parsed = try { InetAddress.getByName(host) } catch (_: Exception) { return false }
-                if (!isPublicAddress(parsed)) return false
+            // v3.10.3 (#10) + v3.10.4 (#29): Strictly parse IPv4/IPv6 literals locally via InetAddress.getByAddress
+            // with ZERO synchronous DNS fallback (rejecting malformed numeric hosts like 1.2.3.4.5 / 999.999.999.999).
+            if (host.contains(':')) {
+                val bytes = parseIpv6LiteralBytes(host) ?: return false
+                val parsed = try { InetAddress.getByAddress(bytes) } catch (_: Exception) { return false }
+                return isPublicAddress(parsed)
+            }
+            if (isNonCanonicalIpv4Literal(host) || isNumericDotHost(host)) {
+                val bytes = parseCanonicalIpv4Bytes(host) ?: return false
+                val parsed = try { InetAddress.getByAddress(bytes) } catch (_: Exception) { return false }
+                return isPublicAddress(parsed)
             }
             return true
+        }
+
+        private fun isNumericDotHost(host: String): Boolean =
+            host.isNotEmpty() && host.all { it in '0'..'9' || it == '.' }
+
+        private fun parseCanonicalIpv4Bytes(host: String): ByteArray? {
+            val parts = host.split('.')
+            if (parts.size != 4) return null
+            val out = ByteArray(4)
+            for (i in 0 until 4) {
+                val p = parts[i]
+                if (p.isEmpty() || p.length > 3 || (p.length > 1 && p[0] == '0')) return null
+                if (!p.all { it in '0'..'9' }) return null
+                val v = p.toIntOrNull() ?: return null
+                if (v !in 0..255) return null
+                out[i] = v.toByte()
+            }
+            return out
+        }
+
+        private fun parseIpv6LiteralBytes(host: String): ByteArray? {
+            if (host.isEmpty() || host.contains('%')) return null
+            val doubleColonIdx = host.indexOf("::")
+            if (doubleColonIdx >= 0 && host.indexOf("::", doubleColonIdx + 2) >= 0) return null
+            val halves = if (doubleColonIdx >= 0) {
+                listOf(host.substring(0, doubleColonIdx), host.substring(doubleColonIdx + 2))
+            } else {
+                listOf(host)
+            }
+            val leftGroups = mutableListOf<Int>()
+            val rightGroups = mutableListOf<Int>()
+            fun parseHalf(part: String, target: MutableList<Int>, allowIpv4Tail: Boolean): Boolean {
+                if (part.isEmpty()) return true
+                val tokens = part.split(':')
+                for (idx in tokens.indices) {
+                    val tok = tokens[idx]
+                    if (tok.isEmpty()) return false
+                    if (tok.contains('.')) {
+                        if (!allowIpv4Tail || idx != tokens.lastIndex) return false
+                        val v4 = parseCanonicalIpv4Bytes(tok) ?: return false
+                        target.add(((v4[0].toInt() and 0xFF) shl 8) or (v4[1].toInt() and 0xFF))
+                        target.add(((v4[2].toInt() and 0xFF) shl 8) or (v4[3].toInt() and 0xFF))
+                    } else {
+                        if (tok.length > 4 || !tok.all { it in '0'..'9' || it in 'a'..'f' }) return false
+                        val v = tok.toIntOrNull(16) ?: return false
+                        target.add(v)
+                    }
+                }
+                return true
+            }
+            if (doubleColonIdx >= 0) {
+                if (!parseHalf(halves[0], leftGroups, allowIpv4Tail = false)) return null
+                if (!parseHalf(halves[1], rightGroups, allowIpv4Tail = true)) return null
+                val missing = 8 - (leftGroups.size + rightGroups.size)
+                if (missing < 1) return null
+                val all = ArrayList<Int>(8)
+                all.addAll(leftGroups)
+                repeat(missing) { all.add(0) }
+                all.addAll(rightGroups)
+                val out = ByteArray(16)
+                for (i in 0 until 8) {
+                    out[i * 2] = ((all[i] ushr 8) and 0xFF).toByte()
+                    out[i * 2 + 1] = (all[i] and 0xFF).toByte()
+                }
+                return out
+            } else {
+                if (!parseHalf(halves[0], leftGroups, allowIpv4Tail = true)) return null
+                if (leftGroups.size != 8) return null
+                val out = ByteArray(16)
+                for (i in 0 until 8) {
+                    out[i * 2] = ((leftGroups[i] ushr 8) and 0xFF).toByte()
+                    out[i * 2 + 1] = (leftGroups[i] and 0xFF).toByte()
+                }
+                return out
+            }
         }
 
         private fun isNonCanonicalIpv4Literal(host: String): Boolean {
@@ -268,11 +348,6 @@ internal class LutLoader(
             if (!allNumericLike) return false
             if (parts.size != 4) return true
             return parts.any { it.startsWith("0x") || (it.length > 1 && it[0] == '0') }
-        }
-
-        private fun isIpLiteral(host: String): Boolean {
-            if (host.contains(':')) return true
-            return host.all { it in '0'..'9' || it == '.' }
         }
 
         internal fun isPublicAddress(addr: InetAddress): Boolean {

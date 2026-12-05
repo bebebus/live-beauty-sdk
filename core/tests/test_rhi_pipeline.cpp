@@ -5029,6 +5029,30 @@ void testV3916AuditPipelineFixes() {
         EXPECT_TRUE(!engine.submitMulticlass6PlanarRegion(planes, 16, 16, 0, 0, 16, 16, 1033, epochBefore));
         // Current epoch still succeeds cleanly.
         EXPECT_TRUE(engine.submitMulticlass6PlanarRegion(planes, 16, 16, 0, 0, 16, 16, 1066, epochAfter));
+
+        // v3.10.4 (#3/#24): Verify chromaKey upper bounds [0.05, 0.95] / [0.01, 0.80] and default relightStyle=kNatural.
+        BeautyConfig defaults{};
+        EXPECT_TRUE(defaults.relightStyle == math::RelightStyle::kNatural);
+        EXPECT_TRUE(parseRelightStyle("unknown") == math::RelightStyle::kNatural);
+        EXPECT_TRUE(parseRelightStyle("studio_softbox") == math::RelightStyle::kStudioSoftbox);
+        BeautyConfig ck = defaults;
+        ck.chromaKeySimilarity = 0.94f;
+        ck.chromaKeySmoothness = 0.78f;
+        engine.setConfig(ck);
+        EXPECT_TRUE(std::fabs(engine.config().chromaKeySimilarity - 0.94f) < 1e-4f);
+        EXPECT_TRUE(std::fabs(engine.config().chromaKeySmoothness - 0.78f) < 1e-4f);
+
+        // v3.10.4 (#5/#6): Verify stickerTextureAt / ar3dTextureAt reflect active slots for bundle pruning.
+        const TextureId fakeTex = dev.createTexture2D(4, 4, TextureFormat::kRgba8, nullptr);
+        math::StickerLayerConfig st{};
+        st.enabled = true;
+        st.texture = fakeTex;
+        engine.setSticker(1, st);
+        EXPECT_TRUE(engine.stickerTextureAt(1) == fakeTex);
+        engine.clearStickers();
+        EXPECT_TRUE(engine.stickerTextureAt(1) == kInvalidTexture);
+        dev.destroyTexture(fakeTex);
+
         engine.releaseGpuResources();
     }
 }

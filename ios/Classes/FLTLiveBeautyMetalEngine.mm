@@ -8,6 +8,8 @@
 #import <QuartzCore/QuartzCore.h>
 #import <TargetConditionals.h>
 #include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
 #endif
@@ -502,6 +504,49 @@ static bool isBlockedIPv4Address(const struct in_addr* addr) {
     return false;
 }
 
+static bool isBlockedIPv6Address(const struct in6_addr* v6) {
+    if (!v6) return true;
+    const uint8_t* bytes = v6->s6_addr;
+    bool allZero = true;
+    for (int i = 0; i < 16; ++i) { if (bytes[i] != 0) { allZero = false; break; } }
+    if (allZero) return true;
+    bool isLoopback = true;
+    for (int i = 0; i < 15; ++i) { if (bytes[i] != 0) { isLoopback = false; break; } }
+    if (isLoopback && bytes[15] == 1) return true;
+    if ((bytes[0] & 0xFE) == 0xFC) return true;
+    if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80) return true;
+    if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0) return true;
+    if (bytes[0] == 0xFF) return true;
+    // v3.10.2 (#19): Block embedded-IPv4 / transition prefixes (::/96, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 2002::/16, 2001::/32).
+    if (bytes[0] == 0x20 && bytes[1] == 0x02) return true;
+    if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00) return true;
+    bool zero10 = true;
+    for (int i = 0; i < 10; ++i) { if (bytes[i] != 0) { zero10 = false; break; } }
+    if (zero10 && ((bytes[10] == 0x00 && bytes[11] == 0x00) || (bytes[10] == 0xFF && bytes[11] == 0xFF))) {
+        struct in_addr mapped;
+        std::memcpy(&mapped.s_addr, bytes + 12, 4);
+        if (isBlockedIPv4Address(&mapped)) return true;
+    }
+    bool zero8 = true;
+    for (int i = 0; i < 8; ++i) { if (bytes[i] != 0) { zero8 = false; break; } }
+    if (zero8 && bytes[8] == 0xFF && bytes[9] == 0xFF && bytes[10] == 0x00 && bytes[11] == 0x00) {
+        struct in_addr mapped;
+        std::memcpy(&mapped.s_addr, bytes + 12, 4);
+        if (isBlockedIPv4Address(&mapped)) return true;
+    }
+    if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B) {
+        if (bytes[4] == 0x00 && bytes[5] == 0x01) return true;
+        bool nat64Zero = true;
+        for (int i = 4; i < 12; ++i) { if (bytes[i] != 0) { nat64Zero = false; break; } }
+        if (nat64Zero) {
+            struct in_addr mapped;
+            std::memcpy(&mapped.s_addr, bytes + 12, 4);
+            if (isBlockedIPv4Address(&mapped)) return true;
+        }
+    }
+    return false;
+}
+
 static bool isSafeRemoteLutUrl(NSURL* url) {
     if (!url) return false;
     NSString* abs = url.absoluteString;
@@ -518,6 +563,8 @@ static bool isSafeRemoteLutUrl(NSURL* url) {
     if ([lower hasPrefix:@"["] && [lower hasSuffix:@"]"] && lower.length > 2) {
         lower = [lower substringWithRange:NSMakeRange(1, lower.length - 2)];
     }
+    // v3.10.4 (#4): Reject IPv6 Zone IDs (e.g. fe80::1%en0 / %25en0) and percent-encoded hosts before IP parsing.
+    if ([lower containsString:@"%"]) return false;
     // v3.10.1 (#31): Strip trailing FQDN dots so "localhost." / "foo.local." cannot bypass SSRF checks.
     while ([lower hasSuffix:@"."]) {
         lower = [lower substringToIndex:lower.length - 1];
@@ -543,48 +590,51 @@ static bool isSafeRemoteLutUrl(NSURL* url) {
         if (aOk && isBlockedIPv4Address(&v4a)) return false;
         return true;
     }
-    struct in6_addr v6;
-    if (inet_pton(AF_INET6, cHost, &v6) == 1) {
-        const uint8_t* bytes = v6.s6_addr;
-        bool allZero = true;
-        for (int i = 0; i < 16; ++i) { if (bytes[i] != 0) { allZero = false; break; } }
-        if (allZero) return false;
-        bool isLoopback = true;
-        for (int i = 0; i < 15; ++i) { if (bytes[i] != 0) { isLoopback = false; break; } }
-        if (isLoopback && bytes[15] == 1) return false;
-        if ((bytes[0] & 0xFE) == 0xFC) return false;
-        if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80) return false;
-        if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0) return false;
-        if (bytes[0] == 0xFF) return false;
-        // v3.10.2 (#19): Block embedded-IPv4 / transition prefixes (::/96, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 2002::/16, 2001::/32).
-        if (bytes[0] == 0x20 && bytes[1] == 0x02) return false;
-        if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00) return false;
-        bool zero10 = true;
-        for (int i = 0; i < 10; ++i) { if (bytes[i] != 0) { zero10 = false; break; } }
-        if (zero10 && ((bytes[10] == 0x00 && bytes[11] == 0x00) || (bytes[10] == 0xFF && bytes[11] == 0xFF))) {
-            struct in_addr mapped;
-            std::memcpy(&mapped.s_addr, bytes + 12, 4);
-            if (isBlockedIPv4Address(&mapped)) return false;
-        }
-        bool zero8 = true;
-        for (int i = 0; i < 8; ++i) { if (bytes[i] != 0) { zero8 = false; break; } }
-        if (zero8 && bytes[8] == 0xFF && bytes[9] == 0xFF && bytes[10] == 0x00 && bytes[11] == 0x00) {
-            struct in_addr mapped;
-            std::memcpy(&mapped.s_addr, bytes + 12, 4);
-            if (isBlockedIPv4Address(&mapped)) return false;
-        }
-        if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B) {
-            if (bytes[4] == 0x00 && bytes[5] == 0x01) return false;
-            bool nat64Zero = true;
-            for (int i = 4; i < 12; ++i) { if (bytes[i] != 0) { nat64Zero = false; break; } }
-            if (nat64Zero) {
-                struct in_addr mapped;
-                std::memcpy(&mapped.s_addr, bytes + 12, 4);
-                if (isBlockedIPv4Address(&mapped)) return false;
-            }
-        }
+    if ([lower containsString:@":"]) {
+        struct in6_addr v6;
+        if (inet_pton(AF_INET6, cHost, &v6) != 1) return false;
+        if (isBlockedIPv6Address(&v6)) return false;
+        return true;
     }
     return true;
+}
+
+// v3.10.4 (#4): Resolve hostname off the main thread and verify every DNS A/AAAA record is a public IP.
+static bool resolvesToSafePublicIPs(NSURL* url) {
+    if (!isSafeRemoteLutUrl(url)) return false;
+    NSURLComponents* comp = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES];
+    if (!comp || !comp.host) return false;
+    NSString* lower = [comp.host lowercaseString];
+    if ([lower hasPrefix:@"["] && [lower hasSuffix:@"]"] && lower.length > 2) {
+        lower = [lower substringWithRange:NSMakeRange(1, lower.length - 2)];
+    }
+    while ([lower hasSuffix:@"."]) {
+        lower = [lower substringToIndex:lower.length - 1];
+    }
+    const char* cHost = [lower UTF8String];
+    if (!cHost || cHost[0] == '\0') return false;
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    if (getaddrinfo(cHost, nullptr, &hints, &res) != 0 || !res) {
+        return false;
+    }
+    bool hasAny = false;
+    bool allSafe = true;
+    for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
+        if (p->ai_family == AF_INET && p->ai_addr) {
+            hasAny = true;
+            const auto* sin = reinterpret_cast<const struct sockaddr_in*>(p->ai_addr);
+            if (isBlockedIPv4Address(&sin->sin_addr)) { allSafe = false; break; }
+        } else if (p->ai_family == AF_INET6 && p->ai_addr) {
+            hasAny = true;
+            const auto* sin6 = reinterpret_cast<const struct sockaddr_in6*>(p->ai_addr);
+            if (isBlockedIPv6Address(&sin6->sin6_addr)) { allSafe = false; break; }
+        }
+    }
+    freeaddrinfo(res);
+    return hasAny && allSafe;
 }
 
 static bool readImageDimensions(CGImageSourceRef src, size_t& outW, size_t& outH) {
@@ -698,7 +748,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse*)response
         count = [_redirectCounts[key] integerValue] + 1;
         _redirectCounts[key] = @(count);
     }
-    if (count <= 3 && isSafeRemoteLutUrl(request.URL)) {
+    if (count <= 3 && resolvesToSafePublicIPs(request.URL)) {
         completionHandler(request);
     } else {
         completionHandler(nil);
@@ -1454,6 +1504,10 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                                 }
                             }
                         }
+                        if (!resolvesToSafePublicIPs(remoteUrl)) {
+                            resetOnFailure(strongSelf);
+                            return;
+                        }
                         NSURLSessionDataTask* task = [lutDelegate startDownloadURL:remoteUrl
                                                                            session:session
                                                                         completion:^(NSData* data, NSURLResponse* resp, NSError* error) {
@@ -1832,6 +1886,13 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         ioParsed->virtualBgStrength = _manualVbgStrength;
     } else {
         ioParsed->backgroundMode = resolveBackgroundModeForConfig(config, *ioParsed, vbgActive, hasVbgTex);
+        if (!vbgActive && config[@"backgroundMode"] != nil &&
+            (ioParsed->backgroundMode == livebeauty::BackgroundMode::kNone ||
+             ioParsed->backgroundMode == livebeauty::BackgroundMode::kBlur)) {
+            // v3.10.4 (#26): Explicit backgroundMode="none"/"blur" clears manual VBG so later configs cannot resurrect it.
+            _hasManualVbg = false;
+            _manualVbgMode = livebeauty::BackgroundMode::kNone;
+        }
         if (vbgActive && hasVbgTex) {
             ioParsed->virtualBgStrength = vbgStrength;
         }
@@ -1892,6 +1953,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                 }
                 _engine->setAr3dAccessory(0, ac);
                 _autoAr3dOwned = true;
+                [self pruneUnusedBundleTexturesLocked];
             }
         }
     }
@@ -2649,6 +2711,30 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     _engine->setAiResidual(_aiResidualWrappedTex, {roiLeft, roiTop, roiWidth, roiHeight}, strength);
 }
 
+- (void)pruneUnusedBundleTexturesLocked {
+    if (_ownedBundleTextures.empty() || !_device || !_engine) return;
+    std::vector<livebeauty::rhi::TextureId> stillUsed;
+    stillUsed.reserve(_ownedBundleTextures.size());
+    for (auto t : _ownedBundleTextures) {
+        if (t == livebeauty::rhi::kInvalidTexture) continue;
+        bool referenced = false;
+        for (int i = 0; i < livebeauty::math::kMaxStickerLayers; ++i) {
+            if (_engine->stickerTextureAt(i) == t) { referenced = true; break; }
+        }
+        if (!referenced) {
+            for (int i = 0; i < livebeauty::math::kMaxAr3dLayers; ++i) {
+                if (_engine->ar3dTextureAt(i) == t) { referenced = true; break; }
+            }
+        }
+        if (referenced) {
+            stillUsed.push_back(t);
+        } else {
+            _device->destroyTexture(t);
+        }
+    }
+    _ownedBundleTextures = std::move(stillUsed);
+}
+
 - (void)setAr3dAccessoryAtSlot:(int)slot
                        enabled:(BOOL)enabled
                         anchor:(int)anchor
@@ -2739,6 +2825,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     cfg.headOcclusion = (headOcclusion == YES);
     const auto trig = static_cast<livebeauty::bundle::BundleTriggerRule>(std::clamp(triggerRule, 0, 10));
     _engine->setAr3dAccessory(slot, cfg, trig);
+    [self pruneUnusedBundleTexturesLocked];
 }
 
 - (void)clearAr3dAccessories {
@@ -2756,6 +2843,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
             t = livebeauty::rhi::kInvalidTexture;
         }
     }
+    [self pruneUnusedBundleTexturesLocked];
 }
 
 - (void)setStickerAtSlot:(int)slot
@@ -2790,6 +2878,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     cfg.textureAspect = textureAspect;
     const auto trig = static_cast<livebeauty::bundle::BundleTriggerRule>(std::clamp(triggerRule, 0, 10));
     _engine->setSticker(slot, cfg, trig);
+    [self pruneUnusedBundleTexturesLocked];
 }
 
 - (void)clearStickers {
@@ -2801,6 +2890,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
             t = livebeauty::rhi::kInvalidTexture;
         }
     }
+    [self pruneUnusedBundleTexturesLocked];
 }
 
 - (NSDictionary<NSString*, NSNumber*>*)statsDictionary {

@@ -36,6 +36,7 @@ internal class HandGestureTracker(
         Thread(r, "livebeauty-cpp-hand").apply { isDaemon = true }
     }
     private var detector: HandLandmarker? = null
+    private var lastVideoTimestampMs = Long.MIN_VALUE
 
     fun canAccept(): Boolean = !closed.get() && !inFlight.get()
 
@@ -78,8 +79,15 @@ internal class HandGestureTracker(
             val image = ByteBufferImageBuilder(
                 sample.pixels, sample.width, sample.height, MPImage.IMAGE_FORMAT_RGBA,
             ).build()
+            // v3.10.4 (#8): Strictly monotonic timestamps for MediaPipe RunningMode.VIDEO.
+            val videoTsMs = if (lastVideoTimestampMs == Long.MIN_VALUE || sampleTsMs > lastVideoTimestampMs) {
+                sampleTsMs
+            } else {
+                lastVideoTimestampMs + 1L
+            }
+            lastVideoTimestampMs = videoTsMs
             val parsedHands = try {
-                val res = task.detectForVideo(image, sampleTsMs)
+                val res = task.detectForVideo(image, videoTsMs)
                 val landmarksList = res.landmarks()
                 if (landmarksList.isEmpty()) {
                     emptyList()
@@ -118,6 +126,7 @@ internal class HandGestureTracker(
             worker.execute {
                 try { detector?.close() } catch (_: Throwable) {}
                 detector = null
+                lastVideoTimestampMs = Long.MIN_VALUE
             }
         } catch (_: Exception) {}
         worker.shutdown()

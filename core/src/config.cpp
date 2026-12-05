@@ -229,10 +229,10 @@ ChromaKeyColor parseChromaKeyColor(const std::string& s) {
 }
 
 math::RelightStyle parseRelightStyle(const std::string& s) {
-    if (s == "natural") return math::RelightStyle::kNatural;
+    if (s == "studio_softbox") return math::RelightStyle::kStudioSoftbox;
     if (s == "butterfly") return math::RelightStyle::kButterfly;
     if (s == "rembrandt") return math::RelightStyle::kRembrandt;
-    return math::RelightStyle::kStudioSoftbox;
+    return math::RelightStyle::kNatural;
 }
 
 math::PerformanceTier parsePerformanceTier(const std::string& s) {

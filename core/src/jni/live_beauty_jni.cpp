@@ -83,6 +83,31 @@ struct JniEngineHandle {
         }
         bundleTexs.clear();
     }
+
+    // v3.10.4 (#6): Unpin bundle-owned external textures once no active sticker or AR3D slot references them.
+    void pruneUnusedBundleTexs() {
+        if (bundleTexs.empty()) return;
+        std::vector<livebeauty::rhi::TextureId> stillUsed;
+        stillUsed.reserve(bundleTexs.size());
+        for (auto t : bundleTexs) {
+            if (t == livebeauty::rhi::kInvalidTexture) continue;
+            bool referenced = false;
+            for (int i = 0; i < livebeauty::math::kMaxStickerLayers; ++i) {
+                if (engine.stickerTextureAt(i) == t) { referenced = true; break; }
+            }
+            if (!referenced) {
+                for (int i = 0; i < livebeauty::math::kMaxAr3dLayers; ++i) {
+                    if (engine.ar3dTextureAt(i) == t) { referenced = true; break; }
+                }
+            }
+            if (referenced) {
+                stillUsed.push_back(t);
+            } else {
+                device.unpinExternalTexture(t);
+            }
+        }
+        bundleTexs = std::move(stillUsed);
+    }
 };
 
 inline JniEngineHandle* fromHandle(jlong ptr) {
@@ -229,6 +254,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetSticker(
     layer.opacity = opacity;
     layer.textureAspect = textureAspect;
     handle->engine.setSticker(slot, layer);
+    handle->pruneUnusedBundleTexs();
 }
 
 JNIEXPORT void JNICALL
@@ -238,6 +264,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeClearStickers(
     if (!handle) return;
     handle->unpinAllStickers();
     handle->engine.clearStickers();
+    handle->pruneUnusedBundleTexs();
 }
 
 // Pack all 40 scalar floats in one flat JNI array + 9 enum strings to avoid per-field JNI overhead.
@@ -611,6 +638,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetAr3dAccessory(
     cfg.springDamping = springDamping;
     cfg.headOcclusion = (headOcclusion == JNI_TRUE);
     handle->engine.setAr3dAccessory(slot, cfg);
+    handle->pruneUnusedBundleTexs();
 }
 
 JNIEXPORT void JNICALL
@@ -642,6 +670,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetAr3dAccessoryEx(
     cfg.headOcclusion = (headOcclusion == JNI_TRUE);
     const auto trig = static_cast<livebeauty::bundle::BundleTriggerRule>(std::clamp(static_cast<int>(triggerRule), 0, 10));
     handle->engine.setAr3dAccessory(slot, cfg, trig);
+    handle->pruneUnusedBundleTexs();
 }
 
 JNIEXPORT void JNICALL
@@ -651,6 +680,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeClearAr3dAccessories(
     if (!handle) return;
     handle->unpinAllAr3d();
     handle->engine.clearAr3dAccessories();
+    handle->pruneUnusedBundleTexs();
 }
 
 JNIEXPORT void JNICALL

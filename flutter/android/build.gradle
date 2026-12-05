@@ -1,5 +1,5 @@
 group = "io.bebebus.livebeauty.flutter"
-version = "3.10.3"
+version = "3.10.4"
 
 buildscript {
     ext.kotlin_version = "2.1.20"
@@ -86,6 +86,6 @@ dependencies {
         api "com.google.mediapipe:tasks-vision:0.10.35"
         api "com.microsoft.onnxruntime:onnxruntime-android:1.32.0"
     } else {
-        api "io.bebebus:live-beauty:3.10.3"
+        api "io.bebebus:live-beauty:3.10.4"
     }
 }

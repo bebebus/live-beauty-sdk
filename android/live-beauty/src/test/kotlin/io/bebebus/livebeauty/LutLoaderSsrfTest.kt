@@ -29,6 +29,12 @@ class LutLoaderSsrfTest {
             "https://[2002:7f00:0001::1]/lut.png",
             "https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/lut.png",
             "https://[fec0::1]/lut.png",
+            // v3.10.4 (#29): Malformed numeric hosts & IPv6 Zone IDs rejected locally without DNS lookup.
+            "https://1.2.3.4.5/lut.png",
+            "https://999.999.999.999/lut.png",
+            "https://[fe80::1%25en0]/lut.png",
+            "https://[::1%25lo0]/lut.png",
+            "https://[not:a:valid:ipv6]/lut.png",
         )
         for (url in blockedUrls) {
             assertFalse("Expected SSRF URL to be blocked: $url", LutLoader.isSafeRemoteUrl(url))
@@ -39,5 +45,6 @@ class LutLoaderSsrfTest {
 
         assertTrue(LutLoader.isSafeRemoteUrl("https://cdn.example.com/luts/natural.png"))
         assertTrue(LutLoader.isSafeRemoteUrl("https://8.8.8.8/luts/natural.png"))
+        assertTrue(LutLoader.isSafeRemoteUrl("https://[2606:4700:4700::1111]/luts/natural.png"))
     }
 }
