@@ -1002,17 +1002,17 @@ fragment float4 fs_composite_pro(QuadOut in [[stage_in]],
     if (uTone.x > 0.001f) {
         float ySc = luma709(color);
         float blackKeep = smoothstep(0.06f, 0.22f, ySc);
-        float hiProtect = 1.0f - 0.65f * smoothstep(0.72f, 0.96f, ySc);
-        float gSc = 0.22f * uTone.x * blackKeep * hiProtect;
-        float yNewSc = ySc * (1.0f + gSc) / (1.0f + gSc * ySc);
-        color *= yNewSc / max(ySc, 0.0001f);
-        float satKeepSc = 1.0f + clamp((yNewSc - ySc) * 0.45f, 0.0f, 0.08f);
-        color = float3(yNewSc) + (color - float3(yNewSc)) * satKeepSc;
-        color = fitGamut(color, yNewSc);
+        float hiProtect = 1.0f - 0.85f * smoothstep(0.68f, 0.92f, ySc);
+        float gSc = 0.16f * uTone.x * blackKeep * hiProtect * toneKeep;
+        if (gSc > 0.0001f) {
+            float yNewSc = ySc * (1.0f + gSc) / (1.0f + gSc * ySc);
+            color *= yNewSc / max(ySc, 0.0001f);
+            color = fitGamut(color, yNewSc);
+        }
     }
     float yPre = luma709(color);
     float relightFill = 0.22f * uTone.w * w * faceM * (1.0f - smoothstep(0.20f, 0.55f, yPre));
-    float liftA = 0.86f * uTone.x * w + relightFill;
+    float liftA = 0.82f * uTone.x * w + relightFill;
     float rosyA = 0.25f * uTone.y * w;
     float sculptPlane = max(hiM - 0.18f * faceM, -0.05f * smoothstep(0.45f, 0.70f, yPre) * faceM);
     float sculpt = (0.30f * uDetails.x + 0.42f * uTone.w) * sculptPlane * w * faceM;

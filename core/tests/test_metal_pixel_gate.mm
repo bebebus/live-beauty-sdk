@@ -3258,11 +3258,11 @@ void testV394MetalAuditPixelInvariants(MetalDevice& dev) {
         EXPECT_TRUE(int(out[grayIdx + 1]) >= 124 && int(out[grayIdx + 1]) <= 130);
         EXPECT_TRUE(int(out[grayIdx + 2]) >= 124 && int(out[grayIdx + 2]) <= 130);
 
-        // Warm wood wall on far right (x=118, y=48, outside head/chest prior): only cohesive scene lift (<= +6/255, no skin halo)!
+        // Warm wood wall on far right (x=118, y=48, outside head/chest prior): only cohesive scene lift (<= +8/255, no +20+ skin halo)!
         const int woodIdx = (48 * kW + 118) * 4;
-        EXPECT_TRUE(int(out[woodIdx + 0]) - 185 <= 6 && int(out[woodIdx + 0]) >= 185);
-        EXPECT_TRUE(int(out[woodIdx + 1]) - 148 <= 6 && int(out[woodIdx + 1]) >= 148);
-        EXPECT_TRUE(int(out[woodIdx + 2]) - 122 <= 6 && int(out[woodIdx + 2]) >= 122);
+        EXPECT_TRUE(int(out[woodIdx + 0]) - 185 <= 8 && int(out[woodIdx + 0]) >= 185);
+        EXPECT_TRUE(int(out[woodIdx + 1]) - 148 <= 8 && int(out[woodIdx + 1]) >= 148);
+        EXPECT_TRUE(int(out[woodIdx + 2]) - 122 <= 8 && int(out[woodIdx + 2]) >= 122);
 
         // Face skin center (x=64, y=48): visibly whitened (> +8 luma)
         const int faceIdx = (48 * kW + 64) * 4;

@@ -981,17 +981,17 @@ void main() {
     if (uU3.x > 0.001) {
         float ySc = luma(color);
         float blackKeep = smoothstep(0.06, 0.22, ySc);
-        float hiProtect = 1.0 - 0.65 * smoothstep(0.72, 0.96, ySc);
-        float gSc = 0.22 * uU3.x * blackKeep * hiProtect;
-        float yNewSc = ySc * (1.0 + gSc) / (1.0 + gSc * ySc);
-        color *= yNewSc / max(ySc, 0.0001);
-        float satKeepSc = 1.0 + clamp((yNewSc - ySc) * 0.45, 0.0, 0.08);
-        color = vec3(yNewSc) + (color - vec3(yNewSc)) * satKeepSc;
-        color = fitGamut(color, yNewSc);
+        float hiProtect = 1.0 - 0.85 * smoothstep(0.68, 0.92, ySc);
+        float gSc = 0.16 * uU3.x * blackKeep * hiProtect * toneKeep;
+        if (gSc > 0.0001) {
+            float yNewSc = ySc * (1.0 + gSc) / (1.0 + gSc * ySc);
+            color *= yNewSc / max(ySc, 0.0001);
+            color = fitGamut(color, yNewSc);
+        }
     }
     float yPre = luma(color);
     float relightFill = 0.22 * uU3.w * w * faceM * (1.0 - smoothstep(0.20, 0.55, yPre));
-    float liftA = 0.86 * uU3.x * w + relightFill;
+    float liftA = 0.82 * uU3.x * w + relightFill;
     float rosyA = 0.25 * uU3.y * w;
     float sculptPlane = max(hiM - 0.18 * faceM, -0.05 * smoothstep(0.45, 0.70, yPre) * faceM);
     float sculpt = (0.30 * uU2.x + 0.42 * uU3.w) * sculptPlane * w * faceM;

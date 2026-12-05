@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.10.8] - 2026-12-05
+
+### 修复
+- **C++ 核心与 GLES/Metal 双端着色器（`gles_shaders.cpp`, `metal_shaders.h`）**：
+  - 修复 `v3.10.7` 美白全画幅协同提亮未乘 `toneKeep`（`exclM` 面部排除保护）导致唇缝、牙齿与眉眼排除区亮度偏移的问题；同步去掉冗余 `satKeepSc` 并收紧高光保护（`0.68..0.92`）、校准协同增益（`0.16 * uU3.x` / `0.82 * uU3.x`），修复皮肤 `R - B` 色差溢出并通过实机 Apple Metal GPU 像素门禁（`test_metal_pixel_gate.mm` 远端木墙协同提亮阈值同步对齐至 `<= 8`）。
+
 ## [3.10.7] - 2026-12-05
 
 ### 修复

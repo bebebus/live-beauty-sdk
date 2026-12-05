@@ -3,7 +3,7 @@
 > [中文](./README.md) | English
 
 [![CI](https://github.com/bebebus/live-beauty-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/bebebus/live-beauty-sdk/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Version-v3.10.7-1E88E5.svg)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Version-v3.10.8-1E88E5.svg)](./CHANGELOG.md)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Free Forever](https://img.shields.io/badge/Commercial_Use-Free_Forever-2E7D32.svg)](#license-free-forever-pledge--sponsorship)
 [![Live Demo: dh.video](https://img.shields.io/badge/Live_Demo-dh.video-FF4D6D?logo=googlechrome&logoColor=white)](https://dh.video)
@@ -73,20 +73,20 @@ live-beauty-sdk/
 │   ├── include/livebeauty/   # Math core, RHI (GLES / Metal / WebGL2), LiveBeautyEngine, Ar3dSolver, EffectBundleParser
 │   ├── src/                  # Pure C++17 implementation, RenderPipeline, 35 shared GPU shaders (GLES/JNI, Metal/MSL, WebGL2)
 │   └── tests/                # CTest math tests, Mock RHI pipeline tests, CPU micro-benchmark & macOS Metal GPU pixel gates
-├── android/                  # Standalone Android Gradle library (io.bebebus:live-beauty:3.10.7, minSdk 24, arm64-v8a/armeabi-v7a)
+├── android/                  # Standalone Android Gradle library (io.bebebus:live-beauty:3.10.8, minSdk 24, arm64-v8a/armeabi-v7a)
 │   └── live-beauty/          # OpenGL ES 2.0/3.0 engine, JNI bridge, MediaPipe + ONNX Runtime (6-class/MODNet/hand), VBG/AR managers & 41 JVM test suites
-├── ios/                      # Standalone iOS CocoaPods library (LiveBeautySDK.podspec 3.10.7, iOS 15.0+)
+├── ios/                      # Standalone iOS CocoaPods library (LiveBeautySDK.podspec 3.10.8, iOS 15.0+)
 │   ├── Classes/              # FLTLiveBeautyMetalEngine (full Metal) + FLTVisionTracker (ANE + 6-class) + FLTFaceAnchorSelector + FLTVideoEffects (CoreImage)
 │   ├── Resources/            # Bundled offline face_landmarker.task + selfie_multiclass_256x256.tflite models
 │   └── Tests/                # macOS / iOS CoreImage pixel, face anchor & smoother regression suite
-├── flutter/                  # Flutter plugin wrapper (live_beauty_sdk 3.10.7)
+├── flutter/                  # Flutter plugin wrapper (live_beauty_sdk 3.10.8)
 │   ├── lib/                  # LiveBeautyConfig (full 87 params & 5 presets), LiveBeautyController, extensions & LicenseRegistry
 │   └── test/                 # Dart unit tests for wire round-trip, whitelists & MethodChannel lifecycle
 ├── reference/                # Python mathematical reference (beauty_ref.py), golden vectors & deterministic asset generators
 ├── _tooling/                 # 44+35 shader headless WebGL1 gate, 9-model SHA256 verifier, sanitizer & 8-gate test runner
 ├── docs/                     # Integration recipes (integration-recipes.md) & architecture plans
 ├── ARCHITECTURE.md           # Deep-dive pipeline topology, unified C++17 core & diffeomorphic mesh documentation
-└── CHANGELOG.md              # Full release history (v1.0.0 → v3.10.7)
+└── CHANGELOG.md              # Full release history (v1.0.0 → v3.10.8)
 ```
 
 ---
@@ -95,7 +95,7 @@ live-beauty-sdk/
 
 ### 1. Android Native (WebRTC / Agora / Zego / TRTC / CameraX)
 
-Include `android/live-beauty` as a Gradle module (or consume `io.bebebus:live-beauty:3.10.7` / `live-beauty-release.aar`), and configure `androidResources { noCompress += listOf("task", "tflite", "onnx") }` in your host app's `build.gradle.kts` so bundled models load via zero-copy `mmap`:
+Include `android/live-beauty` as a Gradle module (or consume `io.bebebus:live-beauty:3.10.8` / `live-beauty-release.aar`), and configure `androidResources { noCompress += listOf("task", "tflite", "onnx") }` in your host app's `build.gradle.kts` so bundled models load via zero-copy `mmap`:
 
 ```kotlin
 import io.bebebus.livebeauty.LiveBeautyPresets
@@ -143,7 +143,7 @@ beautyProcessor.onGlReleased(contextAlive = true)
 ### 2. iOS Native (CocoaPods / Full-Parity Metal Engine & CoreImage Layer)
 
 ```ruby
-pod 'LiveBeautySDK', :git => 'https://github.com/bebebus/live-beauty-sdk.git', :tag => 'v3.10.7'
+pod 'LiveBeautySDK', :git => 'https://github.com/bebebus/live-beauty-sdk.git', :tag => 'v3.10.8'
 ```
 
 **Recommended: Unified C++17 + Apple Metal Engine (`FLTLiveBeautyMetalEngine`, full feature parity with Android & zero-copy `CVPixelBuffer` / `MTLTexture`):**
@@ -186,7 +186,7 @@ dependencies:
     git:
       url: https://github.com/bebebus/live-beauty-sdk.git
       path: flutter
-      ref: v3.10.7
+      ref: v3.10.8
 ```
 
 ```dart

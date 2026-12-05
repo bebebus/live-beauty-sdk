@@ -285,9 +285,10 @@ def main() -> int:
     check("pinkRatio" in g_comp and "hemoGate" in g_comp and
           "pinkRatio" in m_comp and "hemoGate" in m_comp,
           "Hemoglobin-aware bodyGate rejects warm/beige walls in GLES & Metal (v3.10.7)")
-    check("0.22 * uU3.x" in g_comp and "0.22f * uTone.x" in m_comp and
-          "0.86 * uU3.x" in g_comp and "0.86f * uTone.x" in m_comp,
-          "Cohesive whiten scene-exposure lift (0.22) & recalibrated skin lift (0.86) in GLES & Metal (v3.10.7)")
+    check("0.16 * uU3.x" in g_comp and "0.16f * uTone.x" in m_comp and
+          "0.82 * uU3.x" in g_comp and "0.82f * uTone.x" in m_comp and
+          "* toneKeep" in g_comp and "* toneKeep" in m_comp,
+          "Cohesive whiten scene-exposure lift (0.16 * toneKeep) & recalibrated skin lift (0.82) in GLES & Metal (v3.10.8)")
 
     def sim_v3107(rgb255, face_m, raw_poly, prior, non_hair, whiten):
         c = [v / 255.0 for v in rgb255]
@@ -322,11 +323,11 @@ def main() -> int:
         if whiten > 0.001:
             y_sc = luma(*col)
             black_keep = smoothstep(0.06, 0.22, y_sc)
-            hi_protect = 1.0 - 0.65 * smoothstep(0.72, 0.96, y_sc)
-            g_sc = 0.22 * whiten * black_keep * hi_protect
+            hi_protect = 1.0 - 0.85 * smoothstep(0.68, 0.92, y_sc)
+            g_sc = 0.16 * whiten * black_keep * hi_protect
             y_new_sc = y_sc * (1.0 + g_sc) / (1.0 + g_sc * y_sc)
             col = [v * y_new_sc / max(y_sc, 1e-4) for v in col]
-        lift_a = 0.86 * whiten * skin
+        lift_a = 0.82 * whiten * skin
         if lift_a > 0.0:
             y0 = luma(*col)
             y1 = max(y0, 1e-4)
