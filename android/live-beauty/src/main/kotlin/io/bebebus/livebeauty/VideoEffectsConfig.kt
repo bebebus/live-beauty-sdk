@@ -126,7 +126,7 @@ data class VideoEffectsConfig @JvmOverloads constructor(
         fun isValidLutUrl(url: String): Boolean {
             if (url.isEmpty()) return true
             if (url.startsWith("https://")) {
-                return url.length <= 2048 && url.none { it.isWhitespace() || it.isISOControl() }
+                return LutLoader.isSafeRemoteUrl(url)
             }
             return ASSET_LUT_PATTERN.matches(url)
         }

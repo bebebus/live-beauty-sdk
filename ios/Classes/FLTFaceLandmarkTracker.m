@@ -56,6 +56,14 @@
             if (!strong) return;
             @synchronized(strong) { strong->_inBackground = NO; }
         }];
+        if (![NSThread isMainThread]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strong = weakSelf;
+                if (!strong) return;
+                BOOL bg = ([UIApplication sharedApplication].applicationState != UIApplicationStateActive);
+                @synchronized(strong) { strong->_inBackground = bg; }
+            });
+        }
 #endif
     }
     return self;
@@ -79,6 +87,7 @@
     if (!buffer) return nil;
     NSInteger now=(NSInteger)(CACurrentMediaTime()*1000);
     size_t width=CVPixelBufferGetWidth(buffer),height=CVPixelBufferGetHeight(buffer);
+    if (width == 0 || height == 0) return nil;
     __block NSUInteger epoch;
     FLTFaceGeometry *current;
     @synchronized(self) {

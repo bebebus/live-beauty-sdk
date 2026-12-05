@@ -47,9 +47,13 @@ std::string toStdString(JNIEnv* env, jstring js) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         return {};
     }
-    std::string out(chars);
-    env->ReleaseStringUTFChars(js, chars);
-    return out;
+    struct Guard {
+        JNIEnv* e;
+        jstring s;
+        const char* p;
+        ~Guard() { e->ReleaseStringUTFChars(s, p); }
+    } guard{env, js, chars};
+    return std::string(chars);
 }
 
 }  // namespace
@@ -143,7 +147,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetSticker(
     if (!handle) return;
     livebeauty::math::StickerLayerConfig layer{};
     layer.enabled = (enabled == JNI_TRUE);
-    layer.anchor = static_cast<livebeauty::math::StickerAnchor>(anchor);
+    layer.anchor = static_cast<livebeauty::math::StickerAnchor>(std::clamp(static_cast<int>(anchor), 0, 4));
     layer.texture = handle->device.wrapExternalTexture(static_cast<uint32_t>(texGlId));
     layer.scale = scale;
     layer.offsetX = offsetX;
@@ -521,7 +525,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetAr3dAccessory(
     if (!handle) return;
     livebeauty::math::Ar3dAccessoryConfig cfg{};
     cfg.enabled = (enabled == JNI_TRUE);
-    cfg.anchor = static_cast<livebeauty::math::Ar3dAnchor>(anchor);
+    cfg.anchor = static_cast<livebeauty::math::Ar3dAnchor>(std::clamp(static_cast<int>(anchor), 0, 5));
     cfg.texture = (texGlId != 0)
         ? handle->device.wrapExternalTexture(static_cast<uint32_t>(texGlId))
         : livebeauty::rhi::kInvalidTexture;
@@ -658,15 +662,24 @@ static jboolean applyBundleInternal(
             if (n > 0) {
                 jint* ids = env->GetIntArrayElements(texGlIdsArr, nullptr);
                 if (ids) {
+                    struct IntArrGuard {
+                        JNIEnv* e;
+                        jintArray a;
+                        jint* p;
+                        ~IntArrGuard() { e->ReleaseIntArrayElements(a, p, JNI_ABORT); }
+                    } idsGuard{env, texGlIdsArr, ids};
                     texTable.reserve(static_cast<size_t>(n));
                     for (jsize i = 0; i < n; ++i) {
                         auto jPath = static_cast<jstring>(env->GetObjectArrayElement(assetPathsArr, i));
                         if (jPath) {
+                            struct LocalRefGuard {
+                                JNIEnv* e;
+                                jobject o;
+                                ~LocalRefGuard() { e->DeleteLocalRef(o); }
+                            } refGuard{env, jPath};
                             texTable.emplace_back(toStdString(env, jPath), static_cast<uint32_t>(ids[i]));
-                            env->DeleteLocalRef(jPath);
                         }
                     }
-                    env->ReleaseIntArrayElements(texGlIdsArr, ids, JNI_ABORT);
                 }
             }
         }
@@ -759,9 +772,9 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetChromaKey(
     auto* handle = fromHandle(ptr);
     if (!handle) return;
     handle->chromaKeyColorOverride = livebeauty::parseChromaKeyColor(toStdString(env, keyColorStr));
-    handle->chromaKeySimilarityOverride = std::clamp(similarity, 0.05f, 0.95f);
-    handle->chromaKeySmoothnessOverride = std::clamp(smoothness, 0.01f, 0.80f);
-    handle->chromaKeyDespillOverride = std::clamp(despill, 0.0f, 1.0f);
+    handle->chromaKeySimilarityOverride = livebeauty::detail::clampf(similarity, 0.05f, 0.95f);
+    handle->chromaKeySmoothnessOverride = livebeauty::detail::clampf(smoothness, 0.01f, 0.80f);
+    handle->chromaKeyDespillOverride = livebeauty::detail::clampf(despill, 0.0f, 1.0f);
     auto cfg = handle->engine.config();
     cfg.chromaKeyColor = handle->chromaKeyColorOverride;
     cfg.chromaKeySimilarity = handle->chromaKeySimilarityOverride;
@@ -833,7 +846,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeProcessFrameToFbo(
     jlong frameTsMs, jlong nowMs, jint personMaskGlTex, jint hairMaskGlTex,
     jlong hairMaskStampMs, jfloat lightLuma, jfloat bitrateRatio, jint dstFbo) {
     auto* handle = fromHandle(ptr);
-    if (!handle || inputGlTex == 0 || dstFbo < 0) return JNI_FALSE;
+    if (!handle || inputGlTex == 0 || dstFbo < 0 || width <= 0 || height <= 0) return JNI_FALSE;
     const auto inTex = handle->device.wrapExternalTexture(static_cast<uint32_t>(inputGlTex));
     const auto maskTex = (personMaskGlTex != 0)
         ? handle->device.wrapExternalTexture(static_cast<uint32_t>(personMaskGlTex))

@@ -82,7 +82,7 @@ private:
     };
 
     const ProgramCache& ensureProgram(ShaderId id);
-    void ensureQuadVbo();
+    bool ensureQuadVbo();
     void ensureExtensionsProbed();
     void applyStateAndUniforms(const ProgramCache& pc, const RenderState& state,
                                const TextureBindings& textures, const UniformBlock& uniforms);
@@ -126,6 +126,7 @@ private:
     int timerSlot_ = 0;
     bool timerActive_ = false;
     bool frameGpuWorkEncoded_ = false;
+    bool passValid_ = false;
     int64_t lastGpuFrameTimeNs_ = 0;
 
     std::array<ProgramCache, static_cast<size_t>(ShaderId::kCount)> programs_{};

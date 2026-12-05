@@ -75,10 +75,14 @@ float HairMaskTuning::shown(float presence, float freshness, float bodyFade, flo
 float HairMaskTuning::faceKeep(
     float previous, int64_t latestFaceMs, int64_t missSinceMs,
     int64_t nowMs, int64_t dtMs, bool faceInFlight) {
-    if (latestFaceMs == kTimeInvalid) return 0.0f;
+    if (latestFaceMs == kTimeInvalid || nowMs == kTimeInvalid) return 0.0f;
     const float prev = std::isfinite(previous) ? detail::clampf(previous, 0.0f, 1.0f) : 0.0f;
     const int64_t dt = std::clamp<int64_t>(dtMs, 0, 100);
-    const int64_t age = std::max<int64_t>(0, nowMs - latestFaceMs);
+    const int64_t age = (nowMs > latestFaceMs)
+        ? static_cast<int64_t>(std::min<uint64_t>(
+              static_cast<uint64_t>(nowMs) - static_cast<uint64_t>(latestFaceMs),
+              static_cast<uint64_t>(kFaceZeroMs * 2)))
+        : 0;
     const float cap = faceInFlight
         ? 1.0f
         : detail::clampf(static_cast<float>(kFaceZeroMs - age) / kFaceStallFadeMs, 0.0f, 1.0f);

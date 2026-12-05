@@ -10,6 +10,16 @@ static BOOL isStrictNumber(id val) {
            CFGetTypeID((__bridge CFTypeRef)val) != CFBooleanGetTypeID();
 }
 
+static BOOL parseStrictInteger(id val, NSInteger *outVal) {
+    if (!isStrictNumber(val)) return NO;
+    double d = [val doubleValue];
+    if (!isfinite(d) || floor(d) != d || d < (double)NSIntegerMin || d > (double)NSIntegerMax) {
+        return NO;
+    }
+    if (outVal) *outVal = (NSInteger)d;
+    return YES;
+}
+
 static BOOL isValidVirtualBgMode(NSString *mode) {
     return [mode isEqualToString:@"none"] ||
            [mode isEqualToString:@"blur"] ||
@@ -140,15 +150,15 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
         NSDictionary *opts = (NSDictionary *)call.arguments;
         id rawMaxFaces = opts[@"maxFaces"];
         id rawDelay = opts[@"frameDelayFrames"];
-        if ((rawMaxFaces && !isStrictNumber(rawMaxFaces)) ||
-            (rawDelay && !isStrictNumber(rawDelay))) {
+        NSInteger maxFaces = 1;
+        NSInteger delayFrames = 0;
+        if ((rawMaxFaces && !parseStrictInteger(rawMaxFaces, &maxFaces)) ||
+            (rawDelay && !parseStrictInteger(rawDelay, &delayFrames))) {
             result([FlutterError errorWithCode:@"invalid_args"
-                                       message:@"maxFaces and frameDelayFrames must be numeric."
+                                       message:@"maxFaces and frameDelayFrames must be finite integers."
                                        details:nil]);
             return;
         }
-        NSInteger maxFaces = rawMaxFaces ? [rawMaxFaces integerValue] : 1;
-        NSInteger delayFrames = rawDelay ? [rawDelay integerValue] : 0;
         if (maxFaces < 1 || maxFaces > 2 || delayFrames < 0 || delayFrames > 4) {
             result([FlutterError errorWithCode:@"invalid_args"
                                        message:@"maxFaces must be 1..2 and frameDelayFrames must be 0..4."
@@ -215,13 +225,13 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
         }
         NSDictionary *args = (NSDictionary *)call.arguments;
         id rawSlot = args[@"slot"];
-        if (!isStrictNumber(rawSlot)) {
+        NSInteger slot = -1;
+        if (!parseStrictInteger(rawSlot, &slot)) {
             result([FlutterError errorWithCode:@"invalid_args"
-                                       message:@"slot must be an integer in [0, 3]."
+                                       message:@"slot must be a finite integer in [0, 3]."
                                        details:nil]);
             return;
         }
-        NSInteger slot = [rawSlot integerValue];
         if (slot < 0 || slot > 3) {
             result([FlutterError errorWithCode:@"invalid_args"
                                        message:@"slot must be in [0, 3]."

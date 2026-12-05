@@ -2307,9 +2307,11 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
             : 0.0f;
 
         ub.push(1.0f / static_cast<float>(in.width), 1.0f / static_cast<float>(in.height), aspect, framePresence);
-        ub.push(stylePacked, effSmooth, config.brightness, effTexture);
-        ub.push(config.radiance, effSharpness, config.saturation, activeFilterIntensity);
-        ub.push(config.whiten, config.rosy, effOilControl, effRelight);
+        ub.push(stylePacked, effSmooth, detail::clampf(config.brightness, -1.0f, 1.0f), effTexture);
+        ub.push(detail::clampf(config.radiance, 0.0f, 1.0f), effSharpness,
+                std::isfinite(config.saturation) ? detail::clampf(config.saturation, 0.0f, 2.0f) : 1.0f,
+                detail::clampf(activeFilterIntensity, 0.0f, 1.0f));
+        ub.push(detail::clampf(config.whiten, 0.0f, 1.0f), detail::clampf(config.rosy, 0.0f, 1.0f), effOilControl, effRelight);
         // v3.9.7 (tone-k2): Emit activeFaceState while tracked (presence >= 0.5), and lock immediately onto
         // un-dilated lastValidOval_ upon entering hold/decay so timeline clear at 500ms never snaps oval source!
         if (in.facePresence >= 0.5f && activeFaceState) {

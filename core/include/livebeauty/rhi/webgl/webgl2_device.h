@@ -156,13 +156,14 @@ private:
     uint32_t compileShader(uint32_t type, const char* src);
     uint32_t linkProgram(const char* vSrc, const char* fSrc);
     const ProgramCache& ensureProgram(ShaderId id);
-    void ensureQuadVbo();
+    bool ensureQuadVbo();
     void applyStateAndUniforms(const ProgramCache& pc, const RenderState& state,
                                const TextureBindings& textures, const UniformBlock& uniforms);
     void restoreSharedState();
 
     WebGl2DispatchTable gl_{};
     bool colorBufferFloatExt_ = false;
+    bool passValid_ = false;
     uint32_t nextId_ = 1;
     uint32_t quadVbo_ = 0;
     std::array<ProgramCache, static_cast<size_t>(ShaderId::kCount)> programs_{};

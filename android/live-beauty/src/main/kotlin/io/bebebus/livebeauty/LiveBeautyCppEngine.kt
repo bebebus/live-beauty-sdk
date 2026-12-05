@@ -244,13 +244,13 @@ internal class LiveBeautyCppEngine(
     ) {
         synchronized(extLock) {
             virtualBgTex = glTextureId
-            virtualBgAspect = aspect
+            virtualBgAspect = if (aspect.isFinite() && aspect >= 0f) aspect else 0f
             virtualBgMode = if (glTextureId == 0 && (mode == VirtualBackgroundMode.VIRTUAL_IMAGE || mode == VirtualBackgroundMode.VIRTUAL_BLUR)) {
                 VirtualBackgroundMode.NONE
             } else {
                 mode
             }
-            virtualBgStrength = strength.coerceIn(0f, 1f)
+            virtualBgStrength = if (strength.isFinite()) strength.coerceIn(0f, 1f) else 0f
             virtualBgDirty = true
         }
     }
@@ -287,11 +287,11 @@ internal class LiveBeautyCppEngine(
     ) {
         synchronized(extLock) {
             aiResidualTex = glTextureId
-            aiRoiLeft = roiLeft
-            aiRoiTop = roiTop
-            aiRoiWidth = roiWidth
-            aiRoiHeight = roiHeight
-            aiResidualStrength = strength.coerceIn(0f, 1f)
+            aiRoiLeft = if (roiLeft.isFinite()) roiLeft.coerceIn(0f, 1f) else 0f
+            aiRoiTop = if (roiTop.isFinite()) roiTop.coerceIn(0f, 1f) else 0f
+            aiRoiWidth = if (roiWidth.isFinite()) roiWidth.coerceIn(0f, 1f) else 1f
+            aiRoiHeight = if (roiHeight.isFinite()) roiHeight.coerceIn(0f, 1f) else 1f
+            aiResidualStrength = if (strength.isFinite()) strength.coerceIn(0f, 1f) else 0f
             aiResidualDirty = true
         }
     }
@@ -608,13 +608,15 @@ internal class LiveBeautyCppEngine(
     }
 
     override fun onGlReleased(contextAlive: Boolean) {
-        try { if (light.dark) onLowLight(false) } catch (_: Exception) {}
-        light.reset()
-        lightLuma = Float.NaN
+        var wasDark = false
 
-        // v3.9.14 (#1): Serialize full teardown under lifecycleLock, clearing handle first and
-        // closing/draining workers (especially auxWorker holding native handle) BEFORE nativeDestroy.
+        // v3.9.14 (#1) / v3.9.15 (#43): Serialize full teardown + light state reset under
+        // lifecycleLock, clearing handle first and closing/draining workers BEFORE nativeDestroy.
         synchronized(lifecycleLock) {
+            wasDark = light.dark
+            light.reset()
+            lightLuma = Float.NaN
+
             val h = handle
             handle = 0L
 
@@ -645,6 +647,9 @@ internal class LiveBeautyCppEngine(
                 try { NativeBeautyBridge.nativeReleaseGpu(h, contextAlive) } catch (_: Exception) {}
                 try { NativeBeautyBridge.nativeDestroy(h, contextAlive) } catch (_: Exception) {}
             }
+        }
+        if (wasDark) {
+            try { onLowLight(false) } catch (_: Exception) {}
         }
     }
 
@@ -1291,13 +1296,8 @@ internal class LiveBeautyCppEngine(
             "makeup/eye_makeup.png", "makeup/contour_highlight.png", "makeup/iris_atlas.png",
         )
         private val DECODER = Executors.newSingleThreadExecutor { r -> Thread(r, "lb-sdk-atlas").apply { isDaemon = true } }
-        @Volatile private var cachedPolicy: GpuDelegatePolicy? = null
-        private fun sharedGpuPolicy(context: Context): GpuDelegatePolicy = cachedPolicy ?: synchronized(this) {
-            cachedPolicy ?: GpuDelegatePolicy(
-                PrefsStore(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)),
-                Build.FINGERPRINT ?: "", Process.myPid(), Process.getStartUptimeMillis(),
-            ).also { cachedPolicy = it }
-        }
+        // v3.9.15 (#51): 复用进程级唯一 GpuDelegatePolicy，避免独立 SharedPreferences 状态漂移。
+        private fun sharedGpuPolicy(context: Context): GpuDelegatePolicy = FaceLandmarkTracker.policyFor(context)
 
         fun roiToCropRect(rect4: FloatArray): FaceRoiSelector.CropRect {
             if (rect4.size < 4) return FaceRoiSelector.CropRect.FULL

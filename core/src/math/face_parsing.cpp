@@ -533,7 +533,10 @@ bool NeuralSkinResidualAdapter::evaluateMicroKernel(
     uint8_t* outRgba64x64,
     float headRollRad) {
     if (!rgbaTopDown || !outRgba64x64 || srcWidth <= 0 || srcHeight <= 0) return false;
-    if (strength <= 0.01f || faceBounds.width < 0.04f || faceBounds.height < 0.04f) return false;
+    if (!std::isfinite(strength) || strength <= 0.01f ||
+        !std::isfinite(faceBounds.left) || !std::isfinite(faceBounds.top) ||
+        !std::isfinite(faceBounds.width) || !std::isfinite(faceBounds.height) ||
+        faceBounds.width < 0.04f || faceBounds.height < 0.04f) return false;
 
     const float roiL = detail::clampf(faceBounds.left, 0.0f, 0.96f);
     const float roiT = detail::clampf(faceBounds.top, 0.0f, 0.96f);
@@ -584,8 +587,9 @@ bool NeuralSkinResidualAdapter::evaluateMicroKernel(
     // 3. Pointwise 1x1 residual synthesis: lift tear-trough / nasolabial / acne-pit structural dips (coarse > mid)
     //    while 100% preserving micro-pore detail (lumaFine - lumaMid untouched!)
     const float str = detail::clampf(strength, 0.0f, 1.0f);
-    const float cosR = std::cos(-headRollRad);
-    const float sinR = std::sin(-headRollRad);
+    const float safeRoll = std::isfinite(headRollRad) ? headRollRad : 0.0f;
+    const float cosR = std::cos(-safeRoll);
+    const float sinR = std::sin(-safeRoll);
     for (int y = 0; y < kOutSize; ++y) {
         const float rawRelY = (static_cast<float>(y) + 0.5f) / kOutSize;
         for (int x = 0; x < kOutSize; ++x) {

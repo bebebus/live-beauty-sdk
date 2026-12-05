@@ -4668,6 +4668,145 @@ void testV3914AuditPipelineFixes() {
     }
 }
 
+void testV3915AuditPipelineFixes() {
+#ifdef LIVEBEAUTY_HAS_WEBGL_RHI
+    // 1. #1: WebGl2Device unknown RT pass must NOT draw to FBO 0, createRenderTarget rejects zero GL IDs,
+    //    and wrapExternalTexture deduplicates identical WebGL texture IDs.
+    {
+        static int sDrawCount = 0;
+        static uint32_t sNextTex = 10u;
+        static uint32_t sNextFbo = 0u;
+        sDrawCount = 0;
+        sNextTex = 10u;
+        sNextFbo = 0u;
+
+        webgl::WebGl2DispatchTable tbl{};
+        tbl.genTextures = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = ++sNextTex; };
+        tbl.deleteTextures = [](int, const uint32_t*) {};
+        tbl.bindTexture = [](uint32_t, uint32_t) {};
+        tbl.activeTexture = [](uint32_t) {};
+        tbl.texParameteri = [](uint32_t, uint32_t, int) {};
+        tbl.getIntegerv = [](uint32_t, int* out) { if (out) *out = 0; };
+        tbl.pixelStorei = [](uint32_t, int) {};
+        tbl.texImage2D = [](uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*) {};
+        tbl.texSubImage2D = [](uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*) {};
+        tbl.genFramebuffers = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = sNextFbo; };
+        tbl.deleteFramebuffers = [](int, const uint32_t*) {};
+        tbl.bindFramebuffer = [](uint32_t, uint32_t) {};
+        tbl.framebufferTexture2D = [](uint32_t, uint32_t, uint32_t, uint32_t, int) {};
+        tbl.checkFramebufferStatus = [](uint32_t) -> uint32_t { return 0x8CD5u; };
+        tbl.genBuffers = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = 1u; };
+        tbl.deleteBuffers = [](int, const uint32_t*) {};
+        tbl.bindBuffer = [](uint32_t, uint32_t) {};
+        tbl.bufferData = [](uint32_t, ptrdiff_t, const void*, uint32_t) {};
+        tbl.createShader = [](uint32_t) -> uint32_t { return 1u; };
+        tbl.deleteShader = [](uint32_t) {};
+        tbl.shaderSource = [](uint32_t, int, const char* const*, const int*) {};
+        tbl.compileShader = [](uint32_t) {};
+        tbl.getShaderiv = [](uint32_t, uint32_t, int* out) { if (out) *out = 1; };
+        tbl.createProgram = []() -> uint32_t { return 1u; };
+        tbl.deleteProgram = [](uint32_t) {};
+        tbl.attachShader = [](uint32_t, uint32_t) {};
+        tbl.linkProgram = [](uint32_t) {};
+        tbl.getProgramiv = [](uint32_t, uint32_t, int* out) { if (out) *out = 1; };
+        tbl.useProgram = [](uint32_t) {};
+        tbl.getAttribLocation = [](uint32_t, const char*) -> int { return 0; };
+        tbl.getUniformLocation = [](uint32_t, const char*) -> int { return 0; };
+        tbl.enableVertexAttribArray = [](uint32_t) {};
+        tbl.disableVertexAttribArray = [](uint32_t) {};
+        tbl.vertexAttribPointer = [](uint32_t, int, uint32_t, uint8_t, int, const void*) {};
+        tbl.uniform1i = [](int, int) {};
+        tbl.uniform4f = [](int, float, float, float, float) {};
+        tbl.viewport = [](int, int, int, int) {};
+        tbl.enable = [](uint32_t) {};
+        tbl.disable = [](uint32_t) {};
+        tbl.blendFuncSeparate = [](uint32_t, uint32_t, uint32_t, uint32_t) {};
+        tbl.frontFace = [](uint32_t) {};
+        tbl.cullFace = [](uint32_t) {};
+        tbl.colorMask = [](uint8_t, uint8_t, uint8_t, uint8_t) {};
+        tbl.clearColor = [](float, float, float, float) {};
+        tbl.clear = [](uint32_t) {};
+        tbl.drawArrays = [](uint32_t, int, int) { ++sDrawCount; };
+        tbl.drawElements = [](uint32_t, int, uint32_t, const void*) { ++sDrawCount; };
+        tbl.getError = []() -> uint32_t { return 0u; };
+        tbl.enableExtension = [](const char*) -> bool { return false; };
+
+        webgl::WebGl2Device dev(tbl);
+        // Zero FBO gen must return kInvalidRenderTarget
+        EXPECT_TRUE(dev.createRenderTarget(64, 64, TextureFormat::kRgba8) == kInvalidRenderTarget);
+        // Unknown RT must mark pass invalid and skip drawArrays
+        dev.beginPass(999999u, 64, 64, false);
+        dev.drawFullScreenQuad(ShaderId::kPassThrough, RenderState{}, TextureBindings{}, UniformBlock{});
+        dev.endPass();
+        EXPECT_TRUE(sDrawCount == 0);
+        // wrapExternalTexture deduplicates on identical webglTexId
+        const TextureId w1 = dev.wrapExternalTexture(77u);
+        const TextureId w2 = dev.wrapExternalTexture(77u);
+        EXPECT_TRUE(w1 != kInvalidTexture && w1 == w2);
+        dev.releaseAll(true);
+    }
+#endif
+
+    // 2. #16: RenderPipeline sanitizes NaN brightness/radiance/saturation/whiten/rosy/filterIntensity.
+    {
+        MockRhiDevice dev;
+        RenderPipeline pipe(dev);
+        const TextureId inTex = dev.createTexture2D(320, 568, TextureFormat::kRgba8, nullptr);
+        const float kNan = std::numeric_limits<float>::quiet_NaN();
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.smoothing = 0.5f;
+        cfg.whiten = kNan;
+        cfg.rosy = kNan;
+        cfg.brightness = kNan;
+        cfg.radiance = kNan;
+        cfg.saturation = kNan;
+        cfg.filterIntensity = kNan;
+        FrameInputs in{};
+        in.inputTexture = inTex;
+        in.width = 320;
+        in.height = 568;
+        in.nowMs = 1000;
+        in.tierCaps = DeviceTierPolicy::resolve(PerformanceTier::kUltra, PerformanceTier::kUltra, 0);
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        EXPECT_TRUE(!dev.calls.empty());
+        for (const auto& c : dev.calls) {
+            for (int i = 0; i < c.uniforms.count; ++i) {
+                EXPECT_TRUE(std::isfinite(c.uniforms.v[i].x));
+                EXPECT_TRUE(std::isfinite(c.uniforms.v[i].y));
+                EXPECT_TRUE(std::isfinite(c.uniforms.v[i].z));
+                EXPECT_TRUE(std::isfinite(c.uniforms.v[i].w));
+            }
+        }
+        pipe.releaseGpuResources();
+    }
+
+    // 3. #12 & #13: LiveBeautyEngine resetTracking invalidates aux epoch & triggerGesture handles backward clock jump / INT64_MAX.
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.smoothing = 0.5f;
+        engine.setConfig(cfg);
+        const TextureId inTex = dev.createTexture2D(320, 568, TextureFormat::kRgba8, nullptr);
+
+        // Trigger gesture near INT64_MAX must saturate without UB, and backward jump expires cleanly.
+        engine.triggerGesture(GestureType::kHeart, 0.5f, 0.5f, std::numeric_limits<int64_t>::max() - 10);
+        engine.processFrame(inTex, 320, 568, 1000, 1000);
+        engine.triggerGesture(GestureType::kHeart, 0.5f, 0.5f, 10000);
+        engine.processFrame(inTex, 320, 568, 10100, 10100);
+        engine.processFrame(inTex, 320, 568, 5000, 5000);  // backward jump > 1000ms
+        engine.resetTracking();
+        std::vector<uint8_t> rgba(16 * 16 * 4, 160);
+        engine.submitAuxRgbaSample(rgba.data(), 16, 16, 0.6f);
+        engine.resetTracking();
+        engine.processFrame(inTex, 320, 568, 5200, 5200);
+        engine.releaseGpuResources();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4700,6 +4839,7 @@ int main() {
     testV3912AuditPipelineFixes();
     testV3913AuditPipelineFixes();
     testV3914AuditPipelineFixes();
+    testV3915AuditPipelineFixes();
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty RHI & RenderPipeline tests passed!\n";
         return 0;

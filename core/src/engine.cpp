@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 
 namespace livebeauty {
 
@@ -77,6 +78,34 @@ void LiveBeautyEngine::setConfig(const BeautyConfig& config) {
     blemishActive_.store(config_.blemishRemove > 0.05f, std::memory_order_relaxed);
 }
 
+namespace {
+
+// v3.9.15 (#41): Overflow-safe timestamp helpers (guard kTimeInvalid / INT64_MIN signed-64 UB).
+inline uint64_t safeAbsDiffMs(int64_t a, int64_t b) {
+    if (a == kTimeInvalid || b == kTimeInvalid) return std::numeric_limits<uint64_t>::max();
+    return (a >= b)
+        ? (static_cast<uint64_t>(a) - static_cast<uint64_t>(b))
+        : (static_cast<uint64_t>(b) - static_cast<uint64_t>(a));
+}
+
+inline float safeSignedDiffMsFloat(int64_t a, int64_t b) {
+    if (a == kTimeInvalid || b == kTimeInvalid) return 1e9f;
+    return (a >= b)
+        ? static_cast<float>(static_cast<uint64_t>(a) - static_cast<uint64_t>(b))
+        : -static_cast<float>(static_cast<uint64_t>(b) - static_cast<uint64_t>(a));
+}
+
+inline int64_t safeMulNs(int64_t tsMs) {
+    if (tsMs == kTimeInvalid) return 0;
+    constexpr int64_t kMaxMs = std::numeric_limits<int64_t>::max() / 1000000LL;
+    constexpr int64_t kMinMs = std::numeric_limits<int64_t>::min() / 1000000LL;
+    if (tsMs > kMaxMs) return std::numeric_limits<int64_t>::max();
+    if (tsMs < kMinMs) return std::numeric_limits<int64_t>::min();
+    return tsMs * 1000000LL;
+}
+
+}  // namespace
+
 void LiveBeautyEngine::resetTracking() {
     faces_.reset();
     roiSelector_.reset();
@@ -90,6 +119,7 @@ void LiveBeautyEngine::resetTracking() {
     pendingKneeVis_ = 0.0f;
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
+        ++auxEpoch_;
         {
             std::lock_guard<std::mutex> mlock(mapperMutex_);
             occlusionSolver_.reset();
@@ -98,6 +128,7 @@ void LiveBeautyEngine::resetTracking() {
         expressionBus_.reset();
         particleSolver_.reset();
         activeGesture_ = math::GestureType::kNone;
+        activeGestureStartMs_ = kTimeInvalid;
         activeGestureUntilMs_ = kTimeInvalid;
         handShieldCoords_ = {-10.0f, -10.0f, -10.0f, -10.0f};
         hasLatestFaceBounds_ = false;
@@ -163,6 +194,7 @@ void LiveBeautyEngine::releaseGpuResources() {
         // v3.9.13 (#15): Clear staged residual flags on GPU resource release so EGL context
         // recreation does not leave both external and built-in CPU residuals permanently stuck.
         std::lock_guard<std::mutex> lock(auxMutex_);
+        ++auxEpoch_;
         stagedResidualActive_ = false;
         stagedResidualIsExternal_ = false;
         stagedResidualStrength_ = 0.0f;
@@ -364,8 +396,10 @@ bool LiveBeautyEngine::submitAuxRgbaSample(
     float rollRad = 0.0f;
     bool semanticAlive = false;
     bool externalResidualActive = false;
+    uint64_t reqEpoch = 0;
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
+        reqEpoch = auxEpoch_;
         hasBounds = hasLatestFaceBounds_;
         bounds = latestFaceBounds_;
         rollRad = latestFaceRollRad_;
@@ -420,6 +454,7 @@ bool LiveBeautyEngine::submitAuxRgbaSample(
 
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
+        if (reqEpoch != auxEpoch_) return false;
         if (computedOcc && !semanticOccActive_) {
             std::copy(localOcc.begin(), localOcc.end(), stagedOccMask_.begin());
             stagedOccSize_ = math::FaceOcclusionSolver::kMaskSize;
@@ -450,8 +485,10 @@ bool LiveBeautyEngine::submitFaceParsingClassMap(
     bool hasP = false, hasS = false;
     CropRect pBounds{}, sBounds{};
     int64_t prevSemMs = kTimeInvalid;
+    uint64_t reqEpoch = 0;
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
+        reqEpoch = auxEpoch_;
         hasP = hasLatestFaceBounds_;
         pBounds = latestFaceBounds_;
         hasS = hasLatestSecFaceBounds_;
@@ -463,7 +500,7 @@ bool LiveBeautyEngine::submitFaceParsingClassMap(
     std::array<uint8_t, math::FaceParsingMapper::kOutPixels> localHair{};
     {
         std::lock_guard<std::mutex> mlock(mapperMutex_);
-        if (prevSemMs != kTimeInvalid && std::llabs(sampleTsMs - prevSemMs) > 800) {
+        if (prevSemMs != kTimeInvalid && safeAbsDiffMs(sampleTsMs, prevSemMs) > 800ULL) {
             faceParsingMapper_.reset();
         }
         if (!faceParsingMapper_.mapClassIds(
@@ -478,6 +515,7 @@ bool LiveBeautyEngine::submitFaceParsingClassMap(
 
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
+        if (reqEpoch != auxEpoch_) return false;
         stagedOccMask_ = localOcc;
         stagedParseHair_ = localHair;
         semanticOccActive_ = true;
@@ -499,8 +537,10 @@ bool LiveBeautyEngine::submitFaceParsingLogits(
     bool hasP = false, hasS = false;
     CropRect pBounds{}, sBounds{};
     int64_t prevSemMs = kTimeInvalid;
+    uint64_t reqEpoch = 0;
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
+        reqEpoch = auxEpoch_;
         hasP = hasLatestFaceBounds_;
         pBounds = latestFaceBounds_;
         hasS = hasLatestSecFaceBounds_;
@@ -512,7 +552,7 @@ bool LiveBeautyEngine::submitFaceParsingLogits(
     std::array<uint8_t, math::FaceParsingMapper::kOutPixels> localHair{};
     {
         std::lock_guard<std::mutex> mlock(mapperMutex_);
-        if (prevSemMs != kTimeInvalid && std::llabs(sampleTsMs - prevSemMs) > 800) {
+        if (prevSemMs != kTimeInvalid && safeAbsDiffMs(sampleTsMs, prevSemMs) > 800ULL) {
             faceParsingMapper_.reset();
         }
         if (!faceParsingMapper_.mapLogitsNchw(
@@ -527,6 +567,7 @@ bool LiveBeautyEngine::submitFaceParsingLogits(
 
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
+        if (reqEpoch != auxEpoch_) return false;
         stagedOccMask_ = localOcc;
         stagedParseHair_ = localHair;
         semanticOccActive_ = true;
@@ -556,8 +597,10 @@ bool LiveBeautyEngine::submitMulticlass6LogitsRegion(
     bool hasP = false, hasS = false;
     CropRect pBounds{}, sBounds{};
     int64_t prevSemMs = kTimeInvalid;
+    uint64_t reqEpoch = 0;
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
+        reqEpoch = auxEpoch_;
         hasP = hasLatestFaceBounds_;
         pBounds = latestFaceBounds_;
         hasS = hasLatestSecFaceBounds_;
@@ -570,7 +613,7 @@ bool LiveBeautyEngine::submitMulticlass6LogitsRegion(
     std::array<uint8_t, math::FaceParsingMapper::kOutPixels> localPerson{};
     {
         std::lock_guard<std::mutex> mlock(mapperMutex_);
-        if (prevSemMs != kTimeInvalid && std::llabs(sampleTsMs - prevSemMs) > 800) {
+        if (prevSemMs != kTimeInvalid && safeAbsDiffMs(sampleTsMs, prevSemMs) > 800ULL) {
             faceParsingMapper_.reset();
         }
         if (!faceParsingMapper_.mapMulticlass6LogitsNhwcRegion(
@@ -587,6 +630,7 @@ bool LiveBeautyEngine::submitMulticlass6LogitsRegion(
 
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
+        if (reqEpoch != auxEpoch_) return false;
         stagedOccMask_ = localOcc;
         stagedParseHair_ = localHair;
         stagedParsePerson_ = localPerson;
@@ -619,8 +663,10 @@ bool LiveBeautyEngine::submitMulticlass6PlanarRegion(
     bool hasP = false, hasS = false;
     CropRect pBounds{}, sBounds{};
     int64_t prevSemMs = kTimeInvalid;
+    uint64_t reqEpoch = 0;
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
+        reqEpoch = auxEpoch_;
         hasP = hasLatestFaceBounds_;
         pBounds = latestFaceBounds_;
         hasS = hasLatestSecFaceBounds_;
@@ -633,7 +679,7 @@ bool LiveBeautyEngine::submitMulticlass6PlanarRegion(
     std::array<uint8_t, math::FaceParsingMapper::kOutPixels> localPerson{};
     {
         std::lock_guard<std::mutex> mlock(mapperMutex_);
-        if (prevSemMs != kTimeInvalid && std::llabs(sampleTsMs - prevSemMs) > 800) {
+        if (prevSemMs != kTimeInvalid && safeAbsDiffMs(sampleTsMs, prevSemMs) > 800ULL) {
             faceParsingMapper_.reset();
         }
         if (!faceParsingMapper_.mapMulticlass6PlanarProbabilitiesRegion(
@@ -650,6 +696,7 @@ bool LiveBeautyEngine::submitMulticlass6PlanarRegion(
 
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
+        if (reqEpoch != auxEpoch_) return false;
         stagedOccMask_ = localOcc;
         stagedParseHair_ = localHair;
         stagedParsePerson_ = localPerson;
@@ -671,10 +718,14 @@ bool LiveBeautyEngine::submitMulticlass6PlanarRegion(
 void LiveBeautyEngine::triggerGesture(
     math::GestureType gesture, float normX, float normY, int64_t nowMs) {
     std::lock_guard<std::mutex> lock(auxMutex_);
-    if (gesture == math::GestureType::kNone) return;
+    if (gesture == math::GestureType::kNone || nowMs == kTimeInvalid) return;
     particleSolver_.triggerBurst(gesture, normX, normY, nowMs);
     activeGesture_ = gesture;
-    activeGestureUntilMs_ = nowMs + 1200;
+    activeGestureStartMs_ = nowMs;
+    constexpr int64_t kGestureDurMs = 1200;
+    activeGestureUntilMs_ = (nowMs > std::numeric_limits<int64_t>::max() - kGestureDurMs)
+        ? std::numeric_limits<int64_t>::max()
+        : (nowMs + kGestureDurMs);
 }
 
 void LiveBeautyEngine::setHandShieldCoords(
@@ -920,11 +971,28 @@ rhi::TextureId LiveBeautyEngine::processFrame(
         faceBoundsAlive = hasLatestFaceBounds_;
         secFaceBoundsAlive = hasLatestSecFaceBounds_;
         handShield = handShieldCoords_;
-        if (activeGestureUntilMs_ != kTimeInvalid && nowMs <= activeGestureUntilMs_) {
-            activeGesture = activeGesture_;
+        if (activeGestureUntilMs_ != kTimeInvalid && nowMs != kTimeInvalid) {
+            if (activeGestureStartMs_ != kTimeInvalid && nowMs < activeGestureStartMs_) {
+                // v3.9.15 (#13): Clear stale/other-domain gesture on clock jump backwards.
+                if (safeAbsDiffMs(activeGestureStartMs_, nowMs) > 1000ULL) {
+                    activeGesture_ = math::GestureType::kNone;
+                    activeGestureStartMs_ = kTimeInvalid;
+                    activeGestureUntilMs_ = kTimeInvalid;
+                }
+            } else if (nowMs <= activeGestureUntilMs_) {
+                activeGesture = activeGesture_;
+            } else {
+                activeGesture_ = math::GestureType::kNone;
+                activeGestureStartMs_ = kTimeInvalid;
+                activeGestureUntilMs_ = kTimeInvalid;
+            }
         }
-        if (config_.enabled && !config_.compareOriginal && particleSolver_.hasActiveParticles(nowMs)) {
+        if (config_.enabled && !config_.compareOriginal && nowMs != kTimeInvalid &&
+            particleSolver_.hasActiveParticles(nowMs)) {
             particleQuads = particleSolver_.buildBatch(nowMs, aspect, particleVerts_.data());
+        } else if (nowMs != kTimeInvalid) {
+            // Reap expired or clock-jumped particles so they don't linger in the pool.
+            particleSolver_.buildBatch(nowMs, aspect, nullptr);
         }
         if (stagedOccDirty_) {
             stagedOccDirty_ = false;
@@ -1099,7 +1167,9 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     const bool hasSecMesh = (effectiveMaxFaces >= 2) && secondaryTl.meshAt(displayTsMs, secMeshView);
 
     // Stale body pose timeout (>250ms without fresh pose -> fade out body warp cleanly)
-    if (hasPendingBody_ && pendingBodyTs_ != kTimeInvalid && frameTimestampMs - pendingBodyTs_ > 250) {
+    if (hasPendingBody_ && pendingBodyTs_ != kTimeInvalid &&
+        (frameTimestampMs == kTimeInvalid ||
+         (frameTimestampMs > pendingBodyTs_ && safeAbsDiffMs(frameTimestampMs, pendingBodyTs_) > 250ULL))) {
         hasPendingBody_ = false;
     }
     const float* bodyState = bodySmoother_.update(
@@ -1230,7 +1300,7 @@ rhi::TextureId LiveBeautyEngine::processFrame(
                               config_.backgroundMode != BackgroundMode::kChromaKey;
     const float bgBlurFresh = (hasHairTex && bgBlurActive)
         ? math::HairMaskTuning::fresh(
-              static_cast<float>(effHairStamp - displayTsMs),
+              safeSignedDiffMsFloat(effHairStamp, displayTsMs),
               math::HairMaskTuning::kBgBlurFreshFullMs,
               static_cast<float>(math::HairMaskTuning::kBgBlurFreshMs))
         : 1.0f;
@@ -1262,7 +1332,7 @@ rhi::TextureId LiveBeautyEngine::processFrame(
           config_.backgroundMode == BackgroundMode::kVirtualBlur) ||
          config_.backgroundBlur > 1e-4f);
     if (autoParsePersonValid_ && autoParsePersonTsMs_ != kTimeInvalid &&
-        std::llabs(displayTsMs - autoParsePersonTsMs_) > 800) {
+        safeAbsDiffMs(displayTsMs, autoParsePersonTsMs_) > 800ULL) {
         autoParsePersonValid_ = false;
     }
     in.personMaskTex = (personMaskTex != rhi::kInvalidTexture)
@@ -1275,7 +1345,7 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
         if (semanticOccActive_ && lastSemanticSubmitMs_ != kTimeInvalid &&
-            std::llabs(displayTsMs - lastSemanticSubmitMs_) > 800) {
+            safeAbsDiffMs(displayTsMs, lastSemanticSubmitMs_) > 800ULL) {
             // Multiclass stopped arriving (>800ms): yield cleanly back to fallback occlusionSolver_
             // and clear secondary-face occlusion state (v3.9.5 segmentation-c2).
             semanticOccActive_ = false;
@@ -1292,7 +1362,7 @@ rhi::TextureId LiveBeautyEngine::processFrame(
         in.occlusionShown = 1.0f;
     } else if (wantLowerOccGate && autoOccValid_ && autoOccTex_ != rhi::kInvalidTexture) {
         const float occFresh = (autoOccTsMs_ != kTimeInvalid)
-            ? math::HairMaskTuning::fresh(static_cast<float>(autoOccTsMs_ - displayTsMs))
+            ? math::HairMaskTuning::fresh(safeSignedDiffMsFloat(autoOccTsMs_, displayTsMs))
             : 1.0f;
         // v3.9.12 (#12/#13): Decouple primary & secondary face occlusion gating so secondary face
         // retains hand/cup lower-face gating even when primary is missing or moving quickly.
@@ -1400,7 +1470,7 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     const int64_t cpuWorkNs = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
     const int64_t gpuWorkNs = device_.lastGpuFrameTimeNs();
     const int64_t workNs = std::max(cpuWorkNs, gpuWorkNs);
-    governor_.onFrame(frameTimestampMs * 1000000LL, workNs, processing, nowMs);
+    governor_.onFrame(safeMulNs(frameTimestampMs), workNs, processing, nowMs);
 
     const float frameMs = static_cast<float>(workNs) * 1e-6f;
     stats_.lastFrameMs = frameMs;

@@ -75,6 +75,34 @@ class LiveBeautySdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.Strea
         return created
     }
 
+    private fun parseStrictInt(value: Any?): Int? {
+        return when (value) {
+            is Byte -> value.toInt()
+            is Short -> value.toInt()
+            is Int -> value
+            is Long -> if (value in Int.MIN_VALUE..Int.MAX_VALUE) value.toInt() else null
+            is Float -> {
+                if (!value.isFinite() || kotlin.math.floor(value.toDouble()) != value.toDouble()) null
+                else if (value.toDouble() < Int.MIN_VALUE || value.toDouble() > Int.MAX_VALUE) null
+                else value.toInt()
+            }
+            is Double -> {
+                if (!value.isFinite() || kotlin.math.floor(value) != value) null
+                else if (value < Int.MIN_VALUE || value > Int.MAX_VALUE) null
+                else value.toInt()
+            }
+            else -> null
+        }
+    }
+
+    private fun parseStrictFloat(value: Any?): Float? {
+        val n = value as? Number ?: return null
+        val d = n.toDouble()
+        if (!d.isFinite()) return null
+        val f = d.toFloat()
+        return if (f.isFinite()) f else null
+    }
+
     override fun onMethodCall(call: MethodCall, result: Result) {
         try {
             when (call.method) {
@@ -92,42 +120,118 @@ class LiveBeautySdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.Strea
                 "setPipelineOptions" -> {
                     val map = call.arguments as? Map<*, *>
                         ?: return result.error("invalid_args", "Expected options map.", null)
-                    val maxFaces = (map["maxFaces"] as? Number)?.toInt() ?: 1
-                    val frameDelayFrames = (map["frameDelayFrames"] as? Number)?.toInt() ?: 0
+                    val rawMaxFaces = map["maxFaces"]
+                    val maxFaces = if (rawMaxFaces == null) 1 else (
+                        parseStrictInt(rawMaxFaces)
+                            ?: return result.error("invalid_args", "maxFaces must be an integer in 1..2.", null)
+                        )
+                    val rawDelay = map["frameDelayFrames"]
+                    val frameDelayFrames = if (rawDelay == null) 0 else (
+                        parseStrictInt(rawDelay)
+                            ?: return result.error("invalid_args", "frameDelayFrames must be an integer in 0..4.", null)
+                        )
+                    if (maxFaces !in 1..2 || frameDelayFrames !in 0..4) {
+                        return result.error("invalid_args", "maxFaces must be 1..2 and frameDelayFrames must be 0..4.", null)
+                    }
                     ensureProcessor().setPipelineOptions(maxFaces, frameDelayFrames)
                     result.success(null)
                 }
                 "setVirtualBackgroundTexture" -> {
                     val map = call.arguments as? Map<*, *>
                         ?: return result.error("invalid_args", "Expected virtual background map.", null)
-                    val glTex = (map["glTextureId"] as? Number)?.toInt() ?: 0
-                    val aspect = (map["aspect"] as? Number)?.toFloat() ?: 0f
-                    val modeStr = map["mode"] as? String ?: "none"
+                    val rawGlTex = map["glTextureId"]
+                    val glTex = if (rawGlTex == null) 0 else (
+                        parseStrictInt(rawGlTex)?.takeIf { it >= 0 }
+                            ?: return result.error("invalid_args", "glTextureId must be a non-negative integer.", null)
+                        )
+                    val rawAspect = map["aspect"]
+                    val aspect = if (rawAspect == null) 0f else (
+                        parseStrictFloat(rawAspect)?.takeIf { it >= 0f }
+                            ?: return result.error("invalid_args", "aspect must be a finite non-negative number.", null)
+                        )
+                    val rawMode = map["mode"]
+                    val modeStr = if (rawMode == null) "none" else (
+                        rawMode as? String
+                            ?: return result.error("invalid_args", "mode must be a string.", null)
+                        )
                     val mode = VirtualBackgroundMode.entries.firstOrNull { it.wireName == modeStr }
-                        ?: VirtualBackgroundMode.NONE
-                    val strength = (map["strength"] as? Number)?.toFloat() ?: 1f
+                        ?: return result.error("invalid_args", "Unsupported virtual background mode.", null)
+                    val rawStrength = map["strength"]
+                    val strength = if (rawStrength == null) 1f else (
+                        parseStrictFloat(rawStrength)?.takeIf { it in 0f..1f }
+                            ?: return result.error("invalid_args", "strength must be a finite number in [0.0, 1.0].", null)
+                        )
                     ensureProcessor().setVirtualBackgroundTexture(glTex, aspect, mode, strength)
                     result.success(null)
                 }
                 "setSticker" -> {
                     val map = call.arguments as? Map<*, *>
                         ?: return result.error("invalid_args", "Expected sticker payload.", null)
-                    val slot = (map["slot"] as? Number)?.toInt() ?: 0
-                    val stickerMap = map["sticker"] as? Map<*, *>
+                    val slot = parseStrictInt(map["slot"])?.takeIf { it in 0..3 }
+                        ?: return result.error("invalid_args", "slot must be an integer in [0, 3].", null)
+                    val rawSticker = map["sticker"]
+                    if (rawSticker != null && rawSticker !is Map<*, *>) {
+                        return result.error("invalid_args", "sticker must be a map or null.", null)
+                    }
+                    val stickerMap = rawSticker as? Map<*, *>
                     val sticker = stickerMap?.let { sm ->
-                        val anchorId = (sm["anchor"] as? Number)?.toInt() ?: 0
+                        val rawEnabled = sm["enabled"]
+                        val enabled = if (rawEnabled == null) true else (
+                            rawEnabled as? Boolean
+                                ?: return result.error("invalid_args", "sticker.enabled must be a boolean.", null)
+                            )
+                        val rawAnchor = sm["anchor"]
+                        val anchorId = if (rawAnchor == null) 0 else (
+                            parseStrictInt(rawAnchor)
+                                ?: return result.error("invalid_args", "sticker.anchor must be an integer.", null)
+                            )
                         val anchor = StickerAnchor.entries.firstOrNull { it.id == anchorId }
-                            ?: StickerAnchor.FOREHEAD_CROWN
+                            ?: return result.error("invalid_args", "Unsupported sticker anchor.", null)
+                        val rawTex = sm["glTextureId"]
+                        val glTexId = if (rawTex == null) 0 else (
+                            parseStrictInt(rawTex)?.takeIf { it >= 0 }
+                                ?: return result.error("invalid_args", "sticker.glTextureId must be a non-negative integer.", null)
+                            )
+                        val rawScale = sm["scale"]
+                        val scale = if (rawScale == null) 1f else (
+                            parseStrictFloat(rawScale)?.takeIf { it > 0f && it <= 10f }
+                                ?: return result.error("invalid_args", "sticker.scale must be finite in (0, 10].", null)
+                            )
+                        val rawOffX = sm["offsetX"]
+                        val offsetX = if (rawOffX == null) 0f else (
+                            parseStrictFloat(rawOffX)
+                                ?: return result.error("invalid_args", "sticker.offsetX must be finite.", null)
+                            )
+                        val rawOffY = sm["offsetY"]
+                        val offsetY = if (rawOffY == null) 0f else (
+                            parseStrictFloat(rawOffY)
+                                ?: return result.error("invalid_args", "sticker.offsetY must be finite.", null)
+                            )
+                        val rawRot = sm["rotationRad"]
+                        val rotationRad = if (rawRot == null) 0f else (
+                            parseStrictFloat(rawRot)
+                                ?: return result.error("invalid_args", "sticker.rotationRad must be finite.", null)
+                            )
+                        val rawOpacity = sm["opacity"]
+                        val opacity = if (rawOpacity == null) 1f else (
+                            parseStrictFloat(rawOpacity)?.takeIf { it in 0f..1f }
+                                ?: return result.error("invalid_args", "sticker.opacity must be finite in [0.0, 1.0].", null)
+                            )
+                        val rawTexAspect = sm["textureAspect"]
+                        val textureAspect = if (rawTexAspect == null) 1f else (
+                            parseStrictFloat(rawTexAspect)?.takeIf { it > 0f }
+                                ?: return result.error("invalid_args", "sticker.textureAspect must be finite and > 0.", null)
+                            )
                         LiveBeautySticker(
-                            enabled = sm["enabled"] as? Boolean ?: true,
+                            enabled = enabled,
                             anchor = anchor,
-                            glTextureId = (sm["glTextureId"] as? Number)?.toInt() ?: 0,
-                            scale = (sm["scale"] as? Number)?.toFloat() ?: 1f,
-                            offsetX = (sm["offsetX"] as? Number)?.toFloat() ?: 0f,
-                            offsetY = (sm["offsetY"] as? Number)?.toFloat() ?: 0f,
-                            rotationRad = (sm["rotationRad"] as? Number)?.toFloat() ?: 0f,
-                            opacity = (sm["opacity"] as? Number)?.toFloat() ?: 1f,
-                            textureAspect = (sm["textureAspect"] as? Number)?.toFloat() ?: 1f,
+                            glTextureId = glTexId,
+                            scale = scale,
+                            offsetX = offsetX,
+                            offsetY = offsetY,
+                            rotationRad = rotationRad,
+                            opacity = opacity,
+                            textureAspect = textureAspect,
                         )
                     }
                     ensureProcessor().setSticker(slot, sticker)

@@ -213,6 +213,7 @@ void WebGl2Device::releaseAll(bool contextAlive) {
     textures_.clear();
     buffers_.clear();
     quadVbo_ = 0;
+    passValid_ = false;
     for (auto& pc : programs_) {
         pc = ProgramCache{};
         pc.uniLoc.fill(-1);
@@ -222,7 +223,7 @@ void WebGl2Device::releaseAll(bool contextAlive) {
 TextureId WebGl2Device::wrapExternalTexture(uint32_t webglTexId) {
     if (webglTexId == 0) return kInvalidTexture;
     for (const auto& [id, rec] : textures_) {
-        if (rec.external && rec.glTex == webglTexId) return id;
+        if (rec.glTex == webglTexId) return id;
     }
     const TextureId id = nextId_++;
     textures_[id] = TexRecord{webglTexId, true};
@@ -296,6 +297,17 @@ RenderTargetId WebGl2Device::createRenderTarget(int width, int height, TextureFo
         while (gl_.getError && gl_.getError() != kGlNoError) {}
         uint32_t glTex = 0;
         gl_.genTextures(1, &glTex);
+        if (glTex == 0) {
+            restoreBindings();
+            return kInvalidRenderTarget;
+        }
+        uint32_t fbo = 0;
+        gl_.genFramebuffers(1, &fbo);
+        if (fbo == 0) {
+            if (gl_.deleteTextures) gl_.deleteTextures(1, &glTex);
+            restoreBindings();
+            return kInvalidRenderTarget;
+        }
         gl_.bindTexture(kGlTexture2D, glTex);
         gl_.texParameteri(kGlTexture2D, kGlTextureMinFilter, static_cast<int>(kGlLinear));
         gl_.texParameteri(kGlTexture2D, kGlTextureMagFilter, static_cast<int>(kGlLinear));
@@ -303,9 +315,6 @@ RenderTargetId WebGl2Device::createRenderTarget(int width, int height, TextureFo
         gl_.texParameteri(kGlTexture2D, kGlTextureWrapT, static_cast<int>(kGlClampToEdge));
         gl_.texImage2D(kGlTexture2D, 0, static_cast<int>(kGlRgba16f), width, height, 0,
                        kGlRgba, kGlHalfFloat, nullptr);
-
-        uint32_t fbo = 0;
-        gl_.genFramebuffers(1, &fbo);
         gl_.bindFramebuffer(kGlFramebuffer, fbo);
         gl_.framebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, kGlTexture2D, glTex, 0);
         bool ok = (!gl_.getError || gl_.getError() == kGlNoError) &&
@@ -340,10 +349,14 @@ RenderTargetId WebGl2Device::createRenderTarget(int width, int height, TextureFo
     }
     uint32_t fbo = 0;
     gl_.genFramebuffers(1, &fbo);
+    if (fbo == 0) {
+        restoreBindings();
+        destroyTexture(texId);
+        return kInvalidRenderTarget;
+    }
     gl_.bindFramebuffer(kGlFramebuffer, fbo);
     gl_.framebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, kGlTexture2D, unwrapWebGlTexture(texId), 0);
-    const bool complete = (fbo != 0) &&
-                          (!gl_.checkFramebufferStatus ||
+    const bool complete = (!gl_.checkFramebufferStatus ||
                            gl_.checkFramebufferStatus(kGlFramebuffer) == kGlFramebufferComplete);
     restoreBindings();
     if (!complete) {
@@ -487,8 +500,8 @@ void WebGl2Device::destroyBuffer(BufferId buf) {
     buffers_.erase(it);
 }
 
-void WebGl2Device::ensureQuadVbo() {
-    if (quadVbo_ != 0) return;
+bool WebGl2Device::ensureQuadVbo() {
+    if (quadVbo_ != 0) return true;
     static constexpr float kQuad[16] = {
         -1.0f, -1.0f, 0.0f, 0.0f,
          1.0f, -1.0f, 1.0f, 0.0f,
@@ -496,9 +509,11 @@ void WebGl2Device::ensureQuadVbo() {
          1.0f,  1.0f, 1.0f, 1.0f,
     };
     gl_.genBuffers(1, &quadVbo_);
+    if (quadVbo_ == 0) return false;
     gl_.bindBuffer(kGlArrayBuffer, quadVbo_);
     gl_.bufferData(kGlArrayBuffer, sizeof(kQuad), kQuad, kGlStaticDraw);
     gl_.bindBuffer(kGlArrayBuffer, 0);
+    return true;
 }
 
 const WebGl2Device::ProgramCache& WebGl2Device::ensureProgram(ShaderId id) {
@@ -537,7 +552,13 @@ const WebGl2Device::ProgramCache& WebGl2Device::ensureProgram(ShaderId id) {
 void WebGl2Device::beginPass(RenderTargetId rt, int viewportW, int viewportH, LoadOp loadOp, const Vec4& clearColor) {
     if (!isReady()) return;
     auto it = rts_.find(rt);
-    gl_.bindFramebuffer(kGlFramebuffer, (it != rts_.end()) ? it->second.fbo : 0);
+    if (it == rts_.end() || viewportW <= 0 || viewportH <= 0) {
+        // v3.9.15 (#1): Never fall back to host default FBO 0 when RT allocation failed.
+        passValid_ = false;
+        return;
+    }
+    passValid_ = true;
+    gl_.bindFramebuffer(kGlFramebuffer, it->second.fbo);
     gl_.viewport(0, 0, viewportW, viewportH);
     gl_.disable(kGlDepthTest);
     gl_.disable(kGlScissorTest);
@@ -599,11 +620,10 @@ void WebGl2Device::restoreSharedState() {
 void WebGl2Device::drawFullScreenQuad(
     ShaderId shader, const RenderState& state,
     const TextureBindings& textures, const UniformBlock& uniforms) {
-    if (!isReady()) return;
+    if (!isReady() || !passValid_) return;
     ScopedWebGlDefaultVao vaoGuard(gl_);
     const auto& pc = ensureProgram(shader);
-    if (!pc.program) return;
-    ensureQuadVbo();
+    if (!pc.program || !ensureQuadVbo()) return;
     applyStateAndUniforms(pc, state, textures, uniforms);
 
     gl_.bindBuffer(kGlArrayBuffer, quadVbo_);
@@ -629,7 +649,7 @@ void WebGl2Device::drawIndexed(
     BufferId vertexBuffer, BufferId indexBuffer,
     int indexOffset, int indexCount, VertexLayout layout,
     const TextureBindings& textures, const UniformBlock& uniforms) {
-    if (!isReady() || indexCount <= 0 || indexOffset < 0) return;
+    if (!isReady() || !passValid_ || indexCount <= 0 || indexOffset < 0) return;
     ScopedWebGlDefaultVao vaoGuard(gl_);
     const auto& pc = ensureProgram(shader);
     auto vbIt = buffers_.find(vertexBuffer);
@@ -687,7 +707,8 @@ void WebGl2Device::drawIndexed(
 }
 
 void WebGl2Device::endPass() {
-    if (!isReady()) return;
+    if (!isReady() || !passValid_) return;
+    passValid_ = false;
     gl_.bindFramebuffer(kGlFramebuffer, 0);
 }
 

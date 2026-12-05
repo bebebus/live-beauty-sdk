@@ -27,6 +27,8 @@ FOUNDATION_EXPORT const CGFloat FLTVideoEffectsGaussianWeights[9];
 @property(atomic) BOOL faceTrackingFailed;
 - (instancetype)initWithFailure:(void (^)(void))onFailure faceFailure:(void (^)(void))onFaceFailure;
 - (void)resetFaceTracking;
+- (void)setBackgrounded:(BOOL)backgrounded;
++ (BOOL)isSafeRemoteLutURL:(NSString *)raw;
 + (BOOL)validConfiguration:(NSDictionary *)values;
 /// 返回 +1 引用的输出帧：
 /// - 直通（未启用、对比原画、中性参数且无塑形几何）返回原 sample 本身。

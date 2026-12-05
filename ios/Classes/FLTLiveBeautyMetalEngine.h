@@ -160,6 +160,9 @@ NS_ASSUME_NONNULL_BEGIN
 /** v3.9.14 (#41): Explicitly propagate app background/foreground state when created off-main-thread. */
 - (void)setBackgrounded:(BOOL)backgrounded;
 
+/** v3.9.15 (#17): Synchronously drain in-flight Vision/ANE worker before closing capture pipeline. */
+- (void)waitUntilVisionIdle;
+
 /** Query live C++17 performance telemetry & resolved hardware tier. */
 - (NSDictionary<NSString *, NSNumber *> *)statsDictionary;
 

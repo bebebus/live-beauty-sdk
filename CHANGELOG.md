@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.9.15] - 2026-12-05
+
+### Fixed
+- **C++ Core, Math, RHI, Effect Bundle & JNI (`GlesDevice`, `WebGl2Device`, `MetalDevice`, `LiveBeautyEngine`, `ParticleSystem`, `HairMaskTuning`, `EffectBundleParser`, `Ar3dAccessory`, `StickerTransform`, `FaceAuxVision`, `FaceParsing`, `live_beauty_jni.cpp`)**:
+  - Guarded `glGenFramebuffers` returning `0` in `GlesDevice::createRenderTarget` and `WebGl2Device::createRenderTarget`, restoring `GL_FRAMEBUFFER_BINDING` and freeing the allocated texture without leaking an invalid RT handle (`#1`).
+  - Added reference counting (`refCount`) on wrapped external Metal textures in `MetalDevice::wrapMetalTexture` / `destroyTexture` so duplicate wraps never prematurely destroy an active slot's texture (`#10`).
+  - Added finite-input sanitization across `LiveBeautyEngine::setConfig`/`setAmbientRgb`/`submitNeuralResidualTensor`, `ParticleSystem::update`, `HairMaskTuning::faceKeep`/`alphaThreshold`, `Ar3dAccessory::buildGeometry`, `StickerTransform`, `FaceOcclusionSolver`, `FaceRoiResidualSolver`, `NeuralSkinResidualAdapter`, and `live_beauty_jni.cpp` (`#12`, `#13`, `#16`, `#40`, `#41`, `#42`).
+  - Staged `EffectBundleParser::parseJson` into a local `EffectBundleManifest` before committing to `out` (atomic failure), fixed `0e500` short-circuit, clamped double-domain `optFloat`, and rejected non-object `background`/`pipelineOptions` (`#14`).
+- **Standalone Android, iOS & Flutter Bridges**:
+  - Added strict `parseStrictInt`/`parseStrictFloat` validation in Flutter Android `LiveBeautySdkPlugin.kt` (`#15`) and finite/integer validation in Flutter iOS `LiveBeautySdkPlugin.m` (`#43`).
+  - Reset `light`/`lightLuma` inside `lifecycleLock` and dispatched `onLowLight(false)` outside lock on `LiveBeautyCppEngine.onGlReleased()` (`#43`), guarded `LiveBeautyCppEngine.kt` finite inputs (`#15`), and unified `GpuDelegatePolicy` via `FaceLandmarkTracker.policyFor(context)` (`#51`).
+  - Hardened `LutLoader.kt` and `VideoEffectsConfig.kt` with `inJustDecodeBounds` 512×512 pre-decode checks, SSRF public-address validation, and bounded manual redirect following (`#5`, `#29`).
+  - Registered iOS lifecycle observers in `FLTLiveBeautyMetalEngine` before Metal shader compile with off-main-thread state alignment (`#2`), drained Metal mutex on background (`#11`), exposed `waitUntilVisionIdle` (`#17`), added independent background gating & `isSafeRemoteLutURL:` to `FLTVideoEffects` (`#23`, `#24`), and added zero-dimension / stride guards to `FLTFaceLandmarkTracker.m` and `FLTVisionTracker.mm` (`#47`).
+
 ## [3.9.14] - 2026-12-05
 
 ### Fixed

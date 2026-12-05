@@ -1,5 +1,5 @@
 group = "io.bebebus.livebeauty.flutter"
-version = "3.9.14"
+version = "3.9.15"
 
 buildscript {
     ext.kotlin_version = "2.1.20"

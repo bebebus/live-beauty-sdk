@@ -3613,6 +3613,131 @@ void testV3910DeepAuditMathFixes() {
     }
 }
 
+void testV3915AuditMathFixes() {
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+
+    // 1. #14: EffectBundleParser parses 0e500 as 0, safely clamps 1e300 in double, rejects non-object sections
+    //    and leaves caller's EffectBundleManifest untouched on any parse error.
+    {
+        bundle::EffectBundleManifest m{};
+        std::string err;
+        EXPECT_TRUE(bundle::EffectBundleParser::parseJson(
+            R"JSON({"schemaVersion":2,"id":"zero_exp","beauty":{"smoothing":0e500,"whiten":1e300}})JSON",
+            m, &err));
+        EXPECT_TRUE(m.id == "zero_exp");
+        EXPECT_TRUE(m.hasBeautySection);
+        EXPECT_TRUE(std::fabs(m.beauty.smoothing) < 1e-6f);
+        EXPECT_TRUE(std::isfinite(m.beauty.whiten) && m.beauty.whiten <= 1.0f);
+
+        // Failing parse with non-object background must NOT dirty `m`.
+        EXPECT_TRUE(!bundle::EffectBundleParser::parseJson(
+            R"JSON({"schemaVersion":2,"id":"dirty_overwrite","background":123})JSON",
+            m, &err));
+        EXPECT_TRUE(m.id == "zero_exp");
+        EXPECT_TRUE(!bundle::EffectBundleParser::parseJson(
+            R"JSON({"schemaVersion":2,"id":"dirty_opts","pipelineOptions":[1,2]})JSON",
+            m, &err));
+        EXPECT_TRUE(m.id == "zero_exp");
+    }
+
+    // 2. #16: SpringPendulum, StickerTransform & Ar3dSolver reject/sanitize NaN/Inf inputs cleanly.
+    {
+        SpringPendulum sp;
+        sp.update(0.5f, 0.5f, 0.0f, 18.0f, 4.5f, 1000);
+        sp.update(kNan, 0.5f, kInf, kNan, kNan, 1033);
+        EXPECT_TRUE(std::isfinite(sp.swayAngleRad()) && std::isfinite(sp.swayOffsetX()) && std::isfinite(sp.swayOffsetY()));
+        EXPECT_TRUE(sp.swayAngleRad() == 0.0f && sp.swayOffsetX() == 0.0f && sp.swayOffsetY() == 0.0f);
+
+        constexpr float kAspect = 9.0f / 16.0f;
+        std::array<float, FaceMeshFrame::kCoordCount> lm{};
+        makeCanonicalFace(kAspect, 0.50f, 0.50f, 0.40f, 0.0f, 0.0f, 0.0f, lm);
+        float meta[FaceMeshFrame::kMetaSize]{};
+        EXPECT_TRUE(FaceMeshFrame::fillMeta(lm.data(), FaceMeshFrame::kCoordCount, kAspect, meta));
+        HeadPose3D pose = FaceRelightSolver::estimateHeadPose(lm.data(), kAspect, meta[4], meta[5], meta[6]);
+
+        StickerLayerConfig sc{};
+        sc.enabled = true;
+        sc.texture = 1u;
+        sc.scale = 1.0f;
+        sc.opacity = kNan;
+        sc.textureAspect = kNan;
+        sc.offsetX = kNan;
+        float quad[StickerTransform::kQuadFloats]{};
+        EXPECT_TRUE(!StickerTransform::buildQuadVertices(sc, lm.data(), meta, kAspect, quad));
+
+        sc.opacity = 1.0f;
+        sc.textureAspect = 1.0f;
+        sc.offsetX = kNan;
+        sc.offsetY = kInf;
+        sc.rotationRad = kNan;
+        EXPECT_TRUE(StickerTransform::buildQuadVertices(sc, lm.data(), meta, kAspect, quad));
+        for (float v : quad) EXPECT_TRUE(std::isfinite(v));
+
+        Ar3dAccessoryConfig ac{};
+        ac.enabled = true;
+        ac.texture = 1u;
+        ac.scale = 1.0f;
+        ac.opacity = kNan;
+        float arQuad[Ar3dSolver::kQuadFloats]{};
+        float ax = 0.0f, ay = 0.0f;
+        EXPECT_TRUE(!Ar3dSolver::buildAccessoryQuad(ac, lm.data(), pose, kAspect, nullptr, arQuad, ax, ay));
+
+        ac.opacity = 1.0f;
+        ac.yawOffsetRad = kNan;
+        ac.pitchOffsetRad = kInf;
+        ac.rollOffsetRad = kNan;
+        ac.offsetX = kNan;
+        EXPECT_TRUE(Ar3dSolver::buildAccessoryQuad(ac, lm.data(), pose, kAspect, &sp, arQuad, ax, ay));
+        for (float v : arQuad) EXPECT_TRUE(std::isfinite(v));
+    }
+
+    // 3. #40: FaceOcclusionSolver, FaceRoiResidualSolver & NeuralSkinResidualAdapter handle NaN landmarks / headRollRad.
+    {
+        constexpr float kAspect = 9.0f / 16.0f;
+        std::array<float, FaceMeshFrame::kCoordCount> mp{};
+        makeCanonicalFace(kAspect, 0.50f, 0.50f, 0.40f, 0.0f, 0.0f, 0.0f, mp);
+        mp[10 * 2] = kNan;
+        CropRect bounds{};
+        float rollRad = 123.0f;
+        EXPECT_TRUE(FaceOcclusionSolver::boundsFromLandmarks(mp.data(), 478, bounds, &rollRad, kAspect));
+        EXPECT_TRUE(std::isfinite(rollRad) && rollRad == 0.0f);
+
+        std::vector<uint8_t> rgba(64 * 64 * 4, 180);
+        std::vector<uint8_t> occ(FaceOcclusionSolver::kMaskPixels, 0);
+        FaceOcclusionSolver occSolver;
+        occSolver.compute(rgba.data(), 64, 64, &bounds, occ.data(), kNan);
+        EXPECT_TRUE(std::isfinite(occSolver.lowerFaceOcclusion()));
+
+        std::vector<uint8_t> resOut(64 * 64 * 4, 0);
+        FaceRoiResidualSolver roiSolver;
+        EXPECT_TRUE(roiSolver.compute(rgba.data(), 64, 64, bounds, 0.8f, resOut.data(), kInf));
+        EXPECT_TRUE(!roiSolver.compute(rgba.data(), 64, 64, bounds, kNan, resOut.data(), 0.0f));
+
+        NeuralSkinResidualAdapter microAdapter;
+        EXPECT_TRUE(microAdapter.evaluateMicroKernel(rgba.data(), 64, 64, bounds, 0.8f, resOut.data(), kNan));
+        EXPECT_TRUE(!microAdapter.evaluateMicroKernel(rgba.data(), 64, 64, bounds, kNan, resOut.data(), 0.0f));
+    }
+
+    // 4. #41: HairMaskTuning::faceKeep handles kTimeInvalid without signed overflow.
+    {
+        EXPECT_TRUE(HairMaskTuning::faceKeep(1.0f, kTimeInvalid, kTimeInvalid, kTimeInvalid, 33) == 0.0f);
+        EXPECT_TRUE(HairMaskTuning::faceKeep(1.0f, kTimeInvalid, kTimeInvalid, 5000, 33) == 0.0f);
+        EXPECT_TRUE(HairMaskTuning::faceKeep(0.0f, 1000, kTimeInvalid, 1000, 33) > 0.0f);
+        EXPECT_TRUE(HairMaskTuning::faceKeep(1.0f, std::numeric_limits<int64_t>::max(), kTimeInvalid, kTimeInvalid, 33) == 0.0f);
+    }
+
+    // 5. #13: ParticleBurstSolver expires cleanly on backward clock jumps (>1000ms).
+    {
+        ParticleBurstSolver ps;
+        ps.triggerBurst(GestureType::kHeart, 0.5f, 0.5f, 10000);
+        EXPECT_TRUE(ps.hasActiveParticles(10100));
+        // Backward clock jump of 5000ms must reap burst instead of freezing it alive.
+        EXPECT_TRUE(!ps.hasActiveParticles(5000));
+        EXPECT_TRUE(ps.buildBatch(5000, 9.0f / 16.0f, nullptr) == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3650,6 +3775,7 @@ int main() {
     testV398Wave3AlgorithmFixesMath();
     testV399CodeReviewMathFixes();
     testV3910DeepAuditMathFixes();
+    testV3915AuditMathFixes();
 
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty C++17 math core tests passed!\n";

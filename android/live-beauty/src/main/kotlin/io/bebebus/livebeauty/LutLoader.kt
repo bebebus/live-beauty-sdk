@@ -6,9 +6,14 @@ import android.graphics.BitmapFactory
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import java.util.LinkedHashMap
+import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -65,6 +70,9 @@ internal class LutLoader(
         if (!VideoEffectsConfig.ASSET_LUT_PATTERN.matches(url)) return null
         val path = url.removePrefix(ASSET_PREFIX)
         val bytes = assetBytesCache[path] ?: readAssetBytes(path)?.also { assetBytesCache[path] = it } ?: return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth != LutPass.SIZE || bounds.outHeight != LutPass.SIZE) return null
         val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions())
         return validate(bitmap)
     }
@@ -87,36 +95,67 @@ internal class LutLoader(
     }
 
     private fun cached(url: String): File? {
+        if (!isSafeRemoteUrl(url)) return null
         val dir = File(cacheDir ?: return null, "luts").apply { mkdirs() }
         val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray()).joinToString("") { "%02x".format(it) }
         val file = File(dir, "$digest.png")
-        if (file.isFile && file.length() > 0) return file
-        val connection = URL(url).openConnection() as HttpURLConnection
-        try {
-            connection.connectTimeout = TIMEOUT_MS; connection.readTimeout = TIMEOUT_MS
-            // 允许 CDN 跳转（HttpURLConnection 不跟随换协议的跳转），结束后再确认最终仍是 https。
-            connection.instanceFollowRedirects = true
-            if (connection.responseCode != HttpURLConnection.HTTP_OK || connection.url.protocol != "https") return null
-            if (connection.contentLengthLong > MAX_BYTES) return null
-            val temp = File(dir, "$digest.part")
-            connection.inputStream.use { input ->
-                temp.outputStream().use { output ->
-                    val buffer = ByteArray(16 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        total += read
-                        if (total > MAX_BYTES) { output.close(); temp.delete(); return null }
-                        output.write(buffer, 0, read)
+        if (file.isFile && file.length() in 1..MAX_BYTES) return file
+        // v3.9.15 (#5): 禁用自动跟随重定向，逐跳校验 HTTPS、域名与 DNS 解析公网地址，防御 SSRF。
+        var currentUrl = url
+        for (hop in 0..MAX_REDIRECTS) {
+            if (!isSafeRemoteUrl(currentUrl) || !resolvesOnlyPublicAddresses(currentUrl)) return null
+            val connection = URL(currentUrl).openConnection() as HttpURLConnection
+            try {
+                connection.connectTimeout = TIMEOUT_MS
+                connection.readTimeout = TIMEOUT_MS
+                connection.instanceFollowRedirects = false
+                val code = connection.responseCode
+                if (code in 301..303 || code == 307 || code == 308) {
+                    if (hop == MAX_REDIRECTS) return null
+                    val location = connection.getHeaderField("Location") ?: return null
+                    currentUrl = try {
+                        URI(currentUrl).resolve(location).toString()
+                    } catch (_: Exception) {
+                        return null
+                    }
+                    continue
+                }
+                if (code != HttpURLConnection.HTTP_OK || connection.url.protocol != "https") return null
+                if (connection.contentLengthLong > MAX_BYTES) return null
+                val temp = File(dir, "$digest.part")
+                connection.inputStream.use { input ->
+                    temp.outputStream().use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            if (total > MAX_BYTES) { output.close(); temp.delete(); return null }
+                            output.write(buffer, 0, read)
+                        }
                     }
                 }
+                return if (temp.renameTo(file)) file else { temp.delete(); null }
+            } finally {
+                connection.disconnect()
             }
-            return if (temp.renameTo(file)) file else { temp.delete(); null }
-        } finally { connection.disconnect() }
+        }
+        return null
     }
 
     private fun decodeFile(file: File): Bitmap? {
+        if (file.length() <= 0L || file.length() > MAX_BYTES) {
+            file.delete()
+            return null
+        }
+        // v3.9.15 (#5): 解码前先通过 inJustDecodeBounds 核验严格 512×512 尺寸，防图像炸弹 OOM。
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, bounds)
+        if (bounds.outWidth != LutPass.SIZE || bounds.outHeight != LutPass.SIZE) {
+            file.delete()
+            return null
+        }
         val valid = validate(BitmapFactory.decodeFile(file.path, decodeOptions()))
         if (valid == null) file.delete() // 坏文件不留在缓存里
         return valid
@@ -149,5 +188,74 @@ internal class LutLoader(
         const val ASSET_CACHE_LIMIT = 4
         const val MAX_BYTES = 2L * 1024 * 1024
         const val TIMEOUT_MS = 10_000
+        const val MAX_REDIRECTS = 3
+
+        fun isSafeRemoteUrl(raw: String): Boolean {
+            if (raw.isEmpty() || raw.length > 2048 || raw.any { it.isWhitespace() || it.isISOControl() }) {
+                return false
+            }
+            val uri = try { URI(raw) } catch (_: Exception) { return false }
+            if (!"https".equals(uri.scheme, ignoreCase = true)) return false
+            if (!uri.rawUserInfo.isNullOrEmpty()) return false
+            val host = uri.host?.trim()?.trimEnd('.')?.lowercase(Locale.ROOT) ?: return false
+            if (host.isEmpty()) return false
+            if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+                return false
+            }
+            val stripped = host.removePrefix("[").removeSuffix("]")
+            if (isIpLiteral(stripped)) {
+                return try {
+                    isPublicAddress(InetAddress.getByName(stripped))
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            return true
+        }
+
+        private fun resolvesOnlyPublicAddresses(raw: String): Boolean {
+            val host = try { URI(raw).host } catch (_: Exception) { null } ?: return false
+            val addrs = try { InetAddress.getAllByName(host) } catch (_: Exception) { return false }
+            return addrs.isNotEmpty() && addrs.all { isPublicAddress(it) }
+        }
+
+        private fun isIpLiteral(host: String): Boolean {
+            if (host.contains(':')) return true
+            val parts = host.split('.')
+            if (parts.size != 4) return false
+            return parts.all { p -> p.isNotEmpty() && p.length <= 3 && p.all { it.isDigit() } && (p.toIntOrNull() ?: -1) in 0..255 }
+        }
+
+        internal fun isPublicAddress(addr: InetAddress): Boolean {
+            if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress ||
+                addr.isSiteLocalAddress || addr.isMulticastAddress) {
+                return false
+            }
+            when (addr) {
+                is Inet4Address -> {
+                    val b = addr.address
+                    val b0 = b[0].toInt() and 0xFF
+                    val b1 = b[1].toInt() and 0xFF
+                    if (b0 == 0 || b0 == 10 || b0 == 127) return false
+                    if (b0 == 100 && b1 in 64..127) return false // CGNAT 100.64.0.0/10
+                    if (b0 == 169 && b1 == 254) return false     // Link-local
+                    if (b0 == 172 && b1 in 16..31) return false  // Private
+                    if (b0 == 192 && b1 == 168) return false     // Private
+                    if (b0 >= 224) return false                  // Multicast / reserved
+                }
+                is Inet6Address -> {
+                    val b = addr.address
+                    val b0 = b[0].toInt() and 0xFF
+                    if ((b0 and 0xFE) == 0xFC) return false // ULA fc00::/7
+                    // IPv4-mapped IPv6 ::ffff:0:0/96
+                    val isV4Mapped = (0 until 10).all { b[it].toInt() == 0 } &&
+                        (b[10].toInt() and 0xFF) == 0xFF && (b[11].toInt() and 0xFF) == 0xFF
+                    if (isV4Mapped) {
+                        return isPublicAddress(InetAddress.getByAddress(b.copyOfRange(12, 16)))
+                    }
+                }
+            }
+            return true
+        }
     }
 }

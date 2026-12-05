@@ -159,9 +159,17 @@ bool FaceOcclusionSolver::boundsFromLandmarks(
     if (outRollRad) {
         // Vertical face axis from forehead(10) to chin(152) in aspect-corrected top-down coords: upright is dx=0, dy>0
         const float effAspect = (aspect > 0.05f && std::isfinite(aspect)) ? aspect : 1.0f;
-        const float dx = mpXy[152 * 2] - mpXy[10 * 2];
-        const float dy = (mpXy[152 * 2 + 1] - mpXy[10 * 2 + 1]) / effAspect;
-        *outRollRad = (std::hypot(dx, dy) > 1e-4f) ? std::atan2(-dx, dy) : 0.0f;
+        const float fx = mpXy[10 * 2];
+        const float fy = mpXy[10 * 2 + 1];
+        const float cx = mpXy[152 * 2];
+        const float cy = mpXy[152 * 2 + 1];
+        if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(cx) || !std::isfinite(cy)) {
+            *outRollRad = 0.0f;
+        } else {
+            const float dx = cx - fx;
+            const float dy = (cy - fy) / effAspect;
+            *outRollRad = (std::hypot(dx, dy) > 1e-4f) ? std::atan2(-dx, dy) : 0.0f;
+        }
     }
     return true;
 }
@@ -205,6 +213,8 @@ void FaceOcclusionSolver::compute(
     float headRollRad) {
     if (!outMaskR8) return;
     if (!rgbaTopDown || srcWidth <= 0 || srcHeight <= 0 || !faceBounds ||
+        !std::isfinite(faceBounds->left) || !std::isfinite(faceBounds->top) ||
+        !std::isfinite(faceBounds->width) || !std::isfinite(faceBounds->height) ||
         faceBounds->width < 0.04f || faceBounds->height < 0.04f) {
         fillNeutral(outMaskR8);
         return;
@@ -221,8 +231,11 @@ void FaceOcclusionSolver::compute(
         return;
     }
 
-    const float cosR = std::cos(-headRollRad);
-    const float sinR = std::sin(-headRollRad);
+    const float safeRoll = std::isfinite(headRollRad) ? headRollRad : 0.0f;
+    const float cosR = std::cos(-safeRoll);
+    const float sinR = std::sin(-safeRoll);
+    const float cosPosR = cosR;
+    const float sinPosR = -sinR;
 
     // 1. Sample adaptive skin YCbCr baseline from forehead & cheeks (roll-compensated)
     float sumCb = 0.0f, sumCr = 0.0f;
@@ -230,8 +243,8 @@ void FaceOcclusionSolver::compute(
     for (int i = 0; i < 16; i += 2) {
         const float dx = kSkinProbeUvs[i] - 0.5f;
         const float dy = kSkinProbeUvs[i + 1] - 0.5f;
-        const float rx = 0.5f + (dx * std::cos(headRollRad) - dy * std::sin(headRollRad));
-        const float ry = 0.5f + (dx * std::sin(headRollRad) + dy * std::cos(headRollRad));
+        const float rx = 0.5f + (dx * cosPosR - dy * sinPosR);
+        const float ry = 0.5f + (dx * sinPosR + dy * cosPosR);
         const float u = detail::clampf(fL + fW * rx, 0.0f, 0.999f);
         const float v = detail::clampf(fT + fH * ry, 0.0f, 0.999f);
         const int sx = std::clamp(static_cast<int>(u * srcWidth), 0, srcWidth - 1);
@@ -442,14 +455,18 @@ bool FaceRoiResidualSolver::compute(
     uint8_t* outRgba64x64,
     float headRollRad) {
     if (!rgbaTopDown || !outRgba64x64 || srcWidth <= 0 || srcHeight <= 0) return false;
-    if (retouchStrength <= 0.01f || faceBounds.width < 0.04f || faceBounds.height < 0.04f) return false;
+    if (!std::isfinite(retouchStrength) || retouchStrength <= 0.01f ||
+        !std::isfinite(faceBounds.left) || !std::isfinite(faceBounds.top) ||
+        !std::isfinite(faceBounds.width) || !std::isfinite(faceBounds.height) ||
+        faceBounds.width < 0.04f || faceBounds.height < 0.04f) return false;
 
     const float roiL = detail::clampf(faceBounds.left, 0.0f, 0.96f);
     const float roiT = detail::clampf(faceBounds.top, 0.0f, 0.96f);
     const float roiW = detail::clampf(faceBounds.width, 0.04f, 1.0f - roiL);
     const float roiH = detail::clampf(faceBounds.height, 0.04f, 1.0f - roiT);
-    const float cosR = std::cos(-headRollRad);
-    const float sinR = std::sin(-headRollRad);
+    const float safeRoll = std::isfinite(headRollRad) ? headRollRad : 0.0f;
+    const float cosR = std::cos(-safeRoll);
+    const float sinR = std::sin(-safeRoll);
 
     // 1. Bilinear sample face ROI into 64x64 planar RGB [0..1]
     for (int y = 0; y < kRoiSize; ++y) {

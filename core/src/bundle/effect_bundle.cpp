@@ -209,8 +209,8 @@ private:
                 ++i;
             }
         }
-        double val = mantissa * std::pow(10.0, static_cast<double>(expSign * expVal));
-        if (neg) val = -val;
+        double val = (mantissa == 0.0) ? 0.0 : (mantissa * std::pow(10.0, static_cast<double>(expSign * expVal)));
+        if (neg && val != 0.0) val = -val;
         if (!std::isfinite(val)) {
             err = "number out of finite range";
             return false;
@@ -330,8 +330,12 @@ private:
 
 float optFloat(const JsonValue& obj, const char* key, float fallback, float lo, float hi) {
     const auto* v = obj.find(key);
-    if (!v || v->kind != JsonValue::Kind::kNumber) return fallback;
-    return detail::clampf(static_cast<float>(v->numVal), lo, hi);
+    if (!v || v->kind != JsonValue::Kind::kNumber || !std::isfinite(v->numVal)) return fallback;
+    // v3.9.15 (#14): Clamp in double domain before narrowing to float to avoid float-cast-overflow UB.
+    const double dLo = static_cast<double>(lo);
+    const double dHi = static_cast<double>(hi);
+    const double clamped = std::max(dLo, std::min(dHi, v->numVal));
+    return detail::clampf(static_cast<float>(clamped), lo, hi);
 }
 
 bool optBool(const JsonValue& obj, const char* key, bool fallback) {
@@ -477,7 +481,6 @@ int parseStrictSchemaVersionString(const std::string& s) {
 
 bool EffectBundleParser::parseJson(
     const std::string& jsonText, EffectBundleManifest& out, std::string* outError) {
-    out = EffectBundleManifest{};
     if (jsonText.size() > MiniJsonReader::kMaxBundleJsonBytes) {
         if (outError) *outError = ".lbfx JSON exceeds maximum allowed size";
         return false;
@@ -490,35 +493,38 @@ bool EffectBundleParser::parseJson(
         return false;
     }
 
+    // v3.9.15 (#14): Parse into a staging manifest and commit to `out` only on full validation success.
+    EffectBundleManifest parsed{};
+
     if (const auto* sv = root.find("schemaVersion")) {
         if (sv->kind == JsonValue::Kind::kNumber) {
             if (!std::isfinite(sv->numVal) || sv->numVal < 1.0 || sv->numVal > 2.0 ||
                 std::floor(sv->numVal) != sv->numVal) {
-                out.schemaVersion = 0;
+                parsed.schemaVersion = 0;
             } else {
-                out.schemaVersion = static_cast<int>(sv->numVal);
+                parsed.schemaVersion = static_cast<int>(sv->numVal);
             }
         } else if (sv->kind == JsonValue::Kind::kString) {
-            out.schemaVersion = parseStrictSchemaVersionString(sv->strVal);
+            parsed.schemaVersion = parseStrictSchemaVersionString(sv->strVal);
         } else {
-            out.schemaVersion = 0;
+            parsed.schemaVersion = 0;
         }
     }
-    if (out.schemaVersion < 1 || out.schemaVersion > 2) {
+    if (parsed.schemaVersion < 1 || parsed.schemaVersion > 2) {
         if (outError) *outError = "unsupported .lbfx schemaVersion";
         return false;
     }
 
-    out.id = optStr(root, "id");
-    out.name = optStr(root, "name");
-    out.author = optStr(root, "author");
+    parsed.id = optStr(root, "id");
+    parsed.name = optStr(root, "name");
+    parsed.author = optStr(root, "author");
 
     if (const auto* b = root.find("beauty")) {
         if (b->kind != JsonValue::Kind::kObject) {
             if (outError) *outError = "'beauty' must be an object";
             return false;
         }
-        out.hasBeautySection = true;
+        parsed.hasBeautySection = true;
         BeautyConfig c = baseFromPresetName(optStr(*b, "preset"));
         c.enabled = optBool(*b, "enabled", c.enabled);
         c.skinOnly = optBool(*b, "skinOnly", c.skinOnly);
@@ -599,7 +605,7 @@ bool EffectBundleParser::parseJson(
         if (b->find("backgroundBlur") || b->find("backgroundMode") || b->find("virtualBgStrength") ||
             b->find("chromaKeyColor") || b->find("chromaKeySimilarity") ||
             b->find("chromaKeySmoothness") || b->find("chromaKeyDespill")) {
-            out.overridesBackground = true;
+            parsed.overridesBackground = true;
             c.backgroundBlur = optFloat(*b, "backgroundBlur", c.backgroundBlur, 0.0f, 1.0f);
             if (b->find("backgroundMode")) c.backgroundMode = parseBackgroundMode(optStr(*b, "backgroundMode"));
             c.virtualBgStrength = optFloat(*b, "virtualBgStrength", c.virtualBgStrength, 0.0f, 1.0f);
@@ -610,7 +616,7 @@ bool EffectBundleParser::parseJson(
         }
         if (b->find("performanceTier") || b->find("preferHalfFloat") ||
             b->find("maxFaces") || b->find("frameDelayFrames")) {
-            out.overridesPipelineOptions = true;
+            parsed.overridesPipelineOptions = true;
             if (b->find("performanceTier")) c.performanceTier = parsePerformanceTier(optStr(*b, "performanceTier"));
             c.preferHalfFloat = optBool(*b, "preferHalfFloat", c.preferHalfFloat);
             c.maxFaces = static_cast<int>(optFloat(*b, "maxFaces", static_cast<float>(c.maxFaces), 1.0f, 2.0f));
@@ -626,31 +632,35 @@ bool EffectBundleParser::parseJson(
             c.lutUrl = rawLut;
         }
         c.lutIntensity = optFloat(*b, "lutIntensity", c.lutIntensity, 0.0f, 1.0f);
-        out.beauty = c;
+        parsed.beauty = c;
     }
 
     if (const auto* bg = root.find("background")) {
-        if (bg->kind == JsonValue::Kind::kObject) {
-            out.overridesBackground = true;
-            out.beauty.backgroundBlur = optFloat(*bg, "blur", optFloat(*bg, "backgroundBlur", out.beauty.backgroundBlur, 0.0f, 1.0f), 0.0f, 1.0f);
-            if (bg->find("mode")) out.beauty.backgroundMode = parseBackgroundMode(optStr(*bg, "mode"));
-            else if (bg->find("backgroundMode")) out.beauty.backgroundMode = parseBackgroundMode(optStr(*bg, "backgroundMode"));
-            out.beauty.virtualBgStrength = optFloat(*bg, "strength", optFloat(*bg, "virtualBgStrength", out.beauty.virtualBgStrength, 0.0f, 1.0f), 0.0f, 1.0f);
-            if (bg->find("keyColor")) out.beauty.chromaKeyColor = parseChromaKeyColor(optStr(*bg, "keyColor"));
-            else if (bg->find("chromaKeyColor")) out.beauty.chromaKeyColor = parseChromaKeyColor(optStr(*bg, "chromaKeyColor"));
-            out.beauty.chromaKeySimilarity = optFloat(*bg, "similarity", optFloat(*bg, "chromaKeySimilarity", out.beauty.chromaKeySimilarity, 0.05f, 0.95f), 0.05f, 0.95f);
-            out.beauty.chromaKeySmoothness = optFloat(*bg, "smoothness", optFloat(*bg, "chromaKeySmoothness", out.beauty.chromaKeySmoothness, 0.01f, 0.80f), 0.01f, 0.80f);
-            out.beauty.chromaKeyDespill = optFloat(*bg, "despill", optFloat(*bg, "chromaKeyDespill", out.beauty.chromaKeyDespill, 0.0f, 1.0f), 0.0f, 1.0f);
+        if (bg->kind != JsonValue::Kind::kObject) {
+            if (outError) *outError = "'background' must be an object";
+            return false;
         }
+        parsed.overridesBackground = true;
+        parsed.beauty.backgroundBlur = optFloat(*bg, "blur", optFloat(*bg, "backgroundBlur", parsed.beauty.backgroundBlur, 0.0f, 1.0f), 0.0f, 1.0f);
+        if (bg->find("mode")) parsed.beauty.backgroundMode = parseBackgroundMode(optStr(*bg, "mode"));
+        else if (bg->find("backgroundMode")) parsed.beauty.backgroundMode = parseBackgroundMode(optStr(*bg, "backgroundMode"));
+        parsed.beauty.virtualBgStrength = optFloat(*bg, "strength", optFloat(*bg, "virtualBgStrength", parsed.beauty.virtualBgStrength, 0.0f, 1.0f), 0.0f, 1.0f);
+        if (bg->find("keyColor")) parsed.beauty.chromaKeyColor = parseChromaKeyColor(optStr(*bg, "keyColor"));
+        else if (bg->find("chromaKeyColor")) parsed.beauty.chromaKeyColor = parseChromaKeyColor(optStr(*bg, "chromaKeyColor"));
+        parsed.beauty.chromaKeySimilarity = optFloat(*bg, "similarity", optFloat(*bg, "chromaKeySimilarity", parsed.beauty.chromaKeySimilarity, 0.05f, 0.95f), 0.05f, 0.95f);
+        parsed.beauty.chromaKeySmoothness = optFloat(*bg, "smoothness", optFloat(*bg, "chromaKeySmoothness", parsed.beauty.chromaKeySmoothness, 0.01f, 0.80f), 0.01f, 0.80f);
+        parsed.beauty.chromaKeyDespill = optFloat(*bg, "despill", optFloat(*bg, "chromaKeyDespill", parsed.beauty.chromaKeyDespill, 0.0f, 1.0f), 0.0f, 1.0f);
     }
     if (const auto* po = root.find("pipelineOptions")) {
-        if (po->kind == JsonValue::Kind::kObject) {
-            out.overridesPipelineOptions = true;
-            if (po->find("performanceTier")) out.beauty.performanceTier = parsePerformanceTier(optStr(*po, "performanceTier"));
-            out.beauty.preferHalfFloat = optBool(*po, "preferHalfFloat", out.beauty.preferHalfFloat);
-            out.beauty.maxFaces = static_cast<int>(optFloat(*po, "maxFaces", static_cast<float>(out.beauty.maxFaces), 1.0f, 2.0f));
-            out.beauty.frameDelayFrames = static_cast<int>(optFloat(*po, "frameDelayFrames", static_cast<float>(out.beauty.frameDelayFrames), 0.0f, 4.0f));
+        if (po->kind != JsonValue::Kind::kObject) {
+            if (outError) *outError = "'pipelineOptions' must be an object";
+            return false;
         }
+        parsed.overridesPipelineOptions = true;
+        if (po->find("performanceTier")) parsed.beauty.performanceTier = parsePerformanceTier(optStr(*po, "performanceTier"));
+        parsed.beauty.preferHalfFloat = optBool(*po, "preferHalfFloat", parsed.beauty.preferHalfFloat);
+        parsed.beauty.maxFaces = static_cast<int>(optFloat(*po, "maxFaces", static_cast<float>(parsed.beauty.maxFaces), 1.0f, 2.0f));
+        parsed.beauty.frameDelayFrames = static_cast<int>(optFloat(*po, "frameDelayFrames", static_cast<float>(parsed.beauty.frameDelayFrames), 0.0f, 4.0f));
     }
 
     if (const auto* stArr = root.find("stickers")) {
@@ -688,7 +698,7 @@ bool EffectBundleParser::parseJson(
             spec.layer.rotationRad = rotDeg * (3.14159265f / 180.0f);
             spec.layer.opacity = optFloat(item, "opacity", 1.0f, 0.0f, 1.0f);
             spec.layer.textureAspect = optFloat(item, "aspect", 1.0f, 0.1f, 10.0f);
-            out.stickers.push_back(std::move(spec));
+            parsed.stickers.push_back(std::move(spec));
         }
     }
 
@@ -733,10 +743,11 @@ bool EffectBundleParser::parseJson(
             spec.layer.springStiffness = optFloat(item, "springStiffness", 0.0f, 0.0f, 80.0f);
             spec.layer.springDamping = optFloat(item, "springDamping", 4.5f, 1.0f, 20.0f);
             spec.layer.headOcclusion = optBool(item, "headOcclusion", true);
-            out.ar3d.push_back(std::move(spec));
+            parsed.ar3d.push_back(std::move(spec));
         }
     }
 
+    out = std::move(parsed);
     return true;
 }
 

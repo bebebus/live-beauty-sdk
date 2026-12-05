@@ -164,7 +164,9 @@ void SpringPendulum::reset() {
 void SpringPendulum::update(
     float anchorX, float anchorY, float headRollRad,
     float stiffness, float damping, int64_t nowMs) {
-    if (stiffness <= 1e-3f) {
+    // v3.9.15 (#16): Reject NaN/Inf inputs so pendulum state can never be permanently poisoned.
+    if (!std::isfinite(stiffness) || !(stiffness > 1e-3f) ||
+        !std::isfinite(anchorX) || !std::isfinite(anchorY) || !std::isfinite(headRollRad)) {
         angle_ = 0.0f;
         angleVel_ = 0.0f;
         offsetX_ = 0.0f;
@@ -346,8 +348,10 @@ bool Ar3dSolver::buildAccessoryQuad(
     float& outAnchorX,
     float& outAnchorY,
     bool mirrored) {
-    if (!cfg.enabled || cfg.texture == rhi::kInvalidTexture || cfg.opacity <= 1e-4f ||
-        !landmarks478x2 || !pose.valid || !outQuad20 || !(aspect > 0.0f)) {
+    if (!cfg.enabled || cfg.texture == rhi::kInvalidTexture ||
+        !std::isfinite(cfg.opacity) || !(cfg.opacity > 1e-4f) ||
+        !landmarks478x2 || !pose.valid || !outQuad20 ||
+        !std::isfinite(aspect) || !(aspect > 0.0f)) {
         return false;
     }
 
@@ -368,10 +372,13 @@ bool Ar3dSolver::buildAccessoryQuad(
     outAnchorY = ay;
 
     // Apply local user 3D offset rotated into camera space
+    const float offX = std::isfinite(cfg.offsetX) ? cfg.offsetX : 0.0f;
+    const float offY = std::isfinite(cfg.offsetY) ? cfg.offsetY : 0.0f;
+    const float offZ = std::isfinite(cfg.offsetZ) ? cfg.offsetZ : 0.0f;
     const Vec3 offCanonical{
-        cfg.offsetX * kCanonicalFw,
-        cfg.offsetY * kCanonicalFw,
-        cfg.offsetZ * kCanonicalFw,
+        offX * kCanonicalFw,
+        offY * kCanonicalFw,
+        offZ * kCanonicalFw,
     };
     const Vec3 offWorld = FaceRelightSolver::rotateVec(pose, offCanonical);
     const float swayDx = spring ? spring->swayOffsetX() : 0.0f;
@@ -383,7 +390,7 @@ bool Ar3dSolver::buildAccessoryQuad(
     const float czWorld = baseZ + offWorld.z;
 
     const float halfW = 0.5f * defaultWidth * detail::clampf(cfg.scale, 0.1f, 3.0f);
-    const float texAsp = (cfg.textureAspect > 0.05f) ? cfg.textureAspect : 1.0f;
+    const float texAsp = (std::isfinite(cfg.textureAspect) && cfg.textureAspect > 0.05f) ? cfg.textureAspect : 1.0f;
     const float halfH = halfW / texAsp;
 
     // 4 local quad corners in canonical units, rotated by user Euler + spring sway + head pose 3D rotation
@@ -395,11 +402,14 @@ bool Ar3dSolver::buildAccessoryQuad(
         {-halfWCan,  halfHCan, 0.0f, 0.0f},
         { halfWCan,  halfHCan, 1.0f, 0.0f},
     };
+    const float yawOff = std::isfinite(cfg.yawOffsetRad) ? cfg.yawOffsetRad : 0.0f;
+    const float pitchOff = std::isfinite(cfg.pitchOffsetRad) ? cfg.pitchOffsetRad : 0.0f;
+    const float rollOff = std::isfinite(cfg.rollOffsetRad) ? cfg.rollOffsetRad : 0.0f;
 
     for (int i = 0; i < 4; ++i) {
         const Vec3 cLocal = rotateLocalEuler(
             {corners[i][0], corners[i][1], 0.0f},
-            cfg.yawOffsetRad, cfg.pitchOffsetRad, cfg.rollOffsetRad + swayAngle);
+            yawOff, pitchOff, rollOff + swayAngle);
         const Vec3 cWorld = FaceRelightSolver::rotateVec(pose, cLocal);
         const float vx = cxIso + cWorld.x * pxPerCanonical;
         const float vy = (cyIso + cWorld.y * pxPerCanonical) * aspect;
@@ -431,8 +441,10 @@ bool Ar3dSolver::buildAccessoryMesh(
     outVertCount = 0;
     outIndices = nullptr;
     outIndexCount = 0;
-    if (!cfg.enabled || cfg.texture == rhi::kInvalidTexture || cfg.opacity <= 1e-4f ||
-        !landmarks478x2 || !pose.valid || !outVertices || maxVertices < 4 || !(aspect > 0.0f)) {
+    if (!cfg.enabled || cfg.texture == rhi::kInvalidTexture ||
+        !std::isfinite(cfg.opacity) || !(cfg.opacity > 1e-4f) ||
+        !landmarks478x2 || !pose.valid || !outVertices || maxVertices < 4 ||
+        !std::isfinite(aspect) || !(aspect > 0.0f)) {
         return false;
     }
 
@@ -484,10 +496,13 @@ bool Ar3dSolver::buildAccessoryMesh(
     outAnchorX = ax;
     outAnchorY = ay;
 
+    const float offX = std::isfinite(cfg.offsetX) ? cfg.offsetX : 0.0f;
+    const float offY = std::isfinite(cfg.offsetY) ? cfg.offsetY : 0.0f;
+    const float offZ = std::isfinite(cfg.offsetZ) ? cfg.offsetZ : 0.0f;
     const Vec3 offCanonical{
-        cfg.offsetX * kCanonicalFw,
-        cfg.offsetY * kCanonicalFw,
-        cfg.offsetZ * kCanonicalFw,
+        offX * kCanonicalFw,
+        offY * kCanonicalFw,
+        offZ * kCanonicalFw,
     };
     const Vec3 offWorld = FaceRelightSolver::rotateVec(pose, offCanonical);
     const float swayDx = spring ? spring->swayOffsetX() : 0.0f;
@@ -499,16 +514,19 @@ bool Ar3dSolver::buildAccessoryMesh(
     const float czWorld = baseZ + offWorld.z;
 
     const float halfW = 0.5f * defaultWidth * detail::clampf(cfg.scale, 0.1f, 3.0f);
-    const float texAsp = (cfg.textureAspect > 0.05f) ? cfg.textureAspect : 1.0f;
+    const float texAsp = (std::isfinite(cfg.textureAspect) && cfg.textureAspect > 0.05f) ? cfg.textureAspect : 1.0f;
     const float halfH = halfW / texAsp;
     const float halfWCan = halfW / std::max(pxPerCanonical, 1e-5f);
     const float halfHCan = halfH / std::max(pxPerCanonical, 1e-5f);
+    const float yawOff = std::isfinite(cfg.yawOffsetRad) ? cfg.yawOffsetRad : 0.0f;
+    const float pitchOff = std::isfinite(cfg.pitchOffsetRad) ? cfg.pitchOffsetRad : 0.0f;
+    const float rollOff = std::isfinite(cfg.rollOffsetRad) ? cfg.rollOffsetRad : 0.0f;
 
     for (int i = 0; i < srcVertCount; ++i) {
         const auto& sv = srcVerts[i];
         const Vec3 cLocal = rotateLocalEuler(
             {sv.x * halfWCan, sv.y * halfHCan, sv.z * halfWCan},
-            cfg.yawOffsetRad, cfg.pitchOffsetRad, cfg.rollOffsetRad + swayAngle);
+            yawOff, pitchOff, rollOff + swayAngle);
         const Vec3 cWorld = FaceRelightSolver::rotateVec(pose, cLocal);
         const float persp = 1.0f / std::max(1.0f - (cWorld.z * 0.012f), 0.72f);
         const float vx = cxIso + (cWorld.x * persp) * pxPerCanonical;

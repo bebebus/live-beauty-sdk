@@ -12,8 +12,9 @@ bool StickerTransform::buildQuadVertices(
     const float* faceMeta15,
     float aspect,
     float outQuad16[kQuadFloats]) {
-    if (!cfg.enabled || cfg.texture == rhi::kInvalidTexture || cfg.opacity <= 1e-4f ||
-        !landmarks478x2 || !faceMeta15 || !(aspect > 0.0f)) {
+    if (!cfg.enabled || cfg.texture == rhi::kInvalidTexture ||
+        !std::isfinite(cfg.opacity) || !(cfg.opacity > 1e-4f) ||
+        !landmarks478x2 || !faceMeta15 || !std::isfinite(aspect) || !(aspect > 0.0f)) {
         return false;
     }
 
@@ -84,12 +85,15 @@ bool StickerTransform::buildQuadVertices(
     }
 
     // Apply user local offset in face basis.
-    anchorM.x += (rx * cfg.offsetX + ux * cfg.offsetY) * faceW;
-    anchorM.y += (ry * cfg.offsetX + uy * cfg.offsetY) * faceW;
+    const float offX = std::isfinite(cfg.offsetX) ? cfg.offsetX : 0.0f;
+    const float offY = std::isfinite(cfg.offsetY) ? cfg.offsetY : 0.0f;
+    const float rotRad = std::isfinite(cfg.rotationRad) ? cfg.rotationRad : 0.0f;
+    anchorM.x += (rx * offX + ux * offY) * faceW;
+    anchorM.y += (ry * offX + uy * offY) * faceW;
 
     // Optional extra rotation around anchor.
-    const float cosR = std::cos(cfg.rotationRad);
-    const float sinR = std::sin(cfg.rotationRad);
+    const float cosR = std::cos(rotRad);
+    const float sinR = std::sin(rotRad);
     const float brx = rx * cosR + ux * sinR;
     const float bry = ry * cosR + uy * sinR;
     const float bux = -rx * sinR + ux * cosR;

@@ -118,6 +118,7 @@ void GlesDevice::releaseAll(bool contextAlive) {
     textures_.clear();
     buffers_.clear();
     quadVbo_ = 0;
+    passValid_ = false;
     oesProgram_ = 0;
     oesAttrPos_ = oesAttrUv_ = oesUniTex_ = oesUniMat_ = -1;
     oesRt_ = kInvalidRenderTarget;
@@ -255,29 +256,33 @@ void main() {
 
     {
         ScopedDefaultVao vaoGuard(fnBindVertexArray_);
-        ensureQuadVbo();
-        beginPass(oesRt_, width, height, false, {});
-        glDisable(GL_BLEND);
-        glDisable(GL_CULL_FACE);
-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glUseProgram(oesProgram_);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTexId);
-        if (oesUniTex_ >= 0) glUniform1i(oesUniTex_, 0);
-        if (oesUniMat_ >= 0) glUniformMatrix4fv(oesUniMat_, 1, GL_FALSE, mat);
-        glBindBuffer(GL_ARRAY_BUFFER, quadVbo_);
-        if (oesAttrPos_ >= 0) {
-            glEnableVertexAttribArray(oesAttrPos_);
-            glVertexAttribPointer(oesAttrPos_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<const void*>(0));
+        if (ensureQuadVbo()) {
+            beginPass(oesRt_, width, height, false, {});
+            if (passValid_) {
+                glDisable(GL_BLEND);
+                glDisable(GL_CULL_FACE);
+                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                glUseProgram(oesProgram_);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTexId);
+                if (oesUniTex_ >= 0) glUniform1i(oesUniTex_, 0);
+                if (oesUniMat_ >= 0) glUniformMatrix4fv(oesUniMat_, 1, GL_FALSE, mat);
+                glBindBuffer(GL_ARRAY_BUFFER, quadVbo_);
+                if (oesAttrPos_ >= 0) {
+                    glEnableVertexAttribArray(oesAttrPos_);
+                    glVertexAttribPointer(oesAttrPos_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<const void*>(0));
+                }
+                if (oesAttrUv_ >= 0) {
+                    glEnableVertexAttribArray(oesAttrUv_);
+                    glVertexAttribPointer(oesAttrUv_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                                          reinterpret_cast<const void*>(2 * sizeof(float)));
+                }
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                if (oesAttrPos_ >= 0) glDisableVertexAttribArray(oesAttrPos_);
+                if (oesAttrUv_ >= 0) glDisableVertexAttribArray(oesAttrUv_);
+                endPass();
+            }
         }
-        if (oesAttrUv_ >= 0) {
-            glEnableVertexAttribArray(oesAttrUv_);
-            glVertexAttribPointer(oesAttrUv_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
-                                  reinterpret_cast<const void*>(2 * sizeof(float)));
-        }
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        if (oesAttrPos_ >= 0) glDisableVertexAttribArray(oesAttrPos_);
-        if (oesAttrUv_ >= 0) glDisableVertexAttribArray(oesAttrUv_);
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
@@ -295,7 +300,7 @@ void main() {
     if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
     if (prevDepth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
     if (prevScissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
-    return textureOf(oesRt_);
+    return (quadVbo_ != 0) ? textureOf(oesRt_) : kInvalidTexture;
 }
 
 RenderTargetId GlesDevice::createRenderTarget(int width, int height, TextureFormat format) {
@@ -316,14 +321,22 @@ RenderTargetId GlesDevice::createRenderTarget(int width, int height, TextureForm
         while (glGetError() != GL_NO_ERROR) {}
         GLuint glTex = 0;
         glGenTextures(1, &glTex);
+        if (glTex == 0) {
+            restoreBindings();
+            return kInvalidRenderTarget;
+        }
+        GLuint fbo = 0;
+        glGenFramebuffers(1, &fbo);
+        if (fbo == 0) {
+            glDeleteTextures(1, &glTex);
+            restoreBindings();
+            return kInvalidRenderTarget;
+        }
         glBindTexture(GL_TEXTURE_2D, glTex);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-        GLuint fbo = 0;
-        glGenFramebuffers(1, &fbo);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
 
         constexpr GLint kGlRgba16f = 0x881A;
@@ -360,7 +373,7 @@ RenderTargetId GlesDevice::createRenderTarget(int width, int height, TextureForm
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, glTex, 0);
             ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
-            halfFloatMode_ = 3;
+            if (ok) halfFloatMode_ = 3;
         }
 
         restoreBindings();
@@ -383,9 +396,14 @@ RenderTargetId GlesDevice::createRenderTarget(int width, int height, TextureForm
     }
     GLuint fbo = 0;
     glGenFramebuffers(1, &fbo);
+    if (fbo == 0) {
+        restoreBindings();
+        destroyTexture(texId);
+        return kInvalidRenderTarget;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, unwrapGlTexture(texId), 0);
-    const bool complete = (fbo != 0) && (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    const bool complete = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
     restoreBindings();
     if (!complete) {
         if (fbo) glDeleteFramebuffers(1, &fbo);
@@ -522,8 +540,8 @@ void GlesDevice::destroyBuffer(BufferId buf) {
     buffers_.erase(it);
 }
 
-void GlesDevice::ensureQuadVbo() {
-    if (quadVbo_ != 0) return;
+bool GlesDevice::ensureQuadVbo() {
+    if (quadVbo_ != 0) return true;
     static constexpr float kQuad[16] = {
         -1.0f, -1.0f, 0.0f, 0.0f,
          1.0f, -1.0f, 1.0f, 0.0f,
@@ -531,9 +549,11 @@ void GlesDevice::ensureQuadVbo() {
          1.0f,  1.0f, 1.0f, 1.0f,
     };
     glGenBuffers(1, &quadVbo_);
+    if (quadVbo_ == 0) return false;
     glBindBuffer(GL_ARRAY_BUFFER, quadVbo_);
     glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+    return true;
 }
 
 const GlesDevice::ProgramCache& GlesDevice::ensureProgram(ShaderId id) {
@@ -650,9 +670,15 @@ void GlesDevice::endFrameGpuTimer() {
 
 void GlesDevice::beginPass(RenderTargetId rt, int viewportW, int viewportH, LoadOp loadOp, const Vec4& clearColor) {
     ensureExtensionsProbed();
-    frameGpuWorkEncoded_ = true;
     auto it = rts_.find(rt);
-    const uint32_t fbo = (it != rts_.end()) ? it->second.fbo : 0u;
+    if (it == rts_.end() || viewportW <= 0 || viewportH <= 0) {
+        // v3.9.15 (#1): Never fall back to host default FBO 0 when a render target failed allocation.
+        passValid_ = false;
+        return;
+    }
+    passValid_ = true;
+    frameGpuWorkEncoded_ = true;
+    const uint32_t fbo = it->second.fbo;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glViewport(0, 0, viewportW, viewportH);
     glDisable(GL_DEPTH_TEST);
@@ -725,11 +751,11 @@ void GlesDevice::restoreSharedState() {
 void GlesDevice::drawFullScreenQuad(
     ShaderId shader, const RenderState& state,
     const TextureBindings& textures, const UniformBlock& uniforms) {
+    if (!passValid_) return;
     ensureExtensionsProbed();
     ScopedDefaultVao vaoGuard(fnBindVertexArray_);
     const auto& pc = ensureProgram(shader);
-    if (!pc.program) return;
-    ensureQuadVbo();
+    if (!pc.program || !ensureQuadVbo()) return;
     applyStateAndUniforms(pc, state, textures, uniforms);
 
     glBindBuffer(GL_ARRAY_BUFFER, quadVbo_);
@@ -753,7 +779,7 @@ void GlesDevice::drawIndexed(
     BufferId vertexBuffer, BufferId indexBuffer,
     int indexOffset, int indexCount, VertexLayout layout,
     const TextureBindings& textures, const UniformBlock& uniforms) {
-    if (indexCount <= 0 || indexOffset < 0) return;
+    if (!passValid_ || indexCount <= 0 || indexOffset < 0) return;
     ensureExtensionsProbed();
     ScopedDefaultVao vaoGuard(fnBindVertexArray_);
     const auto& pc = ensureProgram(shader);
@@ -812,6 +838,8 @@ void GlesDevice::drawIndexed(
 }
 
 void GlesDevice::endPass() {
+    if (!passValid_) return;
+    passValid_ = false;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 

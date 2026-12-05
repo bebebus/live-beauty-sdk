@@ -324,21 +324,9 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
         }
 #endif
         _inBackground.store(initiallyBackgrounded, std::memory_order_release);
-        _device = std::make_unique<livebeauty::rhi::metal::MetalDevice>();
-        if (_device->isReady()) {
-            _engine = std::make_shared<livebeauty::LiveBeautyEngine>(*_device);
-            NSProcessInfo* pi = [NSProcessInfo processInfo];
-            const char* gpuName = _device->nativeDevice().name.UTF8String;
-            const int cores = static_cast<int>(pi.processorCount);
-            const int ramMb = static_cast<int>(pi.physicalMemory / (1024ULL * 1024ULL));
-            _engine->setHardwareProfile(gpuName ? std::string(gpuName) : std::string("Apple GPU"), cores, ramMb);
-            CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, _device->nativeDevice(), nullptr, &_textureCache);
-            _visionTracker = [[FLTVisionTracker alloc] init];
-            if (initiallyBackgrounded) {
-                [_visionTracker setBackgrounded:YES];
-            }
-        }
 #if TARGET_OS_IOS
+        // v3.9.15 (#2): Register lifecycle observers BEFORE Metal shader compilation so a background
+        // transition during init is never missed; if created off-main, asynchronously align with UIApplication state.
         FLTLiveBeautyMetalEngine* __weak weakSelf = self;
         NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
         _resignObserver = [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification* _Nonnull) {
@@ -352,8 +340,12 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
             if (!strong) return;
             strong->_inBackground.store(true, std::memory_order_release);
             [strong->_visionTracker setBackgrounded:YES];
-            // v3.9.14 (#20): Drain in-flight Vision/ANE requests outside _mutex before app suspends.
+            // v3.9.14 (#20) + v3.9.15 (#11): Drain in-flight Vision/ANE requests AND any active Metal
+            // command buffer (flush/waitUntilCompleted under _mutex) before DidEnterBackground returns.
             [strong->_visionTracker waitUntilIdle];
+            {
+                std::lock_guard<std::mutex> lock(strong->_mutex);
+            }
         }];
         _fgObserver = [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification* _Nonnull) {
             FLTLiveBeautyMetalEngine* strong = weakSelf;
@@ -361,7 +353,30 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
             strong->_inBackground.store(false, std::memory_order_release);
             [strong->_visionTracker setBackgrounded:NO];
         }];
+        if (![NSThread isMainThread]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                FLTLiveBeautyMetalEngine* strong = weakSelf;
+                if (!strong) return;
+                BOOL bg = ([UIApplication sharedApplication].applicationState != UIApplicationStateActive);
+                strong->_inBackground.store(bg ? true : false, std::memory_order_release);
+                [strong->_visionTracker setBackgrounded:bg];
+            });
+        }
 #endif
+        _device = std::make_unique<livebeauty::rhi::metal::MetalDevice>();
+        if (_device->isReady()) {
+            _engine = std::make_shared<livebeauty::LiveBeautyEngine>(*_device);
+            NSProcessInfo* pi = [NSProcessInfo processInfo];
+            const char* gpuName = _device->nativeDevice().name.UTF8String;
+            const int cores = static_cast<int>(pi.processorCount);
+            const int ramMb = static_cast<int>(pi.physicalMemory / (1024ULL * 1024ULL));
+            _engine->setHardwareProfile(gpuName ? std::string(gpuName) : std::string("Apple GPU"), cores, ramMb);
+            CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, _device->nativeDevice(), nullptr, &_textureCache);
+            _visionTracker = [[FLTVisionTracker alloc] init];
+            if (_inBackground.load(std::memory_order_acquire)) {
+                [_visionTracker setBackgrounded:YES];
+            }
+        }
     }
     return self;
 }
@@ -897,6 +912,7 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
                              bitrateRatio:(float)bitrateRatio {
     if (!self.isReady || !inputTexture || _inBackground.load(std::memory_order_acquire)) return inputTexture;
     std::lock_guard<std::mutex> lock(_mutex);
+    if (_inBackground.load(std::memory_order_acquire)) return inputTexture;
     const auto inId = _device->wrapTransientMetalTexture(inputTexture);
     const auto maskId = personMask ? _device->wrapTransientMetalTexture(personMask) : livebeauty::rhi::kInvalidTexture;
     const auto hairId = hairMask ? _device->wrapTransientMetalTexture(hairMask) : livebeauty::rhi::kInvalidTexture;
@@ -1084,6 +1100,10 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
         return nullptr;
     }
     return outPb;
+}
+
+- (void)waitUntilVisionIdle {
+    [_visionTracker waitUntilIdle];
 }
 
 @end

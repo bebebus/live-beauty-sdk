@@ -116,7 +116,7 @@ class FaceLandmarkTracker(context: Context, private val onFailure: () -> Unit) {
         private const val PREFS="rtmp_face_tracker"
         /** 进程级 GPU 回退策略（构造时做一次启动检查，见 GpuDelegatePolicy）。 */
         @Volatile private var sharedPolicy: GpuDelegatePolicy?=null
-        private fun policyFor(context: Context): GpuDelegatePolicy = sharedPolicy ?: synchronized(this) {
+        internal fun policyFor(context: Context): GpuDelegatePolicy = sharedPolicy ?: synchronized(this) {
             // minSdk 24 起 Process.getStartUptimeMillis 一定可用；标记同时记 pid 与它，防原生崩溃后 pid 复用被误判为同进程。
             sharedPolicy ?: GpuDelegatePolicy(PrefsStore(context.getSharedPreferences(PREFS,Context.MODE_PRIVATE)),
                 Build.FINGERPRINT ?: "", Process.myPid(), Process.getStartUptimeMillis()).also { sharedPolicy=it }

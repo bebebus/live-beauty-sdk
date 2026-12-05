@@ -60,6 +60,7 @@ struct MetalDevice::Impl {
         id<MTLTexture> tex = nil;
         bool external = false;
         bool transient = false;
+        uint32_t refCount = 1;
     };
     struct BufRec {
         id<MTLBuffer> buf = nil;
@@ -326,12 +327,18 @@ TextureId MetalDevice::wrapMetalTexture(id<MTLTexture> tex) {
     if (!tex) return kInvalidTexture;
     for (auto& [id, rec] : impl_->textures) {
         if (rec.external && rec.tex == tex) {
-            rec.transient = false;
+            if (rec.transient) {
+                rec.transient = false;
+                rec.refCount = 1;
+            } else {
+                // v3.9.15 (#10): Reference-count shared persistent external textures across slots.
+                ++rec.refCount;
+            }
             return id;
         }
     }
     const TextureId id = impl_->nextId++;
-    impl_->textures[id] = Impl::TexRec{tex, true, false};
+    impl_->textures[id] = Impl::TexRec{tex, true, false, 1};
     return id;
 }
 
@@ -341,7 +348,7 @@ TextureId MetalDevice::wrapTransientMetalTexture(id<MTLTexture> tex) {
         if (rec.external && rec.tex == tex) return id;
     }
     const TextureId id = impl_->nextId++;
-    impl_->textures[id] = Impl::TexRec{tex, true, true};
+    impl_->textures[id] = Impl::TexRec{tex, true, true, 0};
     return id;
 }
 
@@ -448,7 +455,7 @@ TextureId MetalDevice::createTexture2D(int width, int height, TextureFormat form
                bytesPerRow:static_cast<NSUInteger>(width) * bpp];
     }
     const TextureId id = impl_->nextId++;
-    impl_->textures[id] = Impl::TexRec{tex, false, false};
+    impl_->textures[id] = Impl::TexRec{tex, false, false, 1};
     return id;
 }
 
@@ -463,7 +470,13 @@ void MetalDevice::updateTexture2D(TextureId tex, int width, int height, TextureF
 }
 
 void MetalDevice::destroyTexture(TextureId tex) {
-    impl_->textures.erase(tex);
+    auto it = impl_->textures.find(tex);
+    if (it == impl_->textures.end()) return;
+    if (it->second.external && !it->second.transient && it->second.refCount > 1) {
+        --it->second.refCount;
+        return;
+    }
+    impl_->textures.erase(it);
 }
 
 BufferId MetalDevice::createDynamicVertexBuffer(size_t byteSize) {

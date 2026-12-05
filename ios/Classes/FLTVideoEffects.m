@@ -3,7 +3,13 @@
 #import "FLTFaceLandmarkTracker.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
+#import <TargetConditionals.h>
+#if TARGET_OS_IOS
+#import <UIKit/UIKit.h>
+#endif
+#import <arpa/inet.h>
 #import <math.h>
+#import <stdatomic.h>
 
 // CIKL 书写约束（规格 4.3）：不用函数外全局常量，不用 mat2/3/4；uniform 只用 float/vec2/vec3/vec4。
 // 违反时 kernelWithString 仍可能返回非 nil，渲染却静默不写目标缓冲，所以首次使用前必须自检。
@@ -181,6 +187,12 @@ static CIImage *FLTGaussian(CIImage *image, CGRect rect) {
     BOOL _rendererChecked;
     CVPixelBufferPoolRef _pool;
     size_t _width, _height;
+    _Atomic(BOOL) _inBackground;
+#if TARGET_OS_IOS
+    id<NSObject> _resignObserver;
+    id<NSObject> _bgObserver;
+    id<NSObject> _fgObserver;
+#endif
     // 以下只在 copyProcessedSample 内访问（整体 @synchronized(self)）。
     FLTFaceGeometrySmoother *_smoother;
     NSUInteger _generation;
@@ -190,6 +202,35 @@ static CIImage *FLTGaussian(CIImage *image, CGRect rect) {
 - (instancetype)initWithFailure:(void (^)(void))onFailure faceFailure:(void (^)(void))onFaceFailure {
     if ((self = [super init])) {
         self.onFailure = onFailure;
+        atomic_init(&_inBackground, NO);
+#if TARGET_OS_IOS
+        if ([NSThread isMainThread]) {
+            atomic_store_explicit(&_inBackground,
+                                  [UIApplication sharedApplication].applicationState != UIApplicationStateActive,
+                                  memory_order_release);
+        }
+        __weak typeof(self) weakLifecycle = self;
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        _resignObserver = [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification * _Nonnull note) {
+            __strong typeof(weakLifecycle) strong = weakLifecycle;
+            if (strong) [strong setBackgrounded:YES];
+        }];
+        _bgObserver = [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification * _Nonnull note) {
+            __strong typeof(weakLifecycle) strong = weakLifecycle;
+            if (strong) [strong setBackgrounded:YES];
+        }];
+        _fgObserver = [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification * _Nonnull note) {
+            __strong typeof(weakLifecycle) strong = weakLifecycle;
+            if (strong) [strong setBackgrounded:NO];
+        }];
+        if (![NSThread isMainThread]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakLifecycle) strong = weakLifecycle;
+                if (!strong) return;
+                [strong setBackgrounded:([UIApplication sharedApplication].applicationState != UIApplicationStateActive)];
+            });
+        }
+#endif
         FLTFaceLandmarkTracker *tracker = [[FLTFaceLandmarkTracker alloc] init];
         __weak typeof(self) weakSelf = self;
         tracker.onFailure = ^{
@@ -197,12 +238,74 @@ static CIImage *FLTGaussian(CIImage *image, CGRect rect) {
             if (strong) strong.faceTrackingFailed = YES;
             if (onFaceFailure) onFaceFailure();
         };
+        if (atomic_load_explicit(&_inBackground, memory_order_acquire)) {
+            [tracker setBackgrounded:YES];
+        }
         self.faceTracker = tracker;
     }
     return self;
 }
+- (void)setBackgrounded:(BOOL)backgrounded {
+    atomic_store_explicit(&_inBackground, backgrounded, memory_order_release);
+    if ([self.faceTracker respondsToSelector:@selector(setBackgrounded:)]) {
+        [(FLTFaceLandmarkTracker *)self.faceTracker setBackgrounded:backgrounded];
+    }
+}
 - (void)resetFaceTracking {
     [self.faceTracker reset];
+}
++ (BOOL)isSafeRemoteLutURL:(NSString *)raw {
+    if (![raw isKindOfClass:NSString.class] || raw.length == 0 || raw.length > 2048) return NO;
+    if ([raw rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) return NO;
+    if ([raw rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return NO;
+    NSURLComponents *comp = [NSURLComponents componentsWithString:raw];
+    if (!comp || !comp.scheme || [comp.scheme caseInsensitiveCompare:@"https"] != NSOrderedSame) return NO;
+    if (comp.user.length > 0 || comp.password.length > 0) return NO;
+    NSString *host = comp.host.lowercaseString;
+    while ([host hasSuffix:@"."]) host = [host substringToIndex:host.length - 1];
+    if (host.length == 0) return NO;
+    if ([host isEqualToString:@"localhost"] || [host hasSuffix:@".localhost"] ||
+        [host hasSuffix:@".local"] || [host hasSuffix:@".internal"]) return NO;
+    NSString *ipHost = host;
+    if ([ipHost hasPrefix:@"["] && [ipHost hasSuffix:@"]"] && ipHost.length > 2) {
+        ipHost = [ipHost substringWithRange:NSMakeRange(1, ipHost.length - 2)];
+    }
+    struct in_addr v4;
+    if (inet_pton(AF_INET, ipHost.UTF8String, &v4) == 1) {
+        uint32_t ip = ntohl(v4.s_addr);
+        uint8_t b0 = (ip >> 24) & 0xFF, b1 = (ip >> 16) & 0xFF;
+        if (b0 == 0 || b0 == 10 || b0 == 127 || b0 >= 224) return NO;
+        if (b0 == 100 && b1 >= 64 && b1 <= 127) return NO;
+        if (b0 == 169 && b1 == 254) return NO;
+        if (b0 == 172 && b1 >= 16 && b1 <= 31) return NO;
+        if (b0 == 192 && b1 == 168) return NO;
+        return YES;
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, ipHost.UTF8String, &v6) == 1) {
+        const uint8_t *b = v6.s6_addr;
+        BOOL allZero = YES;
+        for (int i = 0; i < 16; i++) if (b[i] != 0) { allZero = NO; break; }
+        if (allZero) return NO;
+        BOOL isLoopback = YES;
+        for (int i = 0; i < 15; i++) if (b[i] != 0) { isLoopback = NO; break; }
+        if (isLoopback && b[15] == 1) return NO;
+        if (b[0] == 0xFF) return NO;
+        if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return NO;
+        if ((b[0] & 0xFE) == 0xFC) return NO;
+        BOOL v4Mapped = YES;
+        for (int i = 0; i < 10; i++) if (b[i] != 0) { v4Mapped = NO; break; }
+        if (v4Mapped && b[10] == 0xFF && b[11] == 0xFF) {
+            uint8_t a0 = b[12], a1 = b[13];
+            if (a0 == 0 || a0 == 10 || a0 == 127 || a0 >= 224) return NO;
+            if (a0 == 100 && a1 >= 64 && a1 <= 127) return NO;
+            if (a0 == 169 && a1 == 254) return NO;
+            if (a0 == 172 && a1 >= 16 && a1 <= 31) return NO;
+            if (a0 == 192 && a1 == 168) return NO;
+        }
+        return YES;
+    }
+    return YES;
 }
 + (BOOL)validConfiguration:(NSDictionary *)values {
     if (![values isKindOfClass:NSDictionary.class]) return NO;
@@ -219,6 +322,12 @@ static CIImage *FLTGaussian(CIImage *image, CGRect rect) {
         if (![value isKindOfClass:NSNumber.class] ||
             CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() ||
             !isfinite([value doubleValue]) || [value doubleValue] < 0 || [value doubleValue] > maximum) return NO;
+    }
+    id lutUrl = values[@"lutUrl"];
+    if (lutUrl != nil) {
+        if (![lutUrl isKindOfClass:NSString.class]) return NO;
+        NSString *s = (NSString *)lutUrl;
+        if (s.length > 0 && ![s hasPrefix:@"asset://luts/"] && ![self isSafeRemoteLutURL:s]) return NO;
     }
     return [@[@"none", @"warm", @"cool", @"monochrome", @"sepia", @"rose"] containsObject:values[@"filter"]];
 }
@@ -335,6 +444,7 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
 }
 - (BOOL)prepareRenderer {
     if (_rendererChecked) return _context != nil;
+    if (atomic_load_explicit(&_inBackground, memory_order_acquire)) return NO;
     _rendererChecked = YES;
     // 不做色彩管理：所有计算在伽马编码值上进行，与 Android 一致；显式给出全部选项以消除 iOS/macOS 默认值差异。
     CIContext *context = [CIContext contextWithOptions:@{
@@ -377,6 +487,9 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
     // 开播时采集委托换队列，前后两帧可能短暂并发进入；平滑器与失败计数都只在锁内读写。
     @synchronized(self) {
     @autoreleasepool {
+        if (atomic_load_explicit(&_inBackground, memory_order_acquire)) {
+            return (CMSampleBufferRef)CFRetain(sample);
+        }
         NSDictionary *config = self.configuration;
         if (config != _countedConfiguration) { _consecutiveFailures = 0; _countedConfiguration = config; }
         CVPixelBufferRef input = CMSampleBufferGetImageBuffer(sample);
@@ -449,5 +562,13 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
     }
     }
 }
-- (void)dealloc { if (_pool) CVPixelBufferPoolRelease(_pool); }
+- (void)dealloc {
+#if TARGET_OS_IOS
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    if (_resignObserver) [nc removeObserver:_resignObserver];
+    if (_bgObserver) [nc removeObserver:_bgObserver];
+    if (_fgObserver) [nc removeObserver:_fgObserver];
+#endif
+    if (_pool) CVPixelBufferPoolRelease(_pool);
+}
 @end

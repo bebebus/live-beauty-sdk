@@ -512,6 +512,7 @@
                 toTopDownRgba:(uint8_t *)dst
                          dstW:(int)dstW
                          dstH:(int)dstH {
+    if (!pb || !dst || dstW <= 0 || dstH <= 0) return NO;
     const OSType fmt = CVPixelBufferGetPixelFormatType(pb);
     if (fmt != kCVPixelFormatType_32BGRA && fmt != kCVPixelFormatType_32RGBA) return NO;
     if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return NO;
@@ -522,7 +523,7 @@
     const uint8_t *base = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(pb));
     const bool isBgra = (fmt == kCVPixelFormatType_32BGRA);
 
-    if (!base || srcW == 0 || srcH == 0) {
+    if (!base || srcW == 0 || srcH == 0 || stride < srcW * 4) {
         CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
         return NO;
     }

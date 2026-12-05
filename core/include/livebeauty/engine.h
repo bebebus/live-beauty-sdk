@@ -260,6 +260,8 @@ private:
     // Heavy worker compute runs under mapperMutex_ so auxMutex_ is held only for ~10us buffer swaps.
     mutable std::mutex auxMutex_;
     mutable std::mutex mapperMutex_;
+    // v3.9.15 (#12): Monotonic epoch under auxMutex_ so async submit* workers cannot overwrite post-reset state.
+    uint64_t auxEpoch_ = 0;
     math::FaceOcclusionSolver occlusionSolver_;
     math::FaceRoiResidualSolver residualSolver_;
     math::FaceParsingMapper faceParsingMapper_;
@@ -306,6 +308,7 @@ private:
     int64_t autoParsePersonTsMs_ = kTimeInvalid;
     math::ParticleBurstSolver particleSolver_;
     math::GestureType activeGesture_ = math::GestureType::kNone;
+    int64_t activeGestureStartMs_ = kTimeInvalid;
     int64_t activeGestureUntilMs_ = kTimeInvalid;
     Vec4 handShieldCoords_ = {-10.0f, -10.0f, -10.0f, -10.0f};
     std::array<float, math::ParticleBurstSolver::kMaxVertexFloats> particleVerts_{};

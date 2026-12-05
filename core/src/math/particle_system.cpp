@@ -98,15 +98,19 @@ void ParticleBurstSolver::triggerBurst(GestureType gesture, float normX, float n
 }
 
 bool ParticleBurstSolver::hasActiveParticles(int64_t nowMs) const {
+    if (nowMs == kTimeInvalid) return false;
     for (const auto& p : particles_) {
-        if (!p.active) continue;
-        if (nowMs <= p.birthMs + p.durationMs) return true;
+        if (!p.active || p.durationMs <= 0 || p.birthMs == kTimeInvalid) continue;
+        if (nowMs < p.birthMs) continue;
+        const uint64_t elapsed = static_cast<uint64_t>(nowMs) - static_cast<uint64_t>(p.birthMs);
+        if (elapsed <= static_cast<uint64_t>(p.durationMs)) return true;
     }
     return false;
 }
 
 int ParticleBurstSolver::buildBatch(int64_t nowMs, float aspect, float* outVertices) {
-    if (!outVertices || !(aspect > 0.0f)) return 0;
+    if (nowMs == kTimeInvalid) return 0;
+    const bool emit = (outVertices != nullptr && aspect > 0.0f && std::isfinite(aspect));
     int quadCount = 0;
 
     static constexpr float kCorners[4][2] = {
@@ -118,12 +122,24 @@ int ParticleBurstSolver::buildBatch(int64_t nowMs, float aspect, float* outVerti
 
     for (auto& p : particles_) {
         if (!p.active) continue;
-        if (nowMs < p.birthMs) continue;
-        const int64_t elapsedMs = nowMs - p.birthMs;
-        if (elapsedMs >= p.durationMs || p.durationMs <= 0) {
+        if (p.durationMs <= 0 || p.birthMs == kTimeInvalid) {
             p.active = false;
             continue;
         }
+        if (nowMs < p.birthMs) {
+            // v3.9.15 (#13): Expire particles created under a mismatched/future clock domain.
+            if (static_cast<uint64_t>(p.birthMs) - static_cast<uint64_t>(nowMs) > 1000ULL) {
+                p.active = false;
+            }
+            continue;
+        }
+        const uint64_t elapsedU = static_cast<uint64_t>(nowMs) - static_cast<uint64_t>(p.birthMs);
+        if (elapsedU >= static_cast<uint64_t>(p.durationMs)) {
+            p.active = false;
+            continue;
+        }
+        if (!emit) continue;
+        const int64_t elapsedMs = static_cast<int64_t>(elapsedU);
 
         const float tSec = static_cast<float>(elapsedMs) * 0.001f;
         const float life01 = detail::clampf(
