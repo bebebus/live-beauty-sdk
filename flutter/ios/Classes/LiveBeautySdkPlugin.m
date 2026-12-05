@@ -48,7 +48,9 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _pipelineOptions = [@{@"maxFaces": @1, @"frameDelayFrames": @0} mutableCopy];
+        // v3.10.2 (#7): Keep _pipelineOptions empty until caller explicitly invokes setPipelineOptions
+        // so FLTVideoEffects preserves automatic zero-lag FrameDelayRing alignment by default.
+        _pipelineOptions = [NSMutableDictionary dictionary];
         _virtualBgState = [NSMutableDictionary dictionary];
         _stickers = [NSMutableDictionary dictionary];
     }
@@ -110,6 +112,16 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
     if (!_sharedMetalEngine) {
         FLTLiveBeautyMetalEngine *metal = [[FLTLiveBeautyMetalEngine alloc] init];
         if (metal.isReady) {
+            // v3.10.2 (#8): Forward Metal telemetry callbacks to active Flutter EventChannel sink.
+            metal.onEffectsReducedChanged = ^(int level) {
+                emitActiveEvent(@{@"type": @"loadReduced", @"level": @(level)});
+            };
+            metal.onBodyLegsHiddenChanged = ^(BOOL hidden) {
+                emitActiveEvent(@{@"type": @"legsHiddenChanged", @"hidden": @(hidden)});
+            };
+            metal.onLowLightChanged = ^(BOOL lowLight) {
+                emitActiveEvent(@{@"type": @"lowLightChanged", @"lowLight": @(lowLight)});
+            };
             _sharedMetalEngine = metal;
         }
     }
@@ -121,16 +133,18 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
 
 - (void)applyMergedConfig:(NSDictionary *)dict {
     NSMutableDictionary *merged = [dict mutableCopy];
-    if (_pipelineOptions[@"maxFaces"] && !merged[@"maxFaces"]) {
+    // v3.10.2 (#7): Honor explicit setPipelineOptions / setVirtualBackgroundTexture overrides even when
+    // LiveBeautyConfig.toMap() carries default maxFaces / virtualBgStrength values.
+    if (_pipelineOptions[@"maxFaces"]) {
         merged[@"maxFaces"] = _pipelineOptions[@"maxFaces"];
     }
     if (_pipelineOptions[@"frameDelayFrames"] && !merged[@"frameDelayFrames"]) {
         merged[@"frameDelayFrames"] = _pipelineOptions[@"frameDelayFrames"];
     }
-    if (_virtualBgState[@"mode"] && !merged[@"backgroundMode"]) {
+    if (_virtualBgState[@"mode"]) {
         merged[@"backgroundMode"] = _virtualBgState[@"mode"];
     }
-    if (_virtualBgState[@"strength"] && !merged[@"virtualBgStrength"]) {
+    if (_virtualBgState[@"strength"]) {
         merged[@"virtualBgStrength"] = _virtualBgState[@"strength"];
     }
     [[self ensureEffects] setConfiguration:merged];
@@ -368,8 +382,7 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
         _sharedMetalEngine = nil;
         [_stickers removeAllObjects];
         [_virtualBgState removeAllObjects];
-        _pipelineOptions[@"maxFaces"] = @1;
-        _pipelineOptions[@"frameDelayFrames"] = @0;
+        [_pipelineOptions removeAllObjects];
         result(nil);
     } else {
         result(FlutterMethodNotImplemented);

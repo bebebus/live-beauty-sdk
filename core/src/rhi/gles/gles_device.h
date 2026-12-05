@@ -15,7 +15,8 @@ public:
     void releaseAll(bool contextAlive);
 
     /** Wrap an external GL_TEXTURE_2D owned by camera/RTC host into a RHI TextureId. */
-    TextureId wrapExternalTexture(uint32_t glTexId);
+    TextureId wrapExternalTexture(uint32_t glTexId, bool persistent = false);
+    void unpinExternalTexture(TextureId tex);
     uint32_t unwrapGlTexture(TextureId tex) const;
 
     /** Wrap an external GL framebuffer (owned by host) into a reusable RHI RenderTargetId for zero-copy final output. */
@@ -71,10 +72,13 @@ private:
         int width = 0;
         int height = 0;
         bool external = false;
+        mutable uint64_t lastUseTick = 0;
     };
     struct TexRecord {
         uint32_t glTex = 0;
         bool external = false;
+        bool persistent = false;
+        mutable uint64_t lastUseTick = 0;
     };
     struct BufRecord {
         uint32_t glBuf = 0;
@@ -91,6 +95,7 @@ private:
     void restoreSharedState();
 
     uint32_t nextId_ = 1;
+    mutable uint64_t lruTick_ = 0;
     uint32_t quadVbo_ = 0;
     uint32_t oesProgram_ = 0;
     int oesAttrPos_ = -1;

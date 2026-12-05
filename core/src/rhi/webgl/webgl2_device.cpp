@@ -289,32 +289,52 @@ void WebGl2Device::eraseStaleExternalTexture(uint32_t glTex) {
     }
 }
 
-TextureId WebGl2Device::wrapExternalTexture(uint32_t webglTexId) {
+TextureId WebGl2Device::wrapExternalTexture(uint32_t webglTexId, bool persistent) {
     if (webglTexId == 0) return kInvalidTexture;
-    // v3.9.16 (#19): Prefer active internal TextureId on handle reuse and bound external wrappers.
+    // v3.9.16 (#19) + v3.10.2 (#1): Prefer active internal TextureId on handle reuse;
+    // protect persistent asset wrappers and apply true LRU eviction for transient external wrappers.
     for (const auto& [id, rec] : textures_) {
         if (!rec.external && rec.glTex == webglTexId) return id;
     }
-    size_t extCount = 0;
-    TextureId oldestExt = kInvalidTexture;
-    for (const auto& [id, rec] : textures_) {
+    size_t transientCount = 0;
+    TextureId lruVictim = kInvalidTexture;
+    uint64_t lruMinTick = UINT64_MAX;
+    for (auto& [id, rec] : textures_) {
         if (rec.external) {
-            if (rec.glTex == webglTexId) return id;
-            ++extCount;
-            if (oldestExt == kInvalidTexture || id < oldestExt) oldestExt = id;
+            if (rec.glTex == webglTexId) {
+                if (persistent) rec.persistent = true;
+                rec.lastUseTick = ++lruTick_;
+                return id;
+            }
+            if (!rec.persistent) {
+                ++transientCount;
+                if (lruVictim == kInvalidTexture || rec.lastUseTick < lruMinTick) {
+                    lruVictim = id;
+                    lruMinTick = rec.lastUseTick;
+                }
+            }
         }
     }
-    if (extCount >= 128 && oldestExt != kInvalidTexture) {
-        textures_.erase(oldestExt);
+    if (!persistent && transientCount >= 128 && lruVictim != kInvalidTexture) {
+        textures_.erase(lruVictim);
     }
     const TextureId id = nextId_++;
-    textures_[id] = TexRecord{webglTexId, true};
+    textures_[id] = TexRecord{webglTexId, true, persistent, ++lruTick_};
     return id;
+}
+
+void WebGl2Device::unpinExternalTexture(TextureId tex) {
+    auto it = textures_.find(tex);
+    if (it != textures_.end() && it->second.external) {
+        it->second.persistent = false;
+    }
 }
 
 uint32_t WebGl2Device::unwrapWebGlTexture(TextureId tex) const {
     auto it = textures_.find(tex);
-    return (it != textures_.end()) ? it->second.glTex : 0u;
+    if (it == textures_.end()) return 0u;
+    it->second.lastUseTick = ++lruTick_;
+    return it->second.glTex;
 }
 
 uint32_t WebGl2Device::compileShader(uint32_t type, const char* src) {

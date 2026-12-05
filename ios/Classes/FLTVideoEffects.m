@@ -182,7 +182,11 @@ static BOOL FLTExtendedFaceWanted(NSDictionary *config) {
     return NO;
 }
 static BOOL FLTBodyOrBgWanted(NSDictionary *config) {
-    if ([config[@"chromaKeyEnabled"] boolValue] || [config[@"gestureEffects"] boolValue]) return YES;
+    // v3.10.2 (#9/#10): Do not let unimplemented iOS gestureEffects force full GPU pipeline on neutral configs;
+    // do honor explicit external backgroundMode from standalone Flutter/iOS integrations.
+    if ([config[@"chromaKeyEnabled"] boolValue]) return YES;
+    NSString *bgMode = [config[@"backgroundMode"] isKindOfClass:[NSString class]] ? config[@"backgroundMode"] : @"none";
+    if (bgMode.length > 0 && ![bgMode isEqualToString:@"none"]) return YES;
     NSArray<NSString *> *keys = @[
         @"waistSlim", @"bustEnhance", @"legLengthen", @"shoulderSlim", @"neckLengthen", @"backgroundBlur",
     ];
@@ -193,9 +197,16 @@ static BOOL FLTBodyOrBgWanted(NSDictionary *config) {
     return vbg.length > 0 && ![vbg isEqualToString:@"none"];
 }
 static BOOL FLTFaceTrackingWanted(NSDictionary *config, BOOL faceHealthy) {
-    return faceHealthy && FLTActive(config) && (FLTShaping(config) || FLTNumber(config, @"whiten", 0) > 0 ||
+    if (!faceHealthy || !FLTActive(config)) return NO;
+    NSString *vbg = [config[@"virtualBgPreset"] isKindOfClass:[NSString class]] ? config[@"virtualBgPreset"] : @"none";
+    NSString *bgMode = [config[@"backgroundMode"] isKindOfClass:[NSString class]] ? config[@"backgroundMode"] : @"none";
+    const BOOL bgNeedsFaceAnchor = (FLTNumber(config, @"backgroundBlur", 0) > 1e-4) ||
+        (vbg.length > 0 && ![vbg isEqualToString:@"none"]) ||
+        (bgMode.length > 0 && ![bgMode isEqualToString:@"none"]) ||
+        [config[@"chromaKeyEnabled"] boolValue];
+    return FLTShaping(config) || FLTNumber(config, @"whiten", 0) > 0 ||
         FLTNumber(config, @"rosy", 0) > 0 || ([config[@"skinOnly"] boolValue] && FLTNumber(config, @"smoothing", 0) > 0) ||
-        FLTExtendedFaceWanted(config));
+        FLTExtendedFaceWanted(config) || bgNeedsFaceAnchor;
 }
 // 中性参数：除塑形外不做任何处理；再加上「没有塑形几何」才严格直通。
 static BOOL FLTNeutralParameters(NSDictionary *config) {
@@ -216,8 +227,11 @@ static CIImage *FLTGaussian(CIImage *image, CGRect rect) {
     return [[horizontal imageByApplyingFilter:@"CIConvolution9Vertical" withInputParameters:parameters] imageByCroppingToRect:rect];
 }
 
+// v3.10.2 (#2): 64-slot ring covers >250ms even with 4ms Bluetooth HFP SCO / 256-sample @ 48kHz audio packets.
+enum { kFLTAudioDelayRingCapacity = 64 };
+
 @implementation FLTAudioDelayQueue {
-    CMSampleBufferRef _ring[16];
+    CMSampleBufferRef _ring[kFLTAudioDelayRingCapacity];
     int _head;
     int _count;
     CMTime _lastEmittedEndPts;
@@ -286,9 +300,48 @@ static CMSampleBufferRef FLTCreateAudioSampleWithShiftedPts(CMSampleBufferRef sa
     return copy;
 }
 
+static void FLTAudioDelayEmitFront(
+    CMSampleBufferRef front,
+    CMTime offset,
+    CMTime *lastEmittedEndPts,
+    BOOL *hasLastEmittedEndPts,
+    CMSampleBufferRef *ready,
+    int *readyCount,
+    int readyCapacity
+) {
+    const CMTime frontPts = CMSampleBufferGetPresentationTimeStamp(front);
+    // v3.9.11 (#17) + v3.9.12 (#18): Discard small superseded overlap (<=250ms) when delay shrinks,
+    // while treating >250ms backward PTS jumps as a clock reset so audio never goes permanently silent.
+    if (*hasLastEmittedEndPts && CMTIME_IS_VALID(frontPts)) {
+        const CMTime targetPts = CMTimeAdd(frontPts, offset);
+        const double behindSec = CMTimeGetSeconds(CMTimeSubtract(*lastEmittedEndPts, targetPts));
+        if (isfinite(behindSec) && behindSec > 0.25) {
+            *hasLastEmittedEndPts = NO;
+            *lastEmittedEndPts = kCMTimeInvalid;
+        } else if (isfinite(behindSec) && behindSec > 0.002) {
+            CFRelease(front);
+            return;
+        }
+    }
+    if (*readyCount >= readyCapacity) {
+        CFRelease(front);
+        return;
+    }
+    CMTime outPts = kCMTimeInvalid;
+    CMSampleBufferRef out = FLTCreateAudioSampleWithShiftedPts(front, offset, *lastEmittedEndPts, *hasLastEmittedEndPts, &outPts);
+    CFRelease(front);
+    ready[(*readyCount)++] = out;
+    const CMTime endPts = FLTSampleEndPts(out, outPts);
+    if (CMTIME_IS_VALID(endPts)) {
+        *lastEmittedEndPts = endPts;
+        *hasLastEmittedEndPts = YES;
+    }
+}
+
 - (void)processSample:(CMSampleBufferRef)sample emit:(void (^)(CMSampleBufferRef delayedSample))emitBlock {
     if (!sample || !emitBlock) return;
-    CMSampleBufferRef ready[16];
+    enum { kReadyCap = kFLTAudioDelayRingCapacity + 1 };
+    CMSampleBufferRef ready[kReadyCap];
     int readyCount = 0;
     @synchronized(self) {
         const int delay = _delayFrames;
@@ -322,19 +375,24 @@ static CMSampleBufferRef FLTCreateAudioSampleWithShiftedPts(CMSampleBufferRef sa
                 }
             }
         } else {
-            if (_count == 16) {
-                CFRelease(_ring[_head]);
+            const double delaySec = (double)delay / 30.0;
+            const CMTime offset = CMTimeMakeWithSeconds(delaySec, 1000);
+            // v3.10.2 (#2): On ring full (ultra-short packets), emit oldest sample instead of dropping
+            // so the queue can never enter permanent starvation/silence.
+            if (_count == kFLTAudioDelayRingCapacity) {
+                CMSampleBufferRef oldest = _ring[_head];
                 _ring[_head] = NULL;
-                _head = (_head + 1) % 16;
+                _head = (_head + 1) % kFLTAudioDelayRingCapacity;
                 _count--;
+                if (oldest) {
+                    FLTAudioDelayEmitFront(oldest, offset, &_lastEmittedEndPts, &_hasLastEmittedEndPts, ready, &readyCount, kReadyCap);
+                }
             }
-            const int tail = (_head + _count) % 16;
+            const int tail = (_head + _count) % kFLTAudioDelayRingCapacity;
             _ring[tail] = (CMSampleBufferRef)CFRetain(sample);
             _count++;
 
-            const double delaySec = (double)delay / 30.0;
-            const CMTime offset = CMTimeMakeWithSeconds(delaySec, 1000);
-            while (_count > 0 && readyCount < 16) {
+            while (_count > 0 && readyCount < kReadyCap) {
                 CMSampleBufferRef front = _ring[_head];
                 const CMTime frontPts = CMSampleBufferGetPresentationTimeStamp(front);
                 const double ageSec = (CMTIME_IS_VALID(nowPts) && CMTIME_IS_VALID(frontPts))
@@ -344,30 +402,9 @@ static CMSampleBufferRef FLTCreateAudioSampleWithShiftedPts(CMSampleBufferRef sa
                 // threshold (>0.25s) so delayFrames > 0 has no 250-500ms silent dead-zone on route switches.
                 if (!isfinite(ageSec) || ageSec < -0.25 || ageSec + 0.004 >= delaySec) {
                     _ring[_head] = NULL;
-                    _head = (_head + 1) % 16;
+                    _head = (_head + 1) % kFLTAudioDelayRingCapacity;
                     _count--;
-                    // v3.9.11 (#17) + v3.9.12 (#18): Discard small superseded overlap (<=250ms) when delay shrinks,
-                    // while treating >250ms backward PTS jumps as a clock reset so audio never goes permanently silent.
-                    if (_hasLastEmittedEndPts && CMTIME_IS_VALID(frontPts)) {
-                        const CMTime targetPts = CMTimeAdd(frontPts, offset);
-                        const double behindSec = CMTimeGetSeconds(CMTimeSubtract(_lastEmittedEndPts, targetPts));
-                        if (isfinite(behindSec) && behindSec > 0.25) {
-                            _hasLastEmittedEndPts = NO;
-                            _lastEmittedEndPts = kCMTimeInvalid;
-                        } else if (isfinite(behindSec) && behindSec > 0.002) {
-                            CFRelease(front);
-                            continue;
-                        }
-                    }
-                    CMTime outPts = kCMTimeInvalid;
-                    CMSampleBufferRef out = FLTCreateAudioSampleWithShiftedPts(front, offset, _lastEmittedEndPts, _hasLastEmittedEndPts, &outPts);
-                    CFRelease(front);
-                    ready[readyCount++] = out;
-                    const CMTime endPts = FLTSampleEndPts(out, outPts);
-                    if (CMTIME_IS_VALID(endPts)) {
-                        _lastEmittedEndPts = endPts;
-                        _hasLastEmittedEndPts = YES;
-                    }
+                    FLTAudioDelayEmitFront(front, offset, &_lastEmittedEndPts, &_hasLastEmittedEndPts, ready, &readyCount, kReadyCap);
                 } else {
                     break;
                 }
@@ -383,7 +420,7 @@ static CMSampleBufferRef FLTCreateAudioSampleWithShiftedPts(CMSampleBufferRef sa
 - (void)reset {
     @synchronized(self) {
         for (int i = 0; i < _count; ++i) {
-            int idx = (_head + i) % 16;
+            int idx = (_head + i) % kFLTAudioDelayRingCapacity;
             if (_ring[idx]) {
                 CFRelease(_ring[idx]);
                 _ring[idx] = NULL;
@@ -540,7 +577,7 @@ static BOOL FLTIsBlockedHost(NSString *host) {
     while ([lower hasSuffix:@"."]) {
         lower = [lower substringToIndex:lower.length - 1];
     }
-    if (lower.length == 0) return YES;
+    if (lower.length == 0 || [lower containsString:@".."]) return YES;
     if ([lower isEqualToString:@"localhost"] ||
         [lower hasSuffix:@".localhost"] ||
         [lower hasSuffix:@".local"] ||
@@ -551,7 +588,8 @@ static BOOL FLTIsBlockedHost(NSString *host) {
     const char *cHost = [lower UTF8String];
     if (!cHost) return YES;
     struct in_addr v4;
-    if (inet_pton(AF_INET, cHost, &v4) == 1) {
+    // v3.10.2 (#19): Also check inet_aton to catch Darwin IPv4 shorthands (127.1, 2130706433, 0x7f000001, 0177.1).
+    if (inet_pton(AF_INET, cHost, &v4) == 1 || inet_aton(cHost, &v4) == 1) {
         return FLTIsBlockedIPv4Address(&v4);
     }
     struct in6_addr v6;
@@ -570,14 +608,38 @@ static BOOL FLTIsBlockedHost(NSString *host) {
         if ((bytes[0] & 0xFE) == 0xFC) return YES;                           // fc00::/7 ULA
         if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80) return YES;       // fe80::/10 link-local
         if (bytes[0] == 0xFF) return YES;                                    // ff00::/8 multicast
-        BOOL isV4Mapped = YES;
+        // v3.10.2 (#19): Block embedded-IPv4 / transition prefixes (::/96, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 2002::/16, 2001::/32).
+        if (bytes[0] == 0x20 && bytes[1] == 0x02) return YES;                // 6to4 2002::/16
+        if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00) return YES; // Teredo 2001::/32
+        BOOL zero10 = YES;
         for (int i = 0; i < 10; ++i) {
-            if (bytes[i] != 0) { isV4Mapped = NO; break; }
+            if (bytes[i] != 0) { zero10 = NO; break; }
         }
-        if (isV4Mapped && bytes[10] == 0xFF && bytes[11] == 0xFF) {
+        if (zero10 && ((bytes[10] == 0x00 && bytes[11] == 0x00) || (bytes[10] == 0xFF && bytes[11] == 0xFF))) {
             struct in_addr mapped;
             memcpy(&mapped.s_addr, bytes + 12, 4);
             if (FLTIsBlockedIPv4Address(&mapped)) return YES;
+        }
+        BOOL zero8 = YES;
+        for (int i = 0; i < 8; ++i) {
+            if (bytes[i] != 0) { zero8 = NO; break; }
+        }
+        if (zero8 && bytes[8] == 0xFF && bytes[9] == 0xFF && bytes[10] == 0x00 && bytes[11] == 0x00) {
+            struct in_addr mapped;
+            memcpy(&mapped.s_addr, bytes + 12, 4);
+            if (FLTIsBlockedIPv4Address(&mapped)) return YES;                // SIIT ::ffff:0:0/96
+        }
+        if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B) {
+            if (bytes[4] == 0x00 && bytes[5] == 0x01) return YES;            // NAT64 local 64:ff9b:1::/48
+            BOOL nat64Zero = YES;
+            for (int i = 4; i < 12; ++i) {
+                if (bytes[i] != 0) { nat64Zero = NO; break; }
+            }
+            if (nat64Zero) {
+                struct in_addr mapped;
+                memcpy(&mapped.s_addr, bytes + 12, 4);
+                if (FLTIsBlockedIPv4Address(&mapped)) return YES;            // NAT64 well-known 64:ff9b::/96
+            }
         }
     }
     return NO;
@@ -825,24 +887,34 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
 }
 - (BOOL)prepareRenderer {
     if (_rendererChecked) return _context != nil;
-    // v3.9.13 (#24) + v3.9.15 (#23): Never touch Metal-backed CIContext or latch _rendererChecked while backgrounded.
+    // v3.9.13 (#24) + v3.9.15 (#23) + v3.10.2 (#17): Never touch Metal-backed CIContext or latch _rendererChecked while backgrounded.
     if ([self isEffectiveBackgrounded]) {
         return NO;
     }
-    _rendererChecked = YES;
     // 不做色彩管理：所有计算在伽马编码值上进行，与 Android 一致；显式给出全部选项以消除 iOS/macOS 默认值差异。
     CIContext *context = [CIContext contextWithOptions:@{
         kCIContextWorkingColorSpace: [NSNull null], kCIContextOutputColorSpace: [NSNull null],
         kCIContextWorkingFormat: @(kCIFormatRGBAh), kCIContextHighQualityDownsample: @NO,
         kCIContextCacheIntermediates: @NO}];
-    if (!context || !FLTLoadKernels() || ![self selfTestWithContext:context]) return NO;
+    if (!context || !FLTLoadKernels() || ![self selfTestWithContext:context]) {
+        if (![self isEffectiveBackgrounded]) {
+            _rendererChecked = YES;
+        }
+        return NO;
+    }
+    _rendererChecked = YES;
     _context = context;
     return YES;
 }
 // 平滑器只在采集队列（本方法的锁内）更新；tracker 代际号变化、尺寸变化或停止跟踪时就地重置。
 - (BOOL)smoothedGeometry:(float *)state presence:(float *)presence input:(CVPixelBufferRef)input config:(NSDictionary *)config {
     *presence = 0;
-    BOOL faceEnabled = FLTFaceTrackingWanted(config, !self.faceTrackingFailed);
+    id<FLTVideoEffectsMetalBackend> metal = self.metalBackend;
+    const BOOL externalFaceLayers = (metal != nil && metal.isReady &&
+        [metal respondsToSelector:@selector(hasExternalFaceAnchoredLayers)] &&
+        metal.hasExternalFaceAnchoredLayers);
+    BOOL faceEnabled = FLTFaceTrackingWanted(config, !self.faceTrackingFailed) ||
+        (!self.faceTrackingFailed && FLTActive(config) && externalFaceLayers);
     NSUInteger generation = _generation;
     NSInteger sampleTimestamp = 0;
     FLTFaceGeometry *target = [self.faceTracker geometryForPixelBuffer:input enabled:faceEnabled
@@ -878,10 +950,13 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
         BOOL tracked = [self smoothedGeometry:state presence:&presence input:input config:config];
         id<FLTVideoEffectsMetalBackend> metal = self.metalBackend;
         const BOOL metalReady = (metal != nil && metal.isReady);
-        // v3.9.10 (#28): Metal uses 478-pt MediaPipe landmarks directly (steep yaw >28 deg, edge faces, dual-face)
-        // so pure faceSlim/eyeEnlarge configs must NOT be gated out by legacy CoreImage FLTFaceGeometry.
+        // v3.9.10 (#28) + v3.10.2 (#9): Metal uses 478-pt MediaPipe landmarks directly and may hold
+        // external stickers / 3D AR / virtual background textures that must remain rendered on neutral sliders.
         const BOOL metalShapingReady = metalReady && !self.faceTrackingFailed && FLTShaping(config);
-        if (!FLTActive(config) || (FLTNeutralParameters(config) && !((tracked && FLTShaping(config)) || metalShapingReady))) {
+        const BOOL hasExternalLayers = metalReady &&
+            [metal respondsToSelector:@selector(hasActiveExternalLayers)] &&
+            metal.hasActiveExternalLayers;
+        if (!FLTActive(config) || (FLTNeutralParameters(config) && !hasExternalLayers && !((tracked && FLTShaping(config)) || metalShapingReady))) {
             _activeFrameDelayFrames = 0;
             if (metalReady) {
                 // v3.9.13 (#22): Distinguish temporary compareOriginal toggle (preserve GPU LUT/VBG/AR assets

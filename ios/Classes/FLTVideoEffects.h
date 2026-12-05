@@ -34,6 +34,8 @@ FOUNDATION_EXPORT const CGFloat FLTVideoEffectsGaussianWeights[9];
 @optional
 @property(atomic, assign) float bitrateRatio;
 @property(atomic, readonly) BOOL isBackgrounded;
+@property(nonatomic, readonly) BOOL hasActiveExternalLayers;
+@property(nonatomic, readonly) BOOL hasExternalFaceAnchoredLayers;
 - (void)setBackgrounded:(BOOL)backgrounded;
 - (void)waitUntilVisionIdle;
 - (void)setBypassed:(BOOL)bypassed;

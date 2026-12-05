@@ -4959,6 +4959,29 @@ void testV3916AuditPipelineFixes() {
         EXPECT_TRUE(unpackFlipY == 1);
         EXPECT_TRUE(unpackPremul == 1);
         EXPECT_TRUE(unpackBuf == 7);
+
+        // v3.10.2 (#1): Persistent external wrappers (e.g. startup makeup atlases & 3D LUT) and actively used
+        // external wrappers MUST NOT be evicted when >128 transient external textures pass through.
+        const TextureId atlasId = wgl.wrapExternalTexture(500, true);
+        const TextureId hotTransientId = wgl.wrapExternalTexture(501, false);
+        const TextureId coldTransientId = wgl.wrapExternalTexture(502, false);
+        for (uint32_t h = 1000; h < 1200; ++h) {
+            if ((h % 16) == 0) {
+                // Touch hotTransientId periodically so LRU keeps it alive while coldTransientId gets evicted.
+                EXPECT_TRUE(wgl.unwrapWebGlTexture(hotTransientId) == 501u);
+            }
+            const TextureId tid = wgl.wrapExternalTexture(h, false);
+            EXPECT_TRUE(tid != kInvalidTexture);
+        }
+        EXPECT_TRUE(wgl.unwrapWebGlTexture(atlasId) == 500u);
+        EXPECT_TRUE(wgl.unwrapWebGlTexture(hotTransientId) == 501u);
+        EXPECT_TRUE(wgl.unwrapWebGlTexture(coldTransientId) == 0u);
+        // Unpinning allows eventual LRU reclamation once idle.
+        wgl.unpinExternalTexture(atlasId);
+        for (uint32_t h = 2000; h < 2200; ++h) {
+            wgl.wrapExternalTexture(h, false);
+        }
+        EXPECT_TRUE(wgl.unwrapWebGlTexture(atlasId) == 0u);
     }
 }
 

@@ -102,7 +102,8 @@ public:
     bool supportsHalfFloatColorBuffer() const { return colorBufferFloatExt_; }
 
     /** Wrap an external WebGLTexture ID (e.g. uploaded from HTMLVideoElement / VideoFrame). */
-    TextureId wrapExternalTexture(uint32_t webglTexId);
+    TextureId wrapExternalTexture(uint32_t webglTexId, bool persistent = false);
+    void unpinExternalTexture(TextureId tex);
     uint32_t unwrapWebGlTexture(TextureId tex) const;
 
     RenderTargetId createRenderTarget(int width, int height, TextureFormat format) override;
@@ -148,6 +149,8 @@ private:
     struct TexRecord {
         uint32_t glTex = 0;
         bool external = false;
+        bool persistent = false;
+        mutable uint64_t lastUseTick = 0;
     };
     struct BufRecord {
         uint32_t glBuf = 0;
@@ -166,6 +169,7 @@ private:
     bool colorBufferFloatExt_ = false;
     bool passValid_ = false;
     uint32_t nextId_ = 1;
+    mutable uint64_t lruTick_ = 0;
     uint32_t quadVbo_ = 0;
     std::array<ProgramCache, static_cast<size_t>(ShaderId::kCount)> programs_{};
     std::unordered_map<RenderTargetId, RtRecord> rts_;

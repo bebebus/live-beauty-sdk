@@ -291,7 +291,10 @@ livebeauty::BackgroundMode resolveBackgroundModeForConfig(
     }
     if (config[@"backgroundMode"]) {
         const auto explicitMode = livebeauty::parseBackgroundMode(dictString(config, @"backgroundMode", "none"));
-        if (explicitMode != livebeauty::BackgroundMode::kNone) {
+        if (explicitMode == livebeauty::BackgroundMode::kBlur) {
+            return explicitMode;
+        }
+        if (explicitMode != livebeauty::BackgroundMode::kNone && hasVbgTex) {
             return explicitMode;
         }
     }
@@ -518,7 +521,7 @@ static bool isSafeRemoteLutUrl(NSURL* url) {
     while ([lower hasSuffix:@"."]) {
         lower = [lower substringToIndex:lower.length - 1];
     }
-    if (lower.length == 0) return false;
+    if (lower.length == 0 || [lower containsString:@".."]) return false;
     if ([lower isEqualToString:@"localhost"] ||
         [lower hasSuffix:@".localhost"] ||
         [lower hasSuffix:@".local"] ||
@@ -529,7 +532,8 @@ static bool isSafeRemoteLutUrl(NSURL* url) {
     const char* cHost = [lower UTF8String];
     if (!cHost) return false;
     struct in_addr v4;
-    if (inet_pton(AF_INET, cHost, &v4) == 1) {
+    // v3.10.2 (#19): Also check inet_aton for Darwin IPv4 shorthands (127.1, 2130706433, 0x7f000001, 0177.1).
+    if (inet_pton(AF_INET, cHost, &v4) == 1 || inet_aton(cHost, &v4) == 1) {
         return !isBlockedIPv4Address(&v4);
     }
     struct in6_addr v6;
@@ -544,12 +548,32 @@ static bool isSafeRemoteLutUrl(NSURL* url) {
         if ((bytes[0] & 0xFE) == 0xFC) return false;
         if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80) return false;
         if (bytes[0] == 0xFF) return false;
-        bool isV4Mapped = true;
-        for (int i = 0; i < 10; ++i) { if (bytes[i] != 0) { isV4Mapped = false; break; } }
-        if (isV4Mapped && bytes[10] == 0xFF && bytes[11] == 0xFF) {
+        // v3.10.2 (#19): Block embedded-IPv4 / transition prefixes (::/96, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 2002::/16, 2001::/32).
+        if (bytes[0] == 0x20 && bytes[1] == 0x02) return false;
+        if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00) return false;
+        bool zero10 = true;
+        for (int i = 0; i < 10; ++i) { if (bytes[i] != 0) { zero10 = false; break; } }
+        if (zero10 && ((bytes[10] == 0x00 && bytes[11] == 0x00) || (bytes[10] == 0xFF && bytes[11] == 0xFF))) {
             struct in_addr mapped;
             std::memcpy(&mapped.s_addr, bytes + 12, 4);
             if (isBlockedIPv4Address(&mapped)) return false;
+        }
+        bool zero8 = true;
+        for (int i = 0; i < 8; ++i) { if (bytes[i] != 0) { zero8 = false; break; } }
+        if (zero8 && bytes[8] == 0xFF && bytes[9] == 0xFF && bytes[10] == 0x00 && bytes[11] == 0x00) {
+            struct in_addr mapped;
+            std::memcpy(&mapped.s_addr, bytes + 12, 4);
+            if (isBlockedIPv4Address(&mapped)) return false;
+        }
+        if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B) {
+            if (bytes[4] == 0x00 && bytes[5] == 0x01) return false;
+            bool nat64Zero = true;
+            for (int i = 4; i < 12; ++i) { if (bytes[i] != 0) { nat64Zero = false; break; } }
+            if (nat64Zero) {
+                struct in_addr mapped;
+                std::memcpy(&mapped.s_addr, bytes + 12, 4);
+                if (isBlockedIPv4Address(&mapped)) return false;
+            }
         }
     }
     return true;
@@ -920,14 +944,15 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                                           object:nil queue:nil usingBlock:^(__unused NSNotification* note) {
             FLTLiveBeautyMetalEngine* s = weakSelf;
             if (!s) return;
-            s->_backgroundStateExplicit.store(true, std::memory_order_release);
-            s->_inBackground.store(true, std::memory_order_release);
             FLTVisionTracker* vt = nil;
-            // v3.9.13 (#24) + v3.10.1 (#27): Bump _trackingEpoch and reset FrameDelayRing & temporal history.
+            // v3.9.13 (#24) + v3.10.1 (#27) + v3.10.2 (#18): Synchronize _inBackground & _visionTracker under _mutex.
             {
                 std::lock_guard<std::mutex> guard(s->_mutex);
+                s->_backgroundStateExplicit.store(true, std::memory_order_release);
+                s->_inBackground.store(true, std::memory_order_release);
                 ++s->_trackingEpoch;
                 vt = s->_visionTracker;
+                [vt setBackgrounded:YES];
                 if (s->_device) s->_device->flush();
                 if (s->_engine) s->_engine->resetTracking();
                 s->_hasSemanticMulticlass = false;
@@ -936,21 +961,21 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                 s->_synthHairStampMs = livebeauty::kTimeInvalid;
                 s->_lastBodyPoseMs = INT64_MIN;
             }
-            [vt setBackgrounded:YES];
             [vt reset];
         }];
         _bgObserver = [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
                                       object:nil queue:nil usingBlock:^(__unused NSNotification* note) {
             FLTLiveBeautyMetalEngine* s = weakSelf;
             if (!s) return;
-            s->_backgroundStateExplicit.store(true, std::memory_order_release);
-            s->_inBackground.store(true, std::memory_order_release);
             FLTVisionTracker* vt = nil;
-            // v3.9.11 (#19) + v3.10.1 (#27): Bump _trackingEpoch and reset temporal/delay-ring/Vision history.
+            // v3.9.11 (#19) + v3.10.1 (#27) + v3.10.2 (#18): Synchronize _inBackground & _visionTracker under _mutex.
             {
                 std::lock_guard<std::mutex> guard(s->_mutex);
+                s->_backgroundStateExplicit.store(true, std::memory_order_release);
+                s->_inBackground.store(true, std::memory_order_release);
                 ++s->_trackingEpoch;
                 vt = s->_visionTracker;
+                [vt setBackgrounded:YES];
                 if (s->_device) s->_device->flush();
                 if (s->_engine) s->_engine->resetTracking();
                 s->_hasSemanticMulticlass = false;
@@ -960,7 +985,6 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                 s->_lastBodyPoseMs = INT64_MIN;
                 if (s->_textureCache) CVMetalTextureCacheFlush(s->_textureCache, 0);
             }
-            [vt setBackgrounded:YES];
             [vt reset];
             // v3.9.14 (#20): Wait outside _mutex for any in-flight Vision ANE/Metal work to finish
             // before DidEnterBackground returns so iOS never SIGKILLs the app for background GPU work.
@@ -991,11 +1015,12 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         if (![NSThread isMainThread]) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 FLTLiveBeautyMetalEngine* s = weakSelf;
-                if (!s || s->_backgroundStateExplicit.load(std::memory_order_acquire)) return;
+                if (!s) return;
                 BOOL bg = ([UIApplication sharedApplication].applicationState != UIApplicationStateActive);
+                std::lock_guard<std::mutex> guard(s->_mutex);
+                if (s->_backgroundStateExplicit.load(std::memory_order_acquire)) return;
                 s->_inBackground.store(bg == YES, std::memory_order_release);
-                FLTVisionTracker* vt = [s copyVisionTracker];
-                [vt setBackgrounded:bg];
+                [s->_visionTracker setBackgrounded:bg];
             });
         }
 #endif
@@ -1014,19 +1039,17 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
             CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, localDevice->nativeDevice(), nullptr, &localCache);
             localTracker = [[FLTVisionTracker alloc] init];
         }
-        bool bgAfterInit = false;
         {
             std::lock_guard<std::mutex> lock(_mutex);
             _device = std::move(localDevice);
             _engine = std::move(localEngine);
             _textureCache = localCache;
             _visionTracker = localTracker;
+            if (localTracker) {
+                [localTracker setBackgrounded:_inBackground.load(std::memory_order_acquire) ? YES : NO];
+            }
             const bool isReadyNow = (_device && _device->isReady() && _engine != nullptr);
             _ready.store(isReadyNow, std::memory_order_release);
-            bgAfterInit = _inBackground.load(std::memory_order_acquire);
-        }
-        if (localTracker && bgAfterInit) {
-            [localTracker setBackgrounded:YES];
         }
         _thermalObserver = [[NSNotificationCenter defaultCenter]
             addObserverForName:NSProcessInfoThermalStateDidChangeNotification
@@ -1057,22 +1080,41 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     [self setBackgrounded:backgrounded];
 }
 
+- (BOOL)hasActiveExternalLayers {
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (_assets.virtualBgTex != livebeauty::rhi::kInvalidTexture) return YES;
+    if (_ownedArTex != livebeauty::rhi::kInvalidTexture) return YES;
+    for (const auto& t : _ar3dWrappedTex) {
+        if (t != livebeauty::rhi::kInvalidTexture) return YES;
+    }
+    for (const auto& t : _stickerWrappedTex) {
+        if (t != livebeauty::rhi::kInvalidTexture) return YES;
+    }
+    return NO;
+}
+
+- (BOOL)hasExternalFaceAnchoredLayers {
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (_ownedArTex != livebeauty::rhi::kInvalidTexture) return YES;
+    for (const auto& t : _ar3dWrappedTex) {
+        if (t != livebeauty::rhi::kInvalidTexture) return YES;
+    }
+    for (const auto& t : _stickerWrappedTex) {
+        if (t != livebeauty::rhi::kInvalidTexture) return YES;
+    }
+    return NO;
+}
+
 - (void)setBackgrounded:(BOOL)backgrounded {
-    _backgroundStateExplicit.store(true, std::memory_order_release);
-    FLTVisionTracker* vt = [self copyVisionTracker];
     if (backgrounded) {
+        std::lock_guard<std::mutex> guard(_mutex);
+        _backgroundStateExplicit.store(true, std::memory_order_release);
         _inBackground.store(true, std::memory_order_release);
-        [vt setBackgrounded:YES];
+        [_visionTracker setBackgrounded:YES];
         return;
     }
-    // v3.10.1 (#28): Always clear transient VBG video failure latch & interrupted reader BEFORE
-    // clearing _inBackground so host active observers and _activeObserver never race.
-    {
-        std::lock_guard<std::mutex> guard(_mutex);
-        _vbgFailedKey.clear();
-        _vbgConsecutiveFailures = 0;
-        _lastVbgTickMs = INT64_MIN;
-    }
+    // v3.10.1 (#28) + v3.10.2 (#18): Reset transient VBG failure state and flip _inBackground + _visionTracker
+    // atomically under _mutex so concurrent background/foreground transitions can never desync Vision.
     if (_vbgQueue) {
         FLTLiveBeautyMetalEngine* __weak weakSelf = self;
         dispatch_async(_vbgQueue, ^{
@@ -1085,8 +1127,15 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
             }
         });
     }
-    [vt setBackgrounded:NO];
-    _inBackground.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> guard(_mutex);
+        _backgroundStateExplicit.store(true, std::memory_order_release);
+        _vbgFailedKey.clear();
+        _vbgConsecutiveFailures = 0;
+        _lastVbgTickMs = INT64_MIN;
+        [_visionTracker setBackgrounded:NO];
+        _inBackground.store(false, std::memory_order_release);
+    }
 }
 
 - (void)waitUntilVisionIdle {
@@ -1287,7 +1336,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
             CGImageRef img = [self createPngImageNamed:file inBundle:bundle];
             [self setAssetImage:img forSlot:@"lut"];
             if (img) CGImageRelease(img);
-        } else if ([lutUrl hasPrefix:@"https://"]) {
+        } else if ([[lutUrl lowercaseString] hasPrefix:@"https://"]) {
             // Immediately clear previous LUT so built-in LUT never bleeds while remote LUT downloads
             [self setAssetImage:nullptr forSlot:@"lut"];
             NSURL* remoteUrl = [NSURL URLWithString:lutUrl];
@@ -1965,17 +2014,26 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                      sampleTsMs:(int64_t)sampleTsMs
                   expectedEpoch:(uint64_t)expectedEpoch {
     if (!self.isReady || !planes || width <= 0 || height <= 0 || validW <= 0 || validH <= 0) return NO;
-    // v3.10.1 (#27): Validate tracking epoch & foreground state under _mutex so late Vision
-    // multiclass callbacks cannot re-poison _hasSemanticMulticlass after resetTracking or backgrounding.
-    std::lock_guard<std::mutex> lock(_mutex);
-    if (!_engine) return NO;
-    if (expectedEpoch != UINT64_MAX &&
-        (_trackingEpoch != expectedEpoch || _inBackground.load(std::memory_order_acquire))) {
-        return NO;
+    // v3.10.1 (#27) + v3.10.2 (#33): Pre-check epoch under short _mutex lock, run CPU 6-class resampling
+    // outside _mutex (LiveBeautyEngine uses internal auxMutex_/mapperMutex_), then re-verify epoch before committing.
+    livebeauty::LiveBeautyEngine* eng = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        eng = _engine.get();
+        if (!eng) return NO;
+        if (expectedEpoch != UINT64_MAX &&
+            (_trackingEpoch != expectedEpoch || _inBackground.load(std::memory_order_acquire))) {
+            return NO;
+        }
     }
-    const bool ok = _engine->submitMulticlass6PlanarRegion(
+    const bool ok = eng->submitMulticlass6PlanarRegion(
         planes, width, height, padX, padY, validW, validH, sampleTsMs);
     if (ok) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (expectedEpoch != UINT64_MAX &&
+            (_trackingEpoch != expectedEpoch || _inBackground.load(std::memory_order_acquire))) {
+            return NO;
+        }
         _hasSemanticMulticlass = true;
         _lastMulticlassSubmitMs = sampleTsMs;
     }

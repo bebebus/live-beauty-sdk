@@ -1,21 +1,7 @@
-# Bebebus Live Beauty SDK 公共 API 保留规则（供集成方开启 R8 fullMode 时直接消费）。
--keep public class io.bebebus.livebeauty.LiveBeautyProcessor { public *; }
--keep public class io.bebebus.livebeauty.LiveBeautyPresets { public *; }
--keep public class io.bebebus.livebeauty.VirtualBackgroundMode { public *; }
--keep public class io.bebebus.livebeauty.StickerAnchor { public *; }
--keep public class io.bebebus.livebeauty.LiveBeautySticker { public *; }
--keep public class io.bebebus.livebeauty.Ar3dAnchor { public *; }
--keep public class io.bebebus.livebeauty.Ar3dMeshPreset { public *; }
--keep public class io.bebebus.livebeauty.LiveBeautyAr3dAccessory { public *; }
--keep public class io.bebebus.livebeauty.LiveBeautyGesture { public *; }
--keep public class io.bebebus.livebeauty.BeautyPerfStats { public *; }
--keep public class io.bebebus.livebeauty.NativeBeautyBridge { *; }
--keep public class io.bebebus.livebeauty.BeautyEngine { public *; }
--keep public class io.bebebus.livebeauty.VideoEffectsConfig { public *; }
--keep public class io.bebebus.livebeauty.VideoEffectsConfig$Companion { public *; }
--keep public class io.bebebus.livebeauty.VideoEffectsFilter { public *; }
--keep public class io.bebebus.livebeauty.BaseFilterRender { public *; }
--keep public class io.bebebus.livebeauty.GlUtil { public *; }
+# Bebebus Live Beauty SDK JNI 入口保留规则（v3.10.2 #25）：
+# 仅对 JNI 原生符号类 NativeBeautyBridge 与反射运行时使用 -keep；
+# 纯 Kotlin/Java 公共类由 R8 按宿主实际引用可达性自动保留或裁剪，避免在仅消费 JNI/模型的宿主中强制保活整套未用管线。
+-keep class io.bebebus.livebeauty.NativeBeautyBridge { *; }
 
 # MediaPipe 0.10.35 JNI 按类名/成员访问 Graph/Packet 及生成的任务类型；
 # Graph 静态初始化的 Flogger 依赖调用栈形态，禁止对这些库内联/改名。

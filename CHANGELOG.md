@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.10.2] - 2026-12-05
+
+### Fixed
+- **C++ RHI & JNI (`GlesDevice`, `WebGl2Device`, `live_beauty_jni.cpp`)**:
+  - Added persistent external texture pinning (`wrapExternalTexture(..., persistent=true)` + `unpinExternalTexture(...)`) and true LRU eviction (`lastUseTick`) for transient external textures (128 cap) and external FBOs (32 cap) in both GLES and WebGL2 backends, preventing long-lived LUT, makeup, virtual background, sticker, and AR3D texture wrappers from being evicted under streaming churn (`#1`).
+- **Android SDK, ProGuard & Flutter Android Plugin (`LiveBeautyCppEngine`, `VideoEffectsFilter`, `LiveBeautyProcessor`, `VideoEffectsConfig`, `LutLoader`, `VideoBackgroundPlayer`, `consumer-rules.pro`, `LiveBeautySdkPlugin.kt`, `flutter/android/build.gradle`)**:
+  - Wired `VideoEffectsConfig.preferHalfFloat` end-to-end into `nativeSetHairStyle` and fixed `LiveBeautyCppEngine.processOes` bypass (`!enabled`) and original-compare (`compareOriginal`) routing (`#10`, `#13`).
+  - Guarded `VideoEffectsFilter` external load-level sync and `currentLoadLevel()` exception safety, passed explicit `lutLoader.restart { ... }` + `reportLoadLevel` on fallback, and released `makeupPass` in non-GL `release()` (`#11`).
+  - Added `LiveBeautyProcessor.destroy(contextAlive = false)`, routed `dispose` through it, exposed active C++ `latencyFrames`, and reported deduplicated load-reduced state (`#12`, `#13`).
+  - Hardened `LutLoader` SSRF host validation against trailing FQDN dots and consecutive `..` (`#14`), saved/restored full GL state in `VideoBackgroundPlayer` (`#15`), auto-detected monorepo vs standalone AAR mode with explicit `androidx.annotation` in `flutter/android/build.gradle` (`#16`), and narrowed `consumer-rules.pro` to keep only JNI entry class `NativeBeautyBridge` so R8 can tree-shake unused wrapper classes (`#25`).
+- **iOS SDK & Flutter iOS Plugin (`FLTVideoEffects`, `FLTLiveBeautyMetalEngine`, `LiveBeautySdkPlugin.m`)**:
+  - Expanded `FLTAudioDelayQueue` ring capacity from 16 to 64 and force-emitted the oldest buffered sample when full instead of silently dropping audio packets (`#2`).
+  - Fixed iOS virtual background & face-tracking gating (`hasActiveExternalLayers`, `hasExternalFaceAnchoredLayers`, `backgroundMode` / `backgroundBlur` / `chromaKeyEnabled` checks, dropped unimplemented `gestureEffects` from `FLTBodyOrBgWanted`, and fixed `resolveBackgroundModeForConfig` texture guard) (`#9`, `#10`).
+  - Fixed `FLTVideoEffects.prepareRenderer` so `_rendererChecked` is set only after self-test and never latches permanent failure during background transitions (`#17`), synchronized `_inBackground`/`_backgroundStateExplicit`/`_visionTracker` atomically under `_mutex` in `FLTLiveBeautyMetalEngine` (`#18`), split CPU 6-class mask resampling out of `_mutex` (`#33`), and hardened SSRF checks (`inet_aton` non-standard IPv4 forms, `..`, IPv6-embedded IPv4 prefixes, and case-insensitive `https://`) (`#19`).
+  - Kept Flutter iOS `_pipelineOptions` empty by default so zero-lag `FrameDelayRing` remains enabled, applied explicit `maxFaces`/`virtualBgState` overrides unconditionally, and forwarded Metal load/body/low-light status callbacks to active event sinks (`#7`, `#8`).
+
 ## [3.10.1] - 2026-12-05
 
 ### Fixed

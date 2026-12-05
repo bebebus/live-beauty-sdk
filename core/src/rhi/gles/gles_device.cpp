@@ -214,53 +214,78 @@ void GlesDevice::eraseStaleExternalFramebuffer(uint32_t fbo) {
     }
 }
 
-TextureId GlesDevice::wrapExternalTexture(uint32_t glTexId) {
+TextureId GlesDevice::wrapExternalTexture(uint32_t glTexId, bool persistent) {
     if (glTexId == 0) return kInvalidTexture;
-    // v3.9.13 (#13) + v3.9.16 (#19): Prefer active internal TextureId on GL name reuse; bound external wrappers.
+    // v3.9.13 (#13) + v3.9.16 (#19) + v3.10.2 (#1): Prefer active internal TextureId on GL name reuse;
+    // protect persistent asset wrappers (makeup atlases, LUT, VBG, stickers, AR3D) and use true LRU for transient ones.
     for (const auto& [id, rec] : textures_) {
         if (!rec.external && rec.glTex == glTexId) return id;
     }
-    size_t extCount = 0;
-    TextureId oldestExt = kInvalidTexture;
-    for (const auto& [id, rec] : textures_) {
+    size_t transientCount = 0;
+    TextureId lruVictim = kInvalidTexture;
+    uint64_t lruMinTick = UINT64_MAX;
+    for (auto& [id, rec] : textures_) {
         if (rec.external) {
-            if (rec.glTex == glTexId) return id;
-            ++extCount;
-            if (oldestExt == kInvalidTexture || id < oldestExt) oldestExt = id;
+            if (rec.glTex == glTexId) {
+                if (persistent) rec.persistent = true;
+                rec.lastUseTick = ++lruTick_;
+                return id;
+            }
+            if (!rec.persistent) {
+                ++transientCount;
+                if (lruVictim == kInvalidTexture || rec.lastUseTick < lruMinTick) {
+                    lruVictim = id;
+                    lruMinTick = rec.lastUseTick;
+                }
+            }
         }
     }
-    if (extCount >= 128 && oldestExt != kInvalidTexture) {
-        textures_.erase(oldestExt);
+    if (!persistent && transientCount >= 128 && lruVictim != kInvalidTexture) {
+        textures_.erase(lruVictim);
     }
     const TextureId id = nextId_++;
-    textures_[id] = TexRecord{glTexId, true};
+    textures_[id] = TexRecord{glTexId, true, persistent, ++lruTick_};
     return id;
+}
+
+void GlesDevice::unpinExternalTexture(TextureId tex) {
+    auto it = textures_.find(tex);
+    if (it != textures_.end() && it->second.external) {
+        it->second.persistent = false;
+    }
 }
 
 uint32_t GlesDevice::unwrapGlTexture(TextureId tex) const {
     auto it = textures_.find(tex);
-    return (it != textures_.end()) ? it->second.glTex : 0u;
+    if (it == textures_.end()) return 0u;
+    it->second.lastUseTick = ++lruTick_;
+    return it->second.glTex;
 }
 
 RenderTargetId GlesDevice::wrapExternalFramebuffer(uint32_t glFboId, int width, int height) {
     size_t extCount = 0;
-    RenderTargetId oldestExt = kInvalidRenderTarget;
+    RenderTargetId lruVictim = kInvalidRenderTarget;
+    uint64_t lruMinTick = UINT64_MAX;
     for (auto& [id, rec] : rts_) {
         if (rec.external) {
             if (rec.fbo == glFboId) {
                 rec.width = width;
                 rec.height = height;
+                rec.lastUseTick = ++lruTick_;
                 return id;
             }
             ++extCount;
-            if (oldestExt == kInvalidRenderTarget || id < oldestExt) oldestExt = id;
+            if (lruVictim == kInvalidRenderTarget || rec.lastUseTick < lruMinTick) {
+                lruVictim = id;
+                lruMinTick = rec.lastUseTick;
+            }
         }
     }
-    if (extCount >= 32 && oldestExt != kInvalidRenderTarget) {
-        rts_.erase(oldestExt);
+    if (extCount >= 32 && lruVictim != kInvalidRenderTarget) {
+        rts_.erase(lruVictim);
     }
     const RenderTargetId id = nextId_++;
-    rts_[id] = RtRecord{glFboId, kInvalidTexture, width, height, true};
+    rts_[id] = RtRecord{glFboId, kInvalidTexture, width, height, true, ++lruTick_};
     return id;
 }
 
@@ -772,6 +797,7 @@ void GlesDevice::beginPass(RenderTargetId rt, int viewportW, int viewportH, Load
     }
     passValid_ = true;
     frameGpuWorkEncoded_ = true;
+    it->second.lastUseTick = ++lruTick_;
     const uint32_t fbo = it->second.fbo;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glViewport(0, 0, viewportW, viewportH);

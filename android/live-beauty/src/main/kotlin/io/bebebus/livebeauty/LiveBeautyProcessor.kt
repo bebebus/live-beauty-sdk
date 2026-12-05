@@ -22,8 +22,10 @@ class LiveBeautyProcessor(
 ) : BeautyEngine {
 
     private val extLock = Any()
+    private val onLoadReducedCallback: (Int) -> Unit = onLoadReduced
     @Volatile private var activeCppEngine: LiveBeautyCppEngine? = null
     @Volatile private var lastOesSyncedConfig: VideoEffectsConfig? = null
+    @Volatile private var lastOesReportedLoad: Int = 0
 
     private var cachedVbgSet = false
     private var cachedVbgTex = 0
@@ -99,7 +101,8 @@ class LiveBeautyProcessor(
     )
 
     override val latencyFrames: Int
-        get() = ((filter.videoDelayMs + 16L) / 33L).toInt().coerceIn(0, EngineStamps.MAX_LATENCY_FRAMES)
+        get() = activeCppEngine?.latencyFrames?.coerceIn(0, EngineStamps.MAX_LATENCY_FRAMES)
+            ?: ((filter.videoDelayMs + 16L) / 33L).toInt().coerceIn(0, EngineStamps.MAX_LATENCY_FRAMES)
 
     /** 任意线程安全更新美颜参数快照。 */
     fun updateConfig(config: VideoEffectsConfig) {
@@ -225,7 +228,13 @@ class LiveBeautyProcessor(
             engine.configure(desired)
             lastOesSyncedConfig = desired
         }
-        return engine.processOes(oesTexture, stMatrix16, width, height, timestampNs)
+        val out = engine.processOes(oesTexture, stMatrix16, width, height, timestampNs)
+        val curLoad = engine.currentLoadLevel()
+        if (curLoad != lastOesReportedLoad) {
+            lastOesReportedLoad = curLoad
+            onLoadReducedCallback(curLoad)
+        }
+        return out
     }
 
     /** 切换前后置摄像头或重开预览时重置人脸/人像/美发跟踪代际。 */
@@ -256,6 +265,10 @@ class LiveBeautyProcessor(
             activeCppEngine.also { activeCppEngine = null }
         }
         lastOesSyncedConfig = null
+        if (lastOesReportedLoad != 0) {
+            lastOesReportedLoad = 0
+            onLoadReducedCallback(0)
+        }
         filter.release()
         if (contextAlive) {
             filter.releaseRenderTarget()
@@ -263,6 +276,12 @@ class LiveBeautyProcessor(
         // v3.9.13 (#2): Ensure C++ engine + 5 workers are always released even when contextAlive=false
         // or release() is invoked off the GL thread (onGlReleased is idempotent once handle == 0L).
         prevEngine?.let { try { it.onGlReleased(contextAlive) } catch (_: Exception) {} }
+    }
+
+    /** v3.10.2 (#12): Terminal teardown releasing GL resources and shutting down LutLoader executor. */
+    fun destroy(contextAlive: Boolean = false) {
+        onGlReleased(contextAlive)
+        filter.destroy()
     }
 }
 

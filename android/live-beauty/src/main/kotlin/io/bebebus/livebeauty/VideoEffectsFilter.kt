@@ -1385,6 +1385,7 @@ class VideoEffectsFilter(
         bodyTracker?.close()
         segmenter?.close()
         hairSegmenter?.close()
+        makeupPass.release()
         lutLoader.clearPending()
         // v3.9.6 (gpuperf-m2/cpuperf-m4): EGL 已销毁时无法触碰 GL 对象，但必须通知外部引擎关闭后台线程与热监控。
         engine?.let { try { it.onHostDetached() } catch (_: Exception) {} }
@@ -1542,7 +1543,9 @@ class VideoEffectsFilter(
         makeupPending = false
         lastProcessing = active
         val configured = try { engineSync.sync(external, value); true } catch (_: Exception) { failExternalEngine(value); false }
-        try { external.setHostLoadLevel(tier) } catch (_: Exception) {}
+        if (configured) {
+            try { external.setHostLoadLevel(tier) } catch (_: Exception) {}
+        }
         if (newFrame && stamp != 0L) engineStamps.push(stamp)
         var input = previousTexId
         var latency = 0
@@ -1565,7 +1568,8 @@ class VideoEffectsFilter(
         // 旁路（未处理、故障）时显示的就是本帧，内容时间即 stamp。
         contentStampNs = if (stamp == 0L) 0L else engineStamps.content(latency)
         videoDelayMs = ((stamp - contentStampNs) / 1_000_000L).coerceIn(0L, MAX_VIDEO_DELAY_MS)
-        pacing?.noteEffects(external.currentLoadLevel(), latency, false)
+        val reportedLoad = if (engine != null) try { external.currentLoadLevel() } catch (_: Exception) { 0 } else 0
+        pacing?.noteEffects(reportedLoad, latency, false)
         glBindFramebuffer(GL_FRAMEBUFFER, renderHandler.fboId[0])
         glViewport(0, 0, width, height)
         if (program != original) use(original)
@@ -1600,8 +1604,9 @@ class VideoEffectsFilter(
         engineDirectRendered = false
         failed?.let { try { it.onGlReleased(true) } catch (_: Exception) {} }
         if (value.enabled && value.lutUrl.isNotBlank()) {
-            lutLoader.request(value.lutUrl)
+            lutLoader.restart { config.let { if (it.enabled) it.lutUrl else "" } }
         }
+        reportLoadLevel(load.level)
     }
 
     /**

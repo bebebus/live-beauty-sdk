@@ -236,8 +236,9 @@ internal class LutLoader(
             if (!uri.scheme.equals("https", ignoreCase = true)) return false
             if (uri.userInfo != null) return false
             val rawHost = uri.host ?: return false
-            val host = rawHost.trim().lowercase().removePrefix("[").removeSuffix("]")
-            if (host.isEmpty() || host.length > 255) return false
+            // v3.10.2 (#14): Strip trailing FQDN dots so "localhost." / "foo.local." / "metadata.google.internal." cannot bypass SSRF checks.
+            val host = rawHost.trim().lowercase().removePrefix("[").removeSuffix("]").trimEnd('.')
+            if (host.isEmpty() || host.length > 255 || host.contains("..")) return false
             if (host == "localhost" || host.endsWith(".localhost") ||
                 host.endsWith(".local") || host.endsWith(".internal") ||
                 host == "metadata.google.internal"

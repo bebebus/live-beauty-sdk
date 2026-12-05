@@ -128,12 +128,21 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetAssets(
     jint eyeMakeupGlTex, jint contourHighlightGlTex, jint irisGlTex) {
     auto* handle = fromHandle(ptr);
     if (!handle) return;
-    handle->assets.lutTex = handle->device.wrapExternalTexture(static_cast<uint32_t>(lutGlTex));
-    handle->assets.blushAtlas = handle->device.wrapExternalTexture(static_cast<uint32_t>(blushGlTex));
-    handle->assets.eyebrowAtlas = handle->device.wrapExternalTexture(static_cast<uint32_t>(eyebrowGlTex));
-    handle->assets.eyeMakeupAtlas = handle->device.wrapExternalTexture(static_cast<uint32_t>(eyeMakeupGlTex));
-    handle->assets.contourHighlightAtlas = handle->device.wrapExternalTexture(static_cast<uint32_t>(contourHighlightGlTex));
-    handle->assets.irisAtlas = handle->device.wrapExternalTexture(static_cast<uint32_t>(irisGlTex));
+    auto rebindPersistent = [&](livebeauty::rhi::TextureId& slot, jint glTex) {
+        const auto next = (glTex != 0)
+            ? handle->device.wrapExternalTexture(static_cast<uint32_t>(glTex), true)
+            : livebeauty::rhi::kInvalidTexture;
+        if (slot != livebeauty::rhi::kInvalidTexture && slot != next) {
+            handle->device.unpinExternalTexture(slot);
+        }
+        slot = next;
+    };
+    rebindPersistent(handle->assets.lutTex, lutGlTex);
+    rebindPersistent(handle->assets.blushAtlas, blushGlTex);
+    rebindPersistent(handle->assets.eyebrowAtlas, eyebrowGlTex);
+    rebindPersistent(handle->assets.eyeMakeupAtlas, eyeMakeupGlTex);
+    rebindPersistent(handle->assets.contourHighlightAtlas, contourHighlightGlTex);
+    rebindPersistent(handle->assets.irisAtlas, irisGlTex);
     handle->engine.setAssets(handle->assets);
 }
 
@@ -143,7 +152,13 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetVirtualBackground(
     jint bgGlTex, jfloat bgAspect, jstring modeStr, jfloat strength) {
     auto* handle = fromHandle(ptr);
     if (!handle) return;
-    handle->assets.virtualBgTex = handle->device.wrapExternalTexture(static_cast<uint32_t>(bgGlTex));
+    const auto nextVbg = (bgGlTex != 0)
+        ? handle->device.wrapExternalTexture(static_cast<uint32_t>(bgGlTex), true)
+        : livebeauty::rhi::kInvalidTexture;
+    if (handle->assets.virtualBgTex != livebeauty::rhi::kInvalidTexture && handle->assets.virtualBgTex != nextVbg) {
+        handle->device.unpinExternalTexture(handle->assets.virtualBgTex);
+    }
+    handle->assets.virtualBgTex = nextVbg;
     handle->assets.virtualBgAspect = bgAspect;
     ++handle->assets.virtualBgGeneration;
     handle->engine.setAssets(handle->assets);
@@ -167,7 +182,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetSticker(
     livebeauty::math::StickerLayerConfig layer{};
     layer.enabled = (enabled == JNI_TRUE);
     layer.anchor = static_cast<livebeauty::math::StickerAnchor>(std::clamp(static_cast<int>(anchor), 0, 4));
-    layer.texture = handle->device.wrapExternalTexture(static_cast<uint32_t>(texGlId));
+    layer.texture = handle->device.wrapExternalTexture(static_cast<uint32_t>(texGlId), true);
     layer.scale = scale;
     layer.offsetX = offsetX;
     layer.offsetY = offsetY;
@@ -546,7 +561,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetAr3dAccessory(
     cfg.enabled = (enabled == JNI_TRUE);
     cfg.anchor = static_cast<livebeauty::math::Ar3dAnchor>(std::clamp(static_cast<int>(anchor), 0, 5));
     cfg.texture = (texGlId != 0)
-        ? handle->device.wrapExternalTexture(static_cast<uint32_t>(texGlId))
+        ? handle->device.wrapExternalTexture(static_cast<uint32_t>(texGlId), true)
         : livebeauty::rhi::kInvalidTexture;
     cfg.scale = scale;
     cfg.offsetX = offsetX;
@@ -578,7 +593,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetAr3dAccessoryEx(
     cfg.anchor = static_cast<livebeauty::math::Ar3dAnchor>(std::clamp(static_cast<int>(anchor), 0, 5));
     cfg.meshPreset = static_cast<livebeauty::math::Ar3dMeshPreset>(std::clamp(static_cast<int>(meshPreset), 0, 2));
     cfg.texture = (texGlId != 0)
-        ? handle->device.wrapExternalTexture(static_cast<uint32_t>(texGlId))
+        ? handle->device.wrapExternalTexture(static_cast<uint32_t>(texGlId), true)
         : livebeauty::rhi::kInvalidTexture;
     cfg.scale = scale;
     cfg.offsetX = offsetX;
@@ -725,7 +740,7 @@ static jboolean applyBundleInternal(
         livebeauty::bundle::BundleTextureResolver resolver = [&](const std::string& path) -> livebeauty::rhi::TextureId {
             for (const auto& kv : texTable) {
                 if (kv.first == path && kv.second != 0) {
-                    return handle->device.wrapExternalTexture(kv.second);
+                    return handle->device.wrapExternalTexture(kv.second, true);
                 }
             }
             return livebeauty::rhi::kInvalidTexture;

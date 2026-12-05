@@ -112,6 +112,8 @@ data class VideoEffectsConfig @JvmOverloads constructor(
     val colorTemp: Float = 0f,
     val colorTint: Float = 0f,
     val autoWhiteBalance: Float = 0f,
+    /** v3.10.2 (#10): 优先使用半精度浮点中间缓冲（设为 false 可规避部分 Mali/Adreno FP16 驱动瑕疵）。 */
+    val preferHalfFloat: Boolean = true,
 ) {
     /** 任意一项面部与颅顶网格微整处于非零状态。 */
     fun hasFaceReshape(): Boolean =
@@ -262,6 +264,9 @@ data class VideoEffectsConfig @JvmOverloads constructor(
                 colorTemp = signed("colorTemp"),
                 colorTint = signed("colorTint"),
                 autoWhiteBalance = unit("autoWhiteBalance", 0f),
+                preferHalfFloat = if (values.containsKey("preferHalfFloat")) {
+                    values["preferHalfFloat"] as? Boolean ?: error("invalid_effects")
+                } else true,
             )
         }
     }

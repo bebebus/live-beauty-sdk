@@ -361,7 +361,7 @@ internal class LiveBeautyCppEngine(
             val h = handle
             if (h == 0L || detached) return
             NativeBeautyBridge.nativeSetProOptions(h, config.relightStyle, config.performanceTier)
-            NativeBeautyBridge.nativeSetHairStyle(h, config.hairDye, config.hairDyeColor, config.hairShine, true)
+            NativeBeautyBridge.nativeSetHairStyle(h, config.hairDye, config.hairDyeColor, config.hairShine, config.preferHalfFloat)
             NativeBeautyBridge.nativeSetExpressionReactive(h, config.arExpressionTrigger)
             NativeBeautyBridge.nativeSetChromaKey(
                 h,
@@ -690,6 +690,16 @@ internal class LiveBeautyCppEngine(
             if (h == 0L || oesTexture == 0 || width <= 0 || height <= 0) return@synchronized 0
             val converted = NativeBeautyBridge.nativeConvertOesTo2D(h, oesTexture, stMatrix16, width, height)
             if (converted == 0) return@synchronized 0
+            // v3.10.2 (#13): Match VideoEffectsFilter.drawEngine state machine on direct OES path
+            // so disabled/compareOriginal frames properly release idle workers & skip full AI inference.
+            val cfg = currentConfig
+            if (!cfg.enabled) {
+                return@synchronized onBypassFrame(converted, width, height, timestampNs, clockMs())
+            }
+            if (cfg.compareOriginal) {
+                clearFaceBoundsIfActive()
+                return@synchronized passthroughLocked(converted, width, height, timestampNs)
+            }
             processInternalLocked(h, converted, width, height, timestampNs, dstFbo = 0)
         }
     }

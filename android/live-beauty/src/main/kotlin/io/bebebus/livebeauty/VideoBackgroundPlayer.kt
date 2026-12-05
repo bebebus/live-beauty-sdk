@@ -150,8 +150,18 @@ internal class VideoBackgroundPlayer {
 
         val prevFbo = IntArray(1)
         val prevVp = IntArray(4)
+        val prevProgram = IntArray(1)
+        val prevArrayBuf = IntArray(1)
+        val prevActiveTex = IntArray(1)
         glGetIntegerv(GL_FRAMEBUFFER_BINDING, prevFbo, 0)
         glGetIntegerv(GL_VIEWPORT, prevVp, 0)
+        glGetIntegerv(GL_CURRENT_PROGRAM, prevProgram, 0)
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, prevArrayBuf, 0)
+        glGetIntegerv(GL_ACTIVE_TEXTURE, prevActiveTex, 0)
+        val prevBlend = glIsEnabled(GL_BLEND)
+        val prevCull = glIsEnabled(GL_CULL_FACE)
+        val prevScissor = glIsEnabled(GL_SCISSOR_TEST)
+        val prevDepth = glIsEnabled(GL_DEPTH_TEST)
 
         return try {
             // v3.9.15 (#6): Serialize updateTexImage()/getTransformMatrix() with SurfaceTexture.release()
@@ -169,6 +179,10 @@ internal class VideoBackgroundPlayer {
             glViewport(0, 0, fboW, fboH)
             glDisable(GL_BLEND)
             glDisable(GL_CULL_FACE)
+            glDisable(GL_SCISSOR_TEST)
+            glDisable(GL_DEPTH_TEST)
+            // v3.10.2 (#15): Unbind host VBO before passing client-side FloatBuffer to glVertexAttribPointer.
+            glBindBuffer(GL_ARRAY_BUFFER, 0)
             glUseProgram(oesProgram)
 
             quadBuf.position(0)
@@ -193,6 +207,13 @@ internal class VideoBackgroundPlayer {
         } catch (_: Throwable) {
             false
         } finally {
+            glBindBuffer(GL_ARRAY_BUFFER, prevArrayBuf[0])
+            glUseProgram(prevProgram[0])
+            glActiveTexture(if (prevActiveTex[0] >= GL_TEXTURE0) prevActiveTex[0] else GL_TEXTURE0)
+            if (prevBlend) glEnable(GL_BLEND) else glDisable(GL_BLEND)
+            if (prevCull) glEnable(GL_CULL_FACE) else glDisable(GL_CULL_FACE)
+            if (prevScissor) glEnable(GL_SCISSOR_TEST) else glDisable(GL_SCISSOR_TEST)
+            if (prevDepth) glEnable(GL_DEPTH_TEST) else glDisable(GL_DEPTH_TEST)
             glBindFramebuffer(GL_FRAMEBUFFER, prevFbo[0])
             glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3])
         }
