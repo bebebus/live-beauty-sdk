@@ -961,4 +961,18 @@ class LiveBeautyCppEngineTest {
         assertEquals(2, LiveBeautyCppEngine.Companion.SharedThermalMonitor.currentLoadLevel())
         LiveBeautyCppEngine.Companion.SharedThermalMonitor.resetForTest()
     }
+
+    @Test
+    fun `v3_10_6 #6 onHostDetached idempotently releases thermal monitor without underflow`() {
+        LiveBeautyCppEngine.Companion.SharedThermalMonitor.resetForTest()
+        val engine = LiveBeautyCppEngine()
+        engine.attachThermalForTest()
+        assertEquals(1, LiveBeautyCppEngine.Companion.SharedThermalMonitor.activeRefCount())
+        engine.onHostDetached()
+        assertEquals(0, LiveBeautyCppEngine.Companion.SharedThermalMonitor.activeRefCount())
+        // Repeated detach must remain at 0 (no underflow)
+        engine.onHostDetached()
+        assertEquals(0, LiveBeautyCppEngine.Companion.SharedThermalMonitor.activeRefCount())
+        LiveBeautyCppEngine.Companion.SharedThermalMonitor.resetForTest()
+    }
 }

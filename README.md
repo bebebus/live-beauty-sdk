@@ -3,7 +3,7 @@
 > 中文 | [English](./README.en.md)
 
 [![CI](https://github.com/bebebus/live-beauty-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/bebebus/live-beauty-sdk/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Version-v3.10.5-1E88E5.svg)](./CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Version-v3.10.6-1E88E5.svg)](./CHANGELOG.md)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Free Forever](https://img.shields.io/badge/Commercial_Use-Free_Forever-2E7D32.svg)](#开源许可永久免费承诺与赞助)
 [![Live Demo: dh.video](https://img.shields.io/badge/在线体验-dh.video-FF4D6D?logo=googlechrome&logoColor=white)](https://dh.video)
@@ -73,20 +73,20 @@ live-beauty-sdk/
 │   ├── include/livebeauty/   # 数学核、RHI 抽象（GLES / Metal / WebGL2）、LiveBeautyEngine、Ar3dSolver、EffectBundleParser
 │   ├── src/                  # 纯 C++17 实现、RenderPipeline、35 套跨后端着色器（GLES/JNI、Metal/MSL、WebGL2）
 │   └── tests/                # CTest 数学单测、Mock RHI 管线测试、CPU 微基准与 macOS 真机 Metal GPU 像素门禁
-├── android/                  # Android 独立原生库（io.bebebus:live-beauty:3.10.5, minSdk 24, arm64-v8a/armeabi-v7a .so）
+├── android/                  # Android 独立原生库（io.bebebus:live-beauty:3.10.6, minSdk 24, arm64-v8a/armeabi-v7a .so）
 │   └── live-beauty/          # OpenGL ES 2.0/3.0 引擎、JNI 桥接、MediaPipe + ONNX Runtime 跟踪/6类语义/MODNet/手势、虚拟背景/AR 挂件管理与 41 套 JVM 单测
-├── ios/                      # iOS 独立原生库（LiveBeautySDK.podspec 3.10.5, iOS 15.0+）
+├── ios/                      # iOS 独立原生库（LiveBeautySDK.podspec 3.10.6, iOS 15.0+）
 │   ├── Classes/              # FLTLiveBeautyMetalEngine（Metal 满血）+ FLTVisionTracker（ANE + 6类语义）+ FLTFaceAnchorSelector + FLTVideoEffects（CoreImage 兼容）
 │   ├── Resources/            # 离线 face_landmarker.task + selfie_multiclass_256x256.tflite 模型
 │   └── Tests/                # macOS / iOS CoreImage 像素渲染、锚点筛选与平滑器回归测试
-├── flutter/                  # Flutter 跨端插件封装（live_beauty_sdk 3.10.5）
+├── flutter/                  # Flutter 跨端插件封装（live_beauty_sdk 3.10.6）
 │   ├── lib/                  # LiveBeautyConfig（87 项全量参数与 5 套预设）、LiveBeautyController、扩展类型与开源许可注册
 │   └── test/                 # Dart 契约、白名单校验与 MethodChannel 单元测试
 ├── reference/                # 跨端数学参考实现（beauty_ref.py）、黄金向量（beauty_vectors.json）与资产确定性生成器
 ├── _tooling/                 # 44+35 着色器无头 WebGL1 门禁、9 份离线模型 SHA256 校验、脱敏扫描与一键 8 门禁回归脚本
 ├── docs/                     # 接入配方（integration-recipes.md）与架构规划文档
 ├── ARCHITECTURE.md           # 渲染管线拓扑、统一 C++17 内核与微分同胚网格算法深度说明
-└── CHANGELOG.md              # 完整版本演进记录（v1.0.0 → v3.10.5）
+└── CHANGELOG.md              # 完整版本演进记录（v1.0.0 → v3.10.6）
 ```
 
 ---
@@ -95,7 +95,7 @@ live-beauty-sdk/
 
 ### 1. Android 原生接入（WebRTC / Agora / Zego / TRTC / CameraX）
 
-将 `android/live-beauty` 作为 Gradle 子模块引入（或通过 `maven-publish` 发布 / 直接使用 `live-beauty-release.aar`，坐标 `io.bebebus:live-beauty:3.10.5`）；同时请在宿主 App 的 `android/app/build.gradle.kts` 中配置 `androidResources { noCompress += listOf("task", "tflite", "onnx") }` 以确保随包模型可零拷贝 `mmap` 加载：
+将 `android/live-beauty` 作为 Gradle 子模块引入（或通过 `maven-publish` 发布 / 直接使用 `live-beauty-release.aar`，坐标 `io.bebebus:live-beauty:3.10.6`）；同时请在宿主 App 的 `android/app/build.gradle.kts` 中配置 `androidResources { noCompress += listOf("task", "tflite", "onnx") }` 以确保随包模型可零拷贝 `mmap` 加载：
 
 ```kotlin
 import io.bebebus.livebeauty.LiveBeautyPresets
@@ -145,7 +145,7 @@ beautyProcessor.onGlReleased(contextAlive = true)
 在 `Podfile` 中引入 Pod：
 
 ```ruby
-pod 'LiveBeautySDK', :git => 'https://github.com/bebebus/live-beauty-sdk.git', :tag => 'v3.10.5'
+pod 'LiveBeautySDK', :git => 'https://github.com/bebebus/live-beauty-sdk.git', :tag => 'v3.10.6'
 ```
 
 **推荐：使用统一 C++17 + Apple Metal 满血引擎（`FLTLiveBeautyMetalEngine`，与 Android 100% 特性对齐，零拷贝 `CVPixelBuffer` / `MTLTexture`）：**
@@ -190,7 +190,7 @@ dependencies:
     git:
       url: https://github.com/bebebus/live-beauty-sdk.git
       path: flutter
-      ref: v3.10.5
+      ref: v3.10.6
 ```
 
 通过 `LiveBeautyController` 实时驱动原生共享引擎（宿主原生插件可通过 `LiveBeautyEngineRegistry.sharedProcessor` / `LiveBeautySdkPlugin.sharedEffects` 直接消费帧）：

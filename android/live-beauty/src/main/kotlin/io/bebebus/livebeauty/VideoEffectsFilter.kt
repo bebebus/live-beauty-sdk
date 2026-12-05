@@ -393,7 +393,13 @@ class VideoEffectsFilter(
                     try { created.restorePacingState(savedEnginePacing) } catch (_: Exception) {}
                 }
                 engine = created
-                try { onExternalEngineAttached(created) } catch (_: Exception) {}
+                // v3.10.6 (#2): Dekker recheck — release() on UI thread may have seen engine == null mid-onGlCreated().
+                if (released) {
+                    engine = null
+                    try { created.onGlReleased(true) } catch (_: Exception) {}
+                } else {
+                    try { onExternalEngineAttached(created) } catch (_: Exception) {}
+                }
             } catch (_: Exception) {
                 engineHealthy = false
                 engine = null
@@ -407,7 +413,7 @@ class VideoEffectsFilter(
                 reportLoadLevel(load.level)
             }
         }
-        if (engine != null && engineHealthy) {
+        if (released || (engine != null && engineHealthy)) {
             lutLoader.clearPending()
         } else {
             lutLoader.restart { config.let { if (it.enabled) it.lutUrl else "" } }

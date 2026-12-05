@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.10.6] - 2026-12-05
+
+### 修复
+- **Android SDK（`LiveBeautyCppEngine`, `VideoEffectsFilter`）**：
+  - 修复 `VideoEffectsFilter.initGlFilter()` 创建外部引擎并写入 `engine` 引用后缺少并发 `released` 复核（Dekker 屏障），防止销毁期并发初始化造成 C++ 句柄、`SharedThermalMonitor` 及工作线程池永久泄漏；同步保护 `released` 时仅清空 `lutLoader` 待处理队列而不再重启（`#2`）。
+  - 为 `LiveBeautyCppEngine.lutLoader` 与 `virtualBgManager` 补充 `@Volatile` 跨线程安全发布；在 `teardownWorkersAndHandleLocked()` 内幂等释放 `SharedThermalMonitor`；在 `onGlCreated()` 锁内首尾核对 `lifecycleGen` 拦截并发 `onHostDetached()` 竞态，并补充 GL 上下文复建时的 `faceSampler` / 贴图与虚拟背景句柄清零（`#6`）。
+
 ## [3.10.5] - 2026-12-05
 
 ### 修复

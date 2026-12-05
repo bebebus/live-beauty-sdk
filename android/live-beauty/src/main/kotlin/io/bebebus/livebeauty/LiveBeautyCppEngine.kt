@@ -204,7 +204,8 @@ internal class LiveBeautyCppEngine(
     private var lastHairValidAtMs = Long.MIN_VALUE
     private var lastFullFrameProbeMs = Long.MIN_VALUE
 
-    private var lutLoader = LutLoader(lutCacheDir, lutAssets)
+    // v3.10.6 (#6): @Volatile ensures cross-thread safe publication when rebuilt in onGlCreated() and read in configure().
+    @Volatile private var lutLoader = LutLoader(lutCacheDir, lutAssets)
     private val lutPass = LutPass()
     private var lutHealthy = true
     private var lutFailed = ""
@@ -238,7 +239,8 @@ internal class LiveBeautyCppEngine(
 
     private val ar3dAccessories = arrayOfNulls<LiveBeautyAr3dAccessory>(MAX_STICKERS)
     @Volatile private var ar3dDirty = false
-    private var virtualBgManager = VirtualBackgroundManager()
+    // v3.10.6 (#6): @Volatile ensures cross-thread safe publication for lock-free requestStop() in onHostDetached().
+    @Volatile private var virtualBgManager = VirtualBackgroundManager()
     private val arAccessoryManager = ArAccessoryManager()
     private val expressionTrigger = FaceExpressionTrigger()
     @Volatile private var latestExpressionReaction = FaceExpressionTrigger.Reaction()
@@ -288,7 +290,8 @@ internal class LiveBeautyCppEngine(
         // and invoke nativeSetHardwareProfile(created, ...) inside lifecycleLock so a concurrent onHostDetached()
         // teardown cannot free `created` mid-initialization (C++ UAF).
         synchronized(lifecycleLock) {
-            lifecycleGen.incrementAndGet()
+            val createGen = lifecycleGen.incrementAndGet()
+            val vbgWasClosed = virtualBgManager.isClosed
             if (handle != 0L || virtualBgManager.isClosed || lutLoader.isReleased) {
                 teardownWorkersAndHandleLocked(contextAlive = false)
             }
@@ -311,6 +314,18 @@ internal class LiveBeautyCppEngine(
             lastHairStamp = Long.MIN_VALUE
             lastHairValidAtMs = Long.MIN_VALUE
             lastFullFrameProbeMs = Long.MIN_VALUE
+            blushTex = 0; eyebrowTex = 0; eyeMakeupTex = 0; contourTex = 0; irisTex = 0
+            maskTex = 0; maskW = 0; maskH = 0
+            lastAutoVbgMode = VirtualBackgroundMode.NONE
+            lastAutoVbgTex = 0
+            autoAr3dOwned = false
+            lastConfigMaxFaces = 1
+            if (vbgWasClosed) {
+                synchronized(extLock) {
+                    virtualBgTex = 0
+                    virtualBgMode = VirtualBackgroundMode.NONE
+                }
+            }
             faceCompletedMs = Long.MIN_VALUE
             hasFaceAnchor = false
             lastCameraStampNs = 0L
@@ -328,6 +343,7 @@ internal class LiveBeautyCppEngine(
                 faceIdleSinceMs = Long.MIN_VALUE
                 lastPoseHandShieldActive = false
                 clearStaged()
+                faceSampler.release()
                 faceSampler.deferred = false
                 val onAir = try { streaming() } catch (_: Exception) { false }
                 val keepLock = alignEngaged && onAir
@@ -356,8 +372,16 @@ internal class LiveBeautyCppEngine(
                 aiResidualDirty = (aiResidualTex != 0 && aiResidualStrength > 0f)
                 // P4: 自动上报 GPU 渲染器名 / CPU 核心数 / 总内存，供 C++17 DeviceTierPolicy 自动分级调度
                 NativeBeautyBridge.nativeSetHardwareProfile(created, renderer, cores, ramMb)
+                // v3.10.6 (#6): Reclaim immediately if onHostDetached() raced while onGlCreated() held lifecycleLock.
+                if (lifecycleGen.get() != createGen) {
+                    detached = true
+                    teardownWorkersAndHandleLocked(contextAlive = true)
+                }
             } catch (t: Throwable) {
                 releaseThermalMonitor()
+                if (lifecycleGen.get() != createGen) {
+                    detached = true
+                }
                 if (handle == created) {
                     teardownWorkersAndHandleLocked(contextAlive = true)
                 }
@@ -367,6 +391,8 @@ internal class LiveBeautyCppEngine(
     }
 
     private fun teardownWorkersAndHandleLocked(contextAlive: Boolean) {
+        // v3.10.6 (#6): Idempotently release thermal monitor in case acquireThermalMonitor() raced after onHostDetached().
+        releaseThermalMonitor()
         clearFaceBoundsIfActive()
         faceWorker?.close(); faceWorker = null
         bodyWorker?.close(); bodyWorker = null
