@@ -113,6 +113,7 @@ class LiveBeautyPerfStats {
     this.activePassesMask = 0,
     this.frameCount = 0,
     this.activeFaces = 0,
+    this.resolvedTier = 2,
   });
 
   final double lastFrameMs;
@@ -125,10 +126,13 @@ class LiveBeautyPerfStats {
   final int frameCount;
   final int activeFaces;
 
+  /// Resolved performance tier reported by native core (`1` = lite, `2` = standard, `3` = ultra).
+  final int resolvedTier;
+
   factory LiveBeautyPerfStats.fromMap(Map<Object?, Object?>? raw) {
     if (raw == null) return const LiveBeautyPerfStats();
     double d(String k) => (raw[k] as num?)?.toDouble() ?? 0.0;
-    int i(String k) => (raw[k] as num?)?.toInt() ?? 0;
+    int i(String k, [int fallback = 0]) => (raw[k] as num?)?.toInt() ?? fallback;
     return LiveBeautyPerfStats(
       lastFrameMs: d('lastFrameMs'),
       emaFrameMs: d('emaFrameMs'),
@@ -139,6 +143,7 @@ class LiveBeautyPerfStats {
       activePassesMask: i('activePassesMask'),
       frameCount: i('frameCount'),
       activeFaces: i('activeFaces'),
+      resolvedTier: i('resolvedTier', 2),
     );
   }
 }

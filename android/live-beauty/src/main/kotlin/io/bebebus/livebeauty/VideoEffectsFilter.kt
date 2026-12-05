@@ -5,6 +5,7 @@ import android.content.res.AssetManager
 import android.opengl.EGL14
 import android.opengl.EGLContext
 import android.opengl.GLES20.*
+import android.opengl.GLES30
 import android.os.SystemClock
 import android.os.Trace
 import java.nio.ByteBuffer
@@ -45,6 +46,9 @@ class VideoEffectsFilter(
     private val streaming: () -> Boolean = { false },
     /** 外部美颜引擎（SDK 接缝，见 BeautyEngine）；null 走内置自研管线。 */
     private val engineFactory: (() -> BeautyEngine)? = null,
+    /** v3.10.3 (#8): 外部引擎在 onGlCreated 成功上线与异常/回退/释放下线时的同步通知回调。 */
+    private val onExternalEngineAttached: (BeautyEngine) -> Unit = {},
+    private val onExternalEngineDetached: (BeautyEngine) -> Unit = {},
 ) : BaseFilterRender() {
     @Volatile var config = VideoEffectsConfig.original
         set(value) {
@@ -75,6 +79,10 @@ class VideoEffectsFilter(
     /** v3.9.14 (#10): 当前占位或已挂载的 GlInterface 实例；跨接口切换（预览 ↔ 后台离屏）必然命中重挂。 */
     private val attachedTarget = AtomicReference<Any?>(null)
     private var glContext: EGLContext? = null // 仅 GL 线程写；release 用它判断是否在本滤镜的活上下文里。
+    private var isEs3Context = false
+    private var savedHostVao = 0
+    private var savedHostVbo = 0
+    private var hostVertexStateSaved = false
     private var originalRetried = false
     private var context: Context? = null
     @Volatile private var tracker: FaceLandmarkTracker? = null
@@ -355,9 +363,13 @@ class VideoEffectsFilter(
             try { previousEngine?.snapshotPacingState() } catch (_: Exception) { null }
         } else null
         engine = null; engineHealthy = true; engineSync.reset(); engineStamps.reset()
-        previousEngine?.let { try { it.onGlReleased(false) } catch (_: Exception) {} }
+        previousEngine?.let { prev ->
+            try { prev.onGlReleased(false) } catch (_: Exception) {}
+            try { onExternalEngineDetached(prev) } catch (_: Exception) {}
+        }
         synchronized(loadReportLock) { released = false }
         glContext = EGL14.eglGetCurrentContext()
+        isEs3Context = probeEs3Context()
         this.context = context
         fallbackTexture = createFallbackTexture()
         original = build(VideoEffectsShaders.ORIGINAL)
@@ -375,9 +387,18 @@ class VideoEffectsFilter(
                     try { created.restorePacingState(savedEnginePacing) } catch (_: Exception) {}
                 }
                 engine = created
+                try { onExternalEngineAttached(created) } catch (_: Exception) {}
             } catch (_: Exception) {
-                created?.let { try { it.onGlReleased(true) } catch (_: Exception) {} }
-                failExternalEngine(config)
+                engineHealthy = false
+                engine = null
+                engineSync.reset()
+                engineStamps.reset()
+                engineDirectRendered = false
+                created?.let { c ->
+                    try { c.onGlReleased(true) } catch (_: Exception) {}
+                    try { onExternalEngineDetached(c) } catch (_: Exception) {}
+                }
+                reportLoadLevel(load.level)
             }
         }
         if (engine != null && engineHealthy) {
@@ -1257,6 +1278,8 @@ class VideoEffectsFilter(
         if (!healthy && original != 0 && program != original) use(original)
         val on = processing && healthy
         // 4. 合成：只设状态，glDrawArrays 由基类发出。先绑 unit 3、2、1 再绑 unit 0，最后 GL_TEXTURE0 处于激活。
+        // v3.10.3 (#11): 宿主共享 ES 3.0 VAO/VBO 时先切默认 VAO 并解绑 VBO，防止客户端 FloatBuffer 触发 GL_INVALID_OPERATION。
+        saveAndUnbindHostVertexState()
         glUseProgram(program)
         if (position >= 0) {
             vertices.position(0)
@@ -1325,6 +1348,7 @@ class VideoEffectsFilter(
     override fun disableResources() {
         if (position >= 0) glDisableVertexAttribArray(position)
         if (texture >= 0) glDisableVertexAttribArray(texture)
+        restoreHostVertexState()
         glActiveTexture(GL_TEXTURE3)
         glBindTexture(GL_TEXTURE_2D, 0)
         glActiveTexture(GL_TEXTURE2)
@@ -1370,8 +1394,12 @@ class VideoEffectsFilter(
             prePass.delete(); faceSampler.delete(); bodyPass.delete()
             denoisePass.delete(); lutPass.delete(); makeupPass.delete(); frameDelay.delete(); engaged = false
             lutLoader.clearPending()
-            engine?.let { try { it.onGlReleased(true) } catch (_: Exception) {} }
+            val activeEng = engine
             engine = null; engineSync.reset(); engineStamps.reset(); engineDirectRendered = false
+            activeEng?.let { prev ->
+                try { prev.onGlReleased(true) } catch (_: Exception) {}
+                try { onExternalEngineDetached(prev) } catch (_: Exception) {}
+            }
             if (fallbackTexture != 0) glDeleteTextures(1, intArrayOf(fallbackTexture), 0)
             if (composite != 0) glDeleteProgram(composite)
             if (original != 0) glDeleteProgram(original)
@@ -1385,7 +1413,8 @@ class VideoEffectsFilter(
         bodyTracker?.close()
         segmenter?.close()
         hairSegmenter?.close()
-        makeupPass.release()
+        // v3.10.3 (#17): 非 GL 线程仅取消后台贴图解码，不无锁篡改 GL 线程正在使用的句柄字段。
+        makeupPass.cancelPending()
         lutLoader.clearPending()
         // v3.9.6 (gpuperf-m2/cpuperf-m4): EGL 已销毁时无法触碰 GL 对象，但必须通知外部引擎关闭后台线程与热监控。
         engine?.let { try { it.onHostDetached() } catch (_: Exception) {} }
@@ -1573,6 +1602,7 @@ class VideoEffectsFilter(
         glBindFramebuffer(GL_FRAMEBUFFER, renderHandler.fboId[0])
         glViewport(0, 0, width, height)
         if (program != original) use(original)
+        saveAndUnbindHostVertexState()
         glUseProgram(program)
         if (position >= 0) {
             vertices.position(0)
@@ -1602,7 +1632,10 @@ class VideoEffectsFilter(
         engineSync.reset()
         engineStamps.reset()
         engineDirectRendered = false
-        failed?.let { try { it.onGlReleased(true) } catch (_: Exception) {} }
+        failed?.let { f ->
+            try { f.onGlReleased(true) } catch (_: Exception) {}
+            try { onExternalEngineDetached(f) } catch (_: Exception) {}
+        }
         if (value.enabled && value.lutUrl.isNotBlank()) {
             lutLoader.restart { config.let { if (it.enabled) it.lutUrl else "" } }
         }
@@ -1632,6 +1665,40 @@ class VideoEffectsFilter(
     private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
         val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
         return t * t * (3f - 2f * t)
+    }
+
+    private fun saveAndUnbindHostVertexState() {
+        if (hostVertexStateSaved) return
+        val buf = IntArray(1)
+        if (isEs3Context) {
+            try {
+                GLES30.glGetIntegerv(GLES30.GL_VERTEX_ARRAY_BINDING, buf, 0)
+                savedHostVao = buf[0]
+                if (savedHostVao != 0) GLES30.glBindVertexArray(0)
+            } catch (_: Throwable) {
+                savedHostVao = 0
+            }
+        } else {
+            savedHostVao = 0
+        }
+        buf[0] = 0
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, buf, 0)
+        savedHostVbo = buf[0]
+        if (savedHostVbo != 0) glBindBuffer(GL_ARRAY_BUFFER, 0)
+        hostVertexStateSaved = true
+    }
+
+    private fun restoreHostVertexState() {
+        if (!hostVertexStateSaved) return
+        hostVertexStateSaved = false
+        if (savedHostVbo != 0) {
+            glBindBuffer(GL_ARRAY_BUFFER, savedHostVbo)
+            savedHostVbo = 0
+        }
+        if (isEs3Context && savedHostVao != 0) {
+            try { GLES30.glBindVertexArray(savedHostVao) } catch (_: Throwable) {}
+            savedHostVao = 0
+        }
     }
 
     internal companion object {
@@ -1805,6 +1872,42 @@ internal class HairMaskGate {
                 else -> true
             }
             return HairMaskTuning.affine(if (mask) poseMask else null, poseDisplay, aspect, out)
+        }
+    }
+}
+
+internal fun probeEs3Context(): Boolean = try {
+    val v = glGetString(GL_VERSION) ?: ""
+    v.contains("OpenGL ES 3.")
+} catch (_: Throwable) {
+    false
+}
+
+/**
+ * v3.10.3 (#11): 保护客户端 FloatBuffer 顶点绘制不受宿主 ES 3.0 非零 VAO / VBO 影响，并在结束后恢复现场。
+ */
+internal inline fun withUnboundVaoAndVbo(es3: Boolean, block: () -> Unit) {
+    val buf = IntArray(1)
+    var prevVao = 0
+    if (es3) {
+        try {
+            GLES30.glGetIntegerv(GLES30.GL_VERTEX_ARRAY_BINDING, buf, 0)
+            prevVao = buf[0]
+            if (prevVao != 0) GLES30.glBindVertexArray(0)
+        } catch (_: Throwable) {
+            prevVao = 0
+        }
+    }
+    buf[0] = 0
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, buf, 0)
+    val prevVbo = buf[0]
+    if (prevVbo != 0) glBindBuffer(GL_ARRAY_BUFFER, 0)
+    try {
+        block()
+    } finally {
+        if (prevVbo != 0) glBindBuffer(GL_ARRAY_BUFFER, prevVbo)
+        if (es3 && prevVao != 0) {
+            try { GLES30.glBindVertexArray(prevVao) } catch (_: Throwable) {}
         }
     }
 }

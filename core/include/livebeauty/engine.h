@@ -104,6 +104,12 @@ public:
     void setExpressionReactive(bool enabled) { expressionReactive_ = enabled; }
     math::ExpressionReaction expressionReaction() const;
 
+    /** v3.10.3 (#7): Monotonic aux epoch incremented on resetTracking() so hosts can reject split-lock stale submits. */
+    uint64_t auxEpoch() const {
+        std::lock_guard<std::mutex> lock(auxMutex_);
+        return auxEpoch_;
+    }
+
     /**
      * v3.2: Submit a top-down RGBA vision sample on any worker thread to run C++17 + ARM NEON
      * foreground occlusion detection (`64x64` R8) and high-frequency-preserving Face-ROI skin residual
@@ -114,7 +120,8 @@ public:
         const uint8_t* rgbaTopDown,
         int srcWidth,
         int srcHeight,
-        float retouchStrength);
+        float retouchStrength,
+        uint64_t expectedAuxEpoch = UINT64_MAX);
 
     /**
      * v3.3: Submit 19-class CelebAMask-HQ / BiSeNetV2 / SegFormer semantic face-parsing class IDs (`0..19`)
@@ -154,7 +161,8 @@ public:
         const float* const planes[6],
         int srcWidth, int srcHeight,
         int padX, int padY, int validW, int validH,
-        int64_t sampleTsMs);
+        int64_t sampleTsMs,
+        uint64_t expectedAuxEpoch = UINT64_MAX);
 
     /**
      * v3.6: Trigger an interactive 2D SDF particle burst (`heart`, `thumbs_up`, `victory`, `open_palm`)
@@ -260,8 +268,10 @@ private:
     // Heavy worker compute runs under mapperMutex_ so auxMutex_ is held only for ~10us buffer swaps.
     mutable std::mutex auxMutex_;
     mutable std::mutex mapperMutex_;
-    // v3.9.15 (#12): Monotonic epoch under auxMutex_ so async submit* workers cannot overwrite post-reset state.
+    // v3.9.15 (#12) + v3.10.3 (#7): Monotonic epoch under auxMutex_ & mirrored mapperEpoch_ under mapperMutex_
+    // so async submit* workers neither contaminate reset EMA history nor commit stale post-reset state.
     uint64_t auxEpoch_ = 0;
+    uint64_t mapperEpoch_ = 0;
     math::FaceOcclusionSolver occlusionSolver_;
     math::FaceRoiResidualSolver residualSolver_;
     math::FaceParsingMapper faceParsingMapper_;

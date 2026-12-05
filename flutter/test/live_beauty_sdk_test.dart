@@ -130,6 +130,7 @@ void main() {
         matteTemporal: 0.72,
         blemishRemove: 0.50,
         performanceTier: 'ultra',
+        preferHalfFloat: false,
         virtualBgPreset: 'aurora_motion',
         virtualBgImagePath: '/var/mobile/Containers/Data/Application/bg.png',
         virtualBgVideoPath: '/var/mobile/Containers/Data/Application/bg.mp4',
@@ -154,7 +155,8 @@ void main() {
       );
       expect(() => full.validate(), returnsNormally);
       final Map<String, Object> wire = full.toMap();
-      expect(wire.length, equals(87));
+      expect(wire.length, equals(88));
+      expect(wire['preferHalfFloat'], isFalse);
       final LiveBeautyConfig roundTripped = LiveBeautyConfig.fromMap(wire);
       expect(roundTripped, equals(full));
       expect(roundTripped.hashCode, equals(full.hashCode));
@@ -196,6 +198,7 @@ void main() {
             'activePassesMask': 2245,
             'frameCount': 90,
             'activeFaces': 2,
+            'resolvedTier': 3,
           };
         }
         return null;
@@ -247,6 +250,7 @@ void main() {
       );
       final LiveBeautyPerfStats stats = await controller.getPerfStats();
       expect(stats.activeFaces, equals(2));
+      expect(stats.resolvedTier, equals(3));
       expect(stats.fps, closeTo(30.0, 1e-6));
       expect(stats.emaFrameMs, closeTo(3.8, 1e-6));
       expect(stats.frameCount, equals(90));

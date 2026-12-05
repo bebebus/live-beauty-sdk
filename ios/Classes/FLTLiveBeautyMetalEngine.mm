@@ -269,8 +269,8 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
     c.maxFaces = static_cast<int>(livebeauty::detail::clampf(std::round(dictFloat(d, @"maxFaces", 1.0f)), 1.0f, 2.0f));
     c.frameDelayFrames = static_cast<int>(livebeauty::detail::clampf(std::round(dictFloat(d, @"frameDelayFrames", 0.0f)), 0.0f, 4.0f));
     c.chromaKeyColor = livebeauty::parseChromaKeyColor(dictString(d, @"chromaKeyColor", "green"));
-    c.chromaKeySimilarity = livebeauty::detail::clampf(dictFloat(d, @"chromaKeySimilarity", 0.38f), 0.0f, 1.0f);
-    c.chromaKeySmoothness = livebeauty::detail::clampf(dictFloat(d, @"chromaKeySmoothness", 0.12f), 0.0f, 1.0f);
+    c.chromaKeySimilarity = livebeauty::detail::clampf(dictFloat(d, @"chromaKeySimilarity", 0.38f), 0.05f, 0.95f);
+    c.chromaKeySmoothness = livebeauty::detail::clampf(dictFloat(d, @"chromaKeySmoothness", 0.12f), 0.01f, 0.80f);
     c.chromaKeyDespill = livebeauty::detail::clampf(dictFloat(d, @"chromaKeyDespill", 0.75f), 0.0f, 1.0f);
     return c;
 }
@@ -497,6 +497,7 @@ static bool isBlockedIPv4Address(const struct in_addr* addr) {
     if (a == 169 && b == 254) return true;
     if (a == 172 && b >= 16 && b <= 31) return true;
     if (a == 192 && b == 168) return true;
+    if (a == 198 && (b == 18 || b == 19)) return true;
     if (a >= 224) return true;
     return false;
 }
@@ -531,10 +532,16 @@ static bool isSafeRemoteLutUrl(NSURL* url) {
     }
     const char* cHost = [lower UTF8String];
     if (!cHost) return false;
-    struct in_addr v4;
-    // v3.10.2 (#19): Also check inet_aton for Darwin IPv4 shorthands (127.1, 2130706433, 0x7f000001, 0177.1).
-    if (inet_pton(AF_INET, cHost, &v4) == 1 || inet_aton(cHost, &v4) == 1) {
-        return !isBlockedIPv4Address(&v4);
+    struct in_addr v4p, v4a;
+    // v3.10.2 (#19) + v3.10.3 (#9): Evaluate both inet_pton and inet_aton without short-circuiting so Darwin's
+    // decimal-vs-octal leading-zero ambiguity (0177.0.0.1, 012.0.0.1) is always rejected.
+    const bool pOk = (inet_pton(AF_INET, cHost, &v4p) == 1);
+    const bool aOk = (inet_aton(cHost, &v4a) == 1);
+    if (pOk || aOk) {
+        if (pOk && aOk && v4p.s_addr != v4a.s_addr) return false;
+        if (pOk && isBlockedIPv4Address(&v4p)) return false;
+        if (aOk && isBlockedIPv4Address(&v4a)) return false;
+        return true;
     }
     struct in6_addr v6;
     if (inet_pton(AF_INET6, cHost, &v6) == 1) {
@@ -547,6 +554,7 @@ static bool isSafeRemoteLutUrl(NSURL* url) {
         if (isLoopback && bytes[15] == 1) return false;
         if ((bytes[0] & 0xFE) == 0xFC) return false;
         if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80) return false;
+        if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0) return false;
         if (bytes[0] == 0xFF) return false;
         // v3.10.2 (#19): Block embedded-IPv4 / transition prefixes (::/96, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 2002::/16, 2001::/32).
         if (bytes[0] == 0x20 && bytes[1] == 0x02) return false;
@@ -816,6 +824,10 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     bool _chromaKeyEnabled;
     bool _desiredVbgActive;
     float _desiredVbgStrength;
+    bool _hasManualVbg;
+    livebeauty::BackgroundMode _manualVbgMode;
+    float _manualVbgStrength;
+    bool _autoAr3dOwned;
     std::string _activeVbgPreset;
     std::string _activeVbgVideoPath;
     std::string _vbgFailedKey;
@@ -874,6 +886,10 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         _stickerWrappedTex.fill(livebeauty::rhi::kInvalidTexture);
         _loadedVbgKey = "none";
         _loadedArId = "none";
+        _hasManualVbg = false;
+        _manualVbgMode = livebeauty::BackgroundMode::kNone;
+        _manualVbgStrength = 1.0f;
+        _autoAr3dOwned = false;
         _outputPool = nullptr;
         _poolW = 0;
         _poolH = 0;
@@ -1084,6 +1100,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     std::lock_guard<std::mutex> lock(_mutex);
     if (_assets.virtualBgTex != livebeauty::rhi::kInvalidTexture) return YES;
     if (_ownedArTex != livebeauty::rhi::kInvalidTexture) return YES;
+    if (!_ownedBundleTextures.empty()) return YES;
     for (const auto& t : _ar3dWrappedTex) {
         if (t != livebeauty::rhi::kInvalidTexture) return YES;
     }
@@ -1096,6 +1113,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
 - (BOOL)hasExternalFaceAnchoredLayers {
     std::lock_guard<std::mutex> lock(_mutex);
     if (_ownedArTex != livebeauty::rhi::kInvalidTexture) return YES;
+    if (!_ownedBundleTextures.empty()) return YES;
     for (const auto& t : _ar3dWrappedTex) {
         if (t != livebeauty::rhi::kInvalidTexture) return YES;
     }
@@ -1709,6 +1727,10 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         _chromaKeyEnabled = chromaKeyEnabled;
         _desiredVbgActive = vbgActive;
         _desiredVbgStrength = vbgStrength;
+        if (vbgActive) {
+            _hasManualVbg = false;
+            _manualVbgMode = livebeauty::BackgroundMode::kNone;
+        }
         if (vbgKey != _loadedVbgKey) {
             _loadedVbgKey = vbgKey;
             _activeVbgPreset = vbgActive ? vbgPreset : "none";
@@ -1804,9 +1826,15 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
 
     std::lock_guard<std::mutex> lock(_mutex);
     const bool hasVbgTex = (_assets.virtualBgTex != livebeauty::rhi::kInvalidTexture);
-    ioParsed->backgroundMode = resolveBackgroundModeForConfig(config, *ioParsed, vbgActive, hasVbgTex);
-    if (vbgActive && hasVbgTex) {
-        ioParsed->virtualBgStrength = vbgStrength;
+    if (!vbgActive && config[@"backgroundMode"] == nil && _hasManualVbg && hasVbgTex) {
+        // v3.10.3 (#12): Preserve manual setVirtualBackgroundImage: mode/strength across unrelated setConfiguration: calls.
+        ioParsed->backgroundMode = _manualVbgMode;
+        ioParsed->virtualBgStrength = _manualVbgStrength;
+    } else {
+        ioParsed->backgroundMode = resolveBackgroundModeForConfig(config, *ioParsed, vbgActive, hasVbgTex);
+        if (vbgActive && hasVbgTex) {
+            ioParsed->virtualBgStrength = vbgStrength;
+        }
     }
 
     _engine->setExpressionReactive(arExpr);
@@ -1816,14 +1844,16 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
             _device->destroyTexture(_ownedArTex);
             _ownedArTex = livebeauty::rhi::kInvalidTexture;
         }
-        for (auto& t : _ar3dWrappedTex) {
-            if (t != livebeauty::rhi::kInvalidTexture) {
-                _device->destroyTexture(t);
-                t = livebeauty::rhi::kInvalidTexture;
-            }
+        // v3.10.3 (#12): Manage built-in arAccessory strictly in slot 0 via _autoAr3dOwned so host slots 1..3 are preserved.
+        if (_autoAr3dOwned) {
+            _engine->setAr3dAccessory(0, livebeauty::math::Ar3dAccessoryConfig{});
+            _autoAr3dOwned = false;
         }
-        _engine->clearAr3dAccessories();
         if (arActive) {
+            if (_ar3dWrappedTex[0] != livebeauty::rhi::kInvalidTexture) {
+                _device->destroyTexture(_ar3dWrappedTex[0]);
+                _ar3dWrappedTex[0] = livebeauty::rhi::kInvalidTexture;
+            }
             float aspect = 1.0f;
             CGImageRef arImg = createProceduralArAccessory(effAr, &aspect);
             if (arImg) {
@@ -1861,6 +1891,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                     ac.springStiffness = 18.0f; ac.springDamping = 3.8f;
                 }
                 _engine->setAr3dAccessory(0, ac);
+                _autoAr3dOwned = true;
             }
         }
     }
@@ -2013,9 +2044,31 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                          validH:(int)validH
                      sampleTsMs:(int64_t)sampleTsMs
                   expectedEpoch:(uint64_t)expectedEpoch {
+    return [self submitMulticlass6Planar:planes
+                                   width:width
+                                  height:height
+                                    padX:padX
+                                    padY:padY
+                                  validW:validW
+                                  validH:validH
+                              sampleTsMs:sampleTsMs
+                           expectedEpoch:expectedEpoch
+                        expectedAuxEpoch:UINT64_MAX];
+}
+
+- (BOOL)submitMulticlass6Planar:(const float * const _Nonnull * _Nonnull)planes
+                          width:(int)width
+                         height:(int)height
+                           padX:(int)padX
+                           padY:(int)padY
+                         validW:(int)validW
+                         validH:(int)validH
+                     sampleTsMs:(int64_t)sampleTsMs
+                  expectedEpoch:(uint64_t)expectedEpoch
+               expectedAuxEpoch:(uint64_t)expectedAuxEpoch {
     if (!self.isReady || !planes || width <= 0 || height <= 0 || validW <= 0 || validH <= 0) return NO;
-    // v3.10.1 (#27) + v3.10.2 (#33): Pre-check epoch under short _mutex lock, run CPU 6-class resampling
-    // outside _mutex (LiveBeautyEngine uses internal auxMutex_/mapperMutex_), then re-verify epoch before committing.
+    // v3.10.1 (#27) + v3.10.2 (#33) + v3.10.3 (#7): Pre-check epoch under short _mutex lock and pass
+    // expectedAuxEpoch into C++ LiveBeautyEngine so split-lock TOCTOU across resetTracking() cannot dirty masks.
     livebeauty::LiveBeautyEngine* eng = nullptr;
     {
         std::lock_guard<std::mutex> lock(_mutex);
@@ -2027,7 +2080,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         }
     }
     const bool ok = eng->submitMulticlass6PlanarRegion(
-        planes, width, height, padX, padY, validW, validH, sampleTsMs);
+        planes, width, height, padX, padY, validW, validH, sampleTsMs, expectedAuxEpoch);
     if (ok) {
         std::lock_guard<std::mutex> lock(_mutex);
         if (expectedEpoch != UINT64_MAX &&
@@ -2084,10 +2137,22 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                       width:(int)width
                      height:(int)height
             retouchStrength:(float)retouchStrength {
+    return [self submitAuxRgbaSample:rgbaTopDown
+                               width:width
+                              height:height
+                     retouchStrength:retouchStrength
+                    expectedAuxEpoch:UINT64_MAX];
+}
+
+- (BOOL)submitAuxRgbaSample:(const uint8_t*)rgbaTopDown
+                      width:(int)width
+                     height:(int)height
+            retouchStrength:(float)retouchStrength
+           expectedAuxEpoch:(uint64_t)expectedAuxEpoch {
     if (!self.isReady || !rgbaTopDown || width <= 0 || height <= 0) return NO;
     // LiveBeautyEngine::submitAuxRgbaSample runs heavy NEON work under internal mapperMutex_/auxMutex_,
     // so never hold the main render _mutex here.
-    return _engine->submitAuxRgbaSample(rgbaTopDown, width, height, retouchStrength) ? YES : NO;
+    return _engine->submitAuxRgbaSample(rgbaTopDown, width, height, retouchStrength, expectedAuxEpoch) ? YES : NO;
 }
 
 - (BOOL)setVirtualBackgroundImage:(nullable CGImageRef)image
@@ -2098,28 +2163,58 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     size_t w = 0, h = 0;
     if (image != nullptr && !decodeStraightRgba(image, rgba, w, h)) return NO;
 
-    std::lock_guard<std::mutex> lock(_mutex);
-    if (_assets.virtualBgTex != livebeauty::rhi::kInvalidTexture) {
-        _device->destroyTexture(_assets.virtualBgTex);
-        _assets.virtualBgTex = livebeauty::rhi::kInvalidTexture;
-        _assets.virtualBgAspect = 0.0f;
-        _vbgTexW = 0;
-        _vbgTexH = 0;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        // v3.10.3 (#12): Stop any prior dynamic/video VBG preset and persist manual VBG mode/strength.
+        _loadedVbgKey = "none";
+        _activeVbgPreset = "none";
+        _activeVbgVideoPath.clear();
+        _vbgFailedKey.clear();
+        _vbgConsecutiveFailures = 0;
+        ++_vbgAnimGeneration;
+        _lastVbgTickMs = INT64_MIN;
+        _stagedVbgDirty = false;
+
+        if (_assets.virtualBgTex != livebeauty::rhi::kInvalidTexture) {
+            _device->destroyTexture(_assets.virtualBgTex);
+            _assets.virtualBgTex = livebeauty::rhi::kInvalidTexture;
+            _assets.virtualBgAspect = 0.0f;
+            _vbgTexW = 0;
+            _vbgTexH = 0;
+        }
+        if (image != nullptr) {
+            _assets.virtualBgTex = _device->createTexture2D(
+                static_cast<int>(w), static_cast<int>(h),
+                livebeauty::rhi::TextureFormat::kRgba8, rgba.data());
+            _assets.virtualBgAspect = static_cast<float>(w) / static_cast<float>(h);
+            _vbgTexW = static_cast<int>(w);
+            _vbgTexH = static_cast<int>(h);
+        }
+        ++_assets.virtualBgGeneration;
+        _engine->setAssets(_assets);
+        const auto parsedMode = livebeauty::parseBackgroundMode(mode ? std::string(mode.UTF8String) : std::string("none"));
+        const float clampedStr = livebeauty::detail::clampf(strength, 0.0f, 1.0f);
+        _hasManualVbg = (image != nullptr && parsedMode != livebeauty::BackgroundMode::kNone);
+        _manualVbgMode = _hasManualVbg ? parsedMode : livebeauty::BackgroundMode::kNone;
+        _manualVbgStrength = clampedStr;
+        auto cfg = _engine->config();
+        cfg.backgroundMode = parsedMode;
+        cfg.virtualBgStrength = clampedStr;
+        _engine->setConfig(cfg);
     }
-    if (image != nullptr) {
-        _assets.virtualBgTex = _device->createTexture2D(
-            static_cast<int>(w), static_cast<int>(h),
-            livebeauty::rhi::TextureFormat::kRgba8, rgba.data());
-        _assets.virtualBgAspect = static_cast<float>(w) / static_cast<float>(h);
-        _vbgTexW = static_cast<int>(w);
-        _vbgTexH = static_cast<int>(h);
+    if (_vbgQueue) {
+        FLTLiveBeautyMetalEngine* __weak weakSelf = self;
+        dispatch_async(_vbgQueue, ^{
+            FLTLiveBeautyMetalEngine* strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (strongSelf->_vbgVideoReader) {
+                [strongSelf->_vbgVideoReader cancelReading];
+                strongSelf->_vbgVideoReader = nil;
+                strongSelf->_vbgVideoOutput = nil;
+                strongSelf->_vbgVideoLoadedPath = nil;
+            }
+        });
     }
-    ++_assets.virtualBgGeneration;
-    _engine->setAssets(_assets);
-    auto cfg = _engine->config();
-    cfg.backgroundMode = livebeauty::parseBackgroundMode(mode ? std::string(mode.UTF8String) : std::string("none"));
-    cfg.virtualBgStrength = livebeauty::detail::clampf(strength, 0.0f, 1.0f);
-    _engine->setConfig(cfg);
     return YES;
 }
 
@@ -2297,6 +2392,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     int quality = 1;
     int curLoad = 0;
     uint64_t submitEpoch = 0;
+    uint64_t submitAuxEpoch = UINT64_MAX;
     const int pbW = static_cast<int>(CVPixelBufferGetWidth(pixelBuffer));
     const int pbH = static_cast<int>(CVPixelBufferGetHeight(pixelBuffer));
     {
@@ -2305,6 +2401,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         const auto& cfg = _engine->config();
         if (!cfg.enabled || cfg.compareOriginal) return;
         submitEpoch = _trackingEpoch;
+        submitAuxEpoch = _engine->auxEpoch();
         curLoad = _engine->loadLevel();
         const bool wantVbg = (_assets.virtualBgTex != livebeauty::rhi::kInvalidTexture &&
                               (cfg.backgroundMode == livebeauty::BackgroundMode::kVirtualImage ||
@@ -2352,7 +2449,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         FLTLiveBeautyMetalEngine* strongSelf = weakSelf;
         if (!strongSelf || strongSelf->_inBackground.load(std::memory_order_acquire)) return;
         if (needAuxCore) {
-            [strongSelf submitAuxRgbaSample:rgba width:w height:h retouchStrength:retouchStr];
+            [strongSelf submitAuxRgbaSample:rgba width:w height:h retouchStrength:retouchStr expectedAuxEpoch:submitAuxEpoch];
         }
         if (wantHair) {
             bool staleOrMcFresh = false;
@@ -2386,7 +2483,8 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                                      validW:validW
                                      validH:validH
                                  sampleTsMs:tsMs
-                              expectedEpoch:submitEpoch];
+                              expectedEpoch:submitEpoch
+                           expectedAuxEpoch:submitAuxEpoch];
     }];
 
     float poseXyv[33 * 3];
@@ -2462,6 +2560,25 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     };
     const bool ok = _engine->applyEffectBundleJson(std::string(utf8), resolver, nullptr);
     if (ok) {
+        // v3.10.3 (#12): applyEffectBundleJson replaces stickers & AR3D; destroy prior owned/wrapped handles & reset _loadedArId.
+        if (_ownedArTex != livebeauty::rhi::kInvalidTexture) {
+            _device->destroyTexture(_ownedArTex);
+            _ownedArTex = livebeauty::rhi::kInvalidTexture;
+        }
+        _loadedArId = "none";
+        _autoAr3dOwned = false;
+        for (auto& t : _ar3dWrappedTex) {
+            if (t != livebeauty::rhi::kInvalidTexture) {
+                _device->destroyTexture(t);
+                t = livebeauty::rhi::kInvalidTexture;
+            }
+        }
+        for (auto& t : _stickerWrappedTex) {
+            if (t != livebeauty::rhi::kInvalidTexture) {
+                _device->destroyTexture(t);
+                t = livebeauty::rhi::kInvalidTexture;
+            }
+        }
         for (auto oldTex : _ownedBundleTextures) {
             if (oldTex != livebeauty::rhi::kInvalidTexture) _device->destroyTexture(oldTex);
         }
@@ -2588,6 +2705,14 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                    triggerRule:(int)triggerRule {
     if (!self.isReady || slot < 0 || slot >= livebeauty::math::kMaxAr3dLayers) return;
     std::lock_guard<std::mutex> lock(_mutex);
+    if (slot == 0 && _autoAr3dOwned) {
+        if (_ownedArTex != livebeauty::rhi::kInvalidTexture) {
+            _device->destroyTexture(_ownedArTex);
+            _ownedArTex = livebeauty::rhi::kInvalidTexture;
+        }
+        _autoAr3dOwned = false;
+        _loadedArId = "none";
+    }
     if (_ar3dWrappedTex[static_cast<size_t>(slot)] != livebeauty::rhi::kInvalidTexture) {
         _device->destroyTexture(_ar3dWrappedTex[static_cast<size_t>(slot)]);
         _ar3dWrappedTex[static_cast<size_t>(slot)] = livebeauty::rhi::kInvalidTexture;
@@ -2620,6 +2745,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     std::lock_guard<std::mutex> lock(_mutex);
     if (_engine) _engine->clearAr3dAccessories();
     _loadedArId = "none";
+    _autoAr3dOwned = false;
     if (_ownedArTex != livebeauty::rhi::kInvalidTexture) {
         _device->destroyTexture(_ownedArTex);
         _ownedArTex = livebeauty::rhi::kInvalidTexture;

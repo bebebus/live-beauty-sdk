@@ -268,6 +268,7 @@ class LiveBeautySdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.Strea
                             "activePassesMask" to (st?.activePassesMask ?: 0),
                             "frameCount" to (st?.frameCount ?: 0L),
                             "activeFaces" to (st?.activeFaces ?: 0),
+                            "resolvedTier" to (st?.resolvedTier ?: 2),
                         ),
                     )
                 }

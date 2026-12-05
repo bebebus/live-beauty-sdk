@@ -77,7 +77,7 @@ private:
     struct TexRecord {
         uint32_t glTex = 0;
         bool external = false;
-        bool persistent = false;
+        uint32_t pinCount = 0;
         mutable uint64_t lastUseTick = 0;
     };
     struct BufRecord {

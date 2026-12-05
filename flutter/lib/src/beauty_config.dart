@@ -96,6 +96,7 @@ class LiveBeautyConfig {
     this.matteTemporal = 0.6,
     this.blemishRemove = 0.0,
     this.performanceTier = 'auto',
+    this.preferHalfFloat = true,
     this.virtualBgPreset = 'none',
     this.virtualBgImagePath = '',
     this.virtualBgVideoPath = '',
@@ -199,6 +200,7 @@ class LiveBeautyConfig {
   final double matteTemporal;
   final double blemishRemove;
   final String performanceTier;
+  final bool preferHalfFloat;
 
   // Virtual background, chroma key, 3D AR accessories, gestures & co-streaming
   final String virtualBgPreset;
@@ -722,6 +724,7 @@ class LiveBeautyConfig {
       'matteTemporal': matteTemporal,
       'blemishRemove': blemishRemove,
       'performanceTier': performanceTier,
+      'preferHalfFloat': preferHalfFloat,
       'virtualBgPreset': virtualBgPreset,
       'virtualBgImagePath': virtualBgImagePath,
       'virtualBgVideoPath': virtualBgVideoPath,
@@ -861,6 +864,7 @@ class LiveBeautyConfig {
       matteTemporal: numOr('matteTemporal', 0.6),
       blemishRemove: numOr('blemishRemove', 0.0),
       performanceTier: strOr('performanceTier', 'auto'),
+      preferHalfFloat: boolOr('preferHalfFloat', true),
       virtualBgPreset: strOr('virtualBgPreset', 'none'),
       virtualBgImagePath: strOr('virtualBgImagePath', ''),
       virtualBgVideoPath: strOr('virtualBgVideoPath', ''),
@@ -954,6 +958,7 @@ class LiveBeautyConfig {
     double? matteTemporal,
     double? blemishRemove,
     String? performanceTier,
+    bool? preferHalfFloat,
     String? virtualBgPreset,
     String? virtualBgImagePath,
     String? virtualBgVideoPath,
@@ -1043,6 +1048,7 @@ class LiveBeautyConfig {
       matteTemporal: matteTemporal ?? this.matteTemporal,
       blemishRemove: blemishRemove ?? this.blemishRemove,
       performanceTier: performanceTier ?? this.performanceTier,
+      preferHalfFloat: preferHalfFloat ?? this.preferHalfFloat,
       virtualBgPreset: virtualBgPreset ?? this.virtualBgPreset,
       virtualBgImagePath: virtualBgImagePath ?? this.virtualBgImagePath,
       virtualBgVideoPath: virtualBgVideoPath ?? this.virtualBgVideoPath,

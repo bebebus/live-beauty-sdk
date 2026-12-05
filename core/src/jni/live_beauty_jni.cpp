@@ -1,10 +1,12 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "gles_device.h"
 #include "livebeauty/config.h"
@@ -32,8 +34,55 @@ struct JniEngineHandle {
     livebeauty::HairDyeColor hairDyeColorOverride = livebeauty::HairDyeColor::kMilkTeaBrown;
     float hairShineOverride = 0.0f;
     bool preferHalfFloatOverride = true;
+    // v3.10.3 (#1): Track all pinned persistent external TextureIds so every slot unpins cleanly on replace/clear/bundle.
+    livebeauty::rhi::TextureId occTex = livebeauty::rhi::kInvalidTexture;
+    livebeauty::rhi::TextureId aiResidualTex = livebeauty::rhi::kInvalidTexture;
+    std::array<livebeauty::rhi::TextureId, livebeauty::math::kMaxStickerLayers> stickerTex{};
+    std::array<livebeauty::rhi::TextureId, livebeauty::math::kMaxAr3dLayers> ar3dTex{};
+    std::vector<livebeauty::rhi::TextureId> bundleTexs;
 
-    JniEngineHandle() : device(), engine(device) {}
+    JniEngineHandle() : device(), engine(device) {
+        stickerTex.fill(livebeauty::rhi::kInvalidTexture);
+        ar3dTex.fill(livebeauty::rhi::kInvalidTexture);
+    }
+
+    livebeauty::rhi::TextureId rebindPersistent(livebeauty::rhi::TextureId& slot, jint glTex) {
+        const auto next = (glTex != 0)
+            ? device.wrapExternalTexture(static_cast<uint32_t>(glTex), true)
+            : livebeauty::rhi::kInvalidTexture;
+        if (slot != livebeauty::rhi::kInvalidTexture) {
+            device.unpinExternalTexture(slot);
+        }
+        slot = next;
+        return next;
+    }
+
+    void unpinAllStickers() {
+        for (auto& t : stickerTex) {
+            if (t != livebeauty::rhi::kInvalidTexture) {
+                device.unpinExternalTexture(t);
+                t = livebeauty::rhi::kInvalidTexture;
+            }
+        }
+    }
+
+    void unpinAllAr3d() {
+        for (auto& t : ar3dTex) {
+            if (t != livebeauty::rhi::kInvalidTexture) {
+                device.unpinExternalTexture(t);
+                t = livebeauty::rhi::kInvalidTexture;
+            }
+        }
+    }
+
+    void unpinAllBundleTexs() {
+        for (auto t : bundleTexs) {
+            if (t != livebeauty::rhi::kInvalidTexture) {
+                device.unpinExternalTexture(t);
+            }
+        }
+        bundleTexs.clear();
+    }
 };
 
 inline JniEngineHandle* fromHandle(jlong ptr) {
@@ -114,6 +163,11 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeReleaseGpu(JNIEnv*, jclass, 
     // v3.9.11 (#15): Also clear external wrapped TextureId references so reusing this handle after EGL rebuild
     // never samples unbound black GL texture 0 through stale handle->assets / stickers / AR3D slots.
     handle->assets = livebeauty::rhi::PipelineAssets{};
+    handle->occTex = livebeauty::rhi::kInvalidTexture;
+    handle->aiResidualTex = livebeauty::rhi::kInvalidTexture;
+    handle->stickerTex.fill(livebeauty::rhi::kInvalidTexture);
+    handle->ar3dTex.fill(livebeauty::rhi::kInvalidTexture);
+    handle->bundleTexs.clear();
     handle->engine.setAssets(handle->assets);
     handle->engine.setOcclusionMask(livebeauty::rhi::kInvalidTexture);
     handle->engine.setAiResidual(livebeauty::rhi::kInvalidTexture, {}, 0.0f);
@@ -128,21 +182,12 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetAssets(
     jint eyeMakeupGlTex, jint contourHighlightGlTex, jint irisGlTex) {
     auto* handle = fromHandle(ptr);
     if (!handle) return;
-    auto rebindPersistent = [&](livebeauty::rhi::TextureId& slot, jint glTex) {
-        const auto next = (glTex != 0)
-            ? handle->device.wrapExternalTexture(static_cast<uint32_t>(glTex), true)
-            : livebeauty::rhi::kInvalidTexture;
-        if (slot != livebeauty::rhi::kInvalidTexture && slot != next) {
-            handle->device.unpinExternalTexture(slot);
-        }
-        slot = next;
-    };
-    rebindPersistent(handle->assets.lutTex, lutGlTex);
-    rebindPersistent(handle->assets.blushAtlas, blushGlTex);
-    rebindPersistent(handle->assets.eyebrowAtlas, eyebrowGlTex);
-    rebindPersistent(handle->assets.eyeMakeupAtlas, eyeMakeupGlTex);
-    rebindPersistent(handle->assets.contourHighlightAtlas, contourHighlightGlTex);
-    rebindPersistent(handle->assets.irisAtlas, irisGlTex);
+    handle->rebindPersistent(handle->assets.lutTex, lutGlTex);
+    handle->rebindPersistent(handle->assets.blushAtlas, blushGlTex);
+    handle->rebindPersistent(handle->assets.eyebrowAtlas, eyebrowGlTex);
+    handle->rebindPersistent(handle->assets.eyeMakeupAtlas, eyeMakeupGlTex);
+    handle->rebindPersistent(handle->assets.contourHighlightAtlas, contourHighlightGlTex);
+    handle->rebindPersistent(handle->assets.irisAtlas, irisGlTex);
     handle->engine.setAssets(handle->assets);
 }
 
@@ -152,13 +197,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetVirtualBackground(
     jint bgGlTex, jfloat bgAspect, jstring modeStr, jfloat strength) {
     auto* handle = fromHandle(ptr);
     if (!handle) return;
-    const auto nextVbg = (bgGlTex != 0)
-        ? handle->device.wrapExternalTexture(static_cast<uint32_t>(bgGlTex), true)
-        : livebeauty::rhi::kInvalidTexture;
-    if (handle->assets.virtualBgTex != livebeauty::rhi::kInvalidTexture && handle->assets.virtualBgTex != nextVbg) {
-        handle->device.unpinExternalTexture(handle->assets.virtualBgTex);
-    }
-    handle->assets.virtualBgTex = nextVbg;
+    handle->rebindPersistent(handle->assets.virtualBgTex, bgGlTex);
     handle->assets.virtualBgAspect = bgAspect;
     ++handle->assets.virtualBgGeneration;
     handle->engine.setAssets(handle->assets);
@@ -178,11 +217,11 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetSticker(
     jfloat scale, jfloat offsetX, jfloat offsetY,
     jfloat rotationRad, jfloat opacity, jfloat textureAspect) {
     auto* handle = fromHandle(ptr);
-    if (!handle) return;
+    if (!handle || slot < 0 || slot >= livebeauty::math::kMaxStickerLayers) return;
     livebeauty::math::StickerLayerConfig layer{};
     layer.enabled = (enabled == JNI_TRUE);
     layer.anchor = static_cast<livebeauty::math::StickerAnchor>(std::clamp(static_cast<int>(anchor), 0, 4));
-    layer.texture = handle->device.wrapExternalTexture(static_cast<uint32_t>(texGlId), true);
+    layer.texture = handle->rebindPersistent(handle->stickerTex[static_cast<size_t>(slot)], texGlId);
     layer.scale = scale;
     layer.offsetX = offsetX;
     layer.offsetY = offsetY;
@@ -196,7 +235,9 @@ JNIEXPORT void JNICALL
 Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeClearStickers(
     JNIEnv*, jclass, jlong ptr) {
     auto* handle = fromHandle(ptr);
-    if (handle) handle->engine.clearStickers();
+    if (!handle) return;
+    handle->unpinAllStickers();
+    handle->engine.clearStickers();
 }
 
 // Pack all 40 scalar floats in one flat JNI array + 9 enum strings to avoid per-field JNI overhead.
@@ -528,9 +569,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetOcclusionMask(
     JNIEnv*, jclass, jlong ptr, jint occlusionMaskGlTex) {
     auto* handle = fromHandle(ptr);
     if (!handle) return;
-    const auto tex = (occlusionMaskGlTex != 0)
-        ? handle->device.wrapExternalTexture(static_cast<uint32_t>(occlusionMaskGlTex))
-        : livebeauty::rhi::kInvalidTexture;
+    const auto tex = handle->rebindPersistent(handle->occTex, occlusionMaskGlTex);
     handle->engine.setOcclusionMask(tex);
 }
 
@@ -540,9 +579,7 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetAiResidual(
     jfloat roiLeft, jfloat roiTop, jfloat roiWidth, jfloat roiHeight, jfloat strength) {
     auto* handle = fromHandle(ptr);
     if (!handle) return;
-    const auto tex = (residualGlTex != 0)
-        ? handle->device.wrapExternalTexture(static_cast<uint32_t>(residualGlTex))
-        : livebeauty::rhi::kInvalidTexture;
+    const auto tex = handle->rebindPersistent(handle->aiResidualTex, residualGlTex);
     livebeauty::CropRect roi{roiLeft, roiTop, roiWidth, roiHeight};
     handle->engine.setAiResidual(tex, roi, strength);
 }
@@ -556,13 +593,11 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetAr3dAccessory(
     jfloat opacity, jfloat textureAspect,
     jfloat springStiffness, jfloat springDamping, jboolean headOcclusion) {
     auto* handle = fromHandle(ptr);
-    if (!handle) return;
+    if (!handle || slot < 0 || slot >= livebeauty::math::kMaxAr3dLayers) return;
     livebeauty::math::Ar3dAccessoryConfig cfg{};
     cfg.enabled = (enabled == JNI_TRUE);
     cfg.anchor = static_cast<livebeauty::math::Ar3dAnchor>(std::clamp(static_cast<int>(anchor), 0, 5));
-    cfg.texture = (texGlId != 0)
-        ? handle->device.wrapExternalTexture(static_cast<uint32_t>(texGlId), true)
-        : livebeauty::rhi::kInvalidTexture;
+    cfg.texture = handle->rebindPersistent(handle->ar3dTex[static_cast<size_t>(slot)], texGlId);
     cfg.scale = scale;
     cfg.offsetX = offsetX;
     cfg.offsetY = offsetY;
@@ -587,14 +622,12 @@ Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeSetAr3dAccessoryEx(
     jfloat opacity, jfloat textureAspect,
     jfloat springStiffness, jfloat springDamping, jboolean headOcclusion) {
     auto* handle = fromHandle(ptr);
-    if (!handle) return;
+    if (!handle || slot < 0 || slot >= livebeauty::math::kMaxAr3dLayers) return;
     livebeauty::math::Ar3dAccessoryConfig cfg{};
     cfg.enabled = (enabled == JNI_TRUE);
     cfg.anchor = static_cast<livebeauty::math::Ar3dAnchor>(std::clamp(static_cast<int>(anchor), 0, 5));
     cfg.meshPreset = static_cast<livebeauty::math::Ar3dMeshPreset>(std::clamp(static_cast<int>(meshPreset), 0, 2));
-    cfg.texture = (texGlId != 0)
-        ? handle->device.wrapExternalTexture(static_cast<uint32_t>(texGlId), true)
-        : livebeauty::rhi::kInvalidTexture;
+    cfg.texture = handle->rebindPersistent(handle->ar3dTex[static_cast<size_t>(slot)], texGlId);
     cfg.scale = scale;
     cfg.offsetX = offsetX;
     cfg.offsetY = offsetY;
@@ -615,7 +648,9 @@ JNIEXPORT void JNICALL
 Java_io_bebebus_livebeauty_NativeBeautyBridge_nativeClearAr3dAccessories(
     JNIEnv*, jclass, jlong ptr) {
     auto* handle = fromHandle(ptr);
-    if (handle) handle->engine.clearAr3dAccessories();
+    if (!handle) return;
+    handle->unpinAllAr3d();
+    handle->engine.clearAr3dAccessories();
 }
 
 JNIEXPORT void JNICALL
@@ -737,16 +772,26 @@ static jboolean applyBundleInternal(
                 }
             }
         }
+        std::vector<livebeauty::rhi::TextureId> newBundleTexs;
         livebeauty::bundle::BundleTextureResolver resolver = [&](const std::string& path) -> livebeauty::rhi::TextureId {
             for (const auto& kv : texTable) {
                 if (kv.first == path && kv.second != 0) {
-                    return handle->device.wrapExternalTexture(kv.second, true);
+                    const auto tid = handle->device.wrapExternalTexture(kv.second, true);
+                    if (tid != livebeauty::rhi::kInvalidTexture) {
+                        newBundleTexs.push_back(tid);
+                    }
+                    return tid;
                 }
             }
             return livebeauty::rhi::kInvalidTexture;
         };
         const bool ok = handle->engine.applyEffectBundleJson(json, resolver, nullptr);
         if (ok) {
+            // v3.10.3 (#1): applyEffectBundleJson replaces stickers & AR3D; unpin previous manual + bundle pins.
+            handle->unpinAllStickers();
+            handle->unpinAllAr3d();
+            handle->unpinAllBundleTexs();
+            handle->bundleTexs = std::move(newBundleTexs);
             const auto& cfg = handle->engine.config();
             handle->hairDyeOverride = cfg.hairDye;
             handle->hairDyeColorOverride = cfg.hairDyeColor;
@@ -762,6 +807,10 @@ static jboolean applyBundleInternal(
             handle->preferHalfFloatOverride = cfg.preferHalfFloat;
             handle->maxFacesOverride = cfg.maxFaces;
             handle->frameDelayFramesOverride = cfg.frameDelayFrames;
+        } else {
+            for (auto tid : newBundleTexs) {
+                handle->device.unpinExternalTexture(tid);
+            }
         }
         return ok ? JNI_TRUE : JNI_FALSE;
     } catch (...) {

@@ -243,12 +243,31 @@ internal class LutLoader(
                 host.endsWith(".local") || host.endsWith(".internal") ||
                 host == "metadata.google.internal"
             ) return false
+            // v3.10.3 (#10): Reject hex/octal/short non-canonical IPv4 literals (e.g. 0x7f000001, 0177.0.0.1, 2130706433).
+            if (isNonCanonicalIpv4Literal(host)) return false
             // Literal IP check without DNS lookup so offline config validation also blocks private IPs.
             if (isIpLiteral(host)) {
                 val parsed = try { InetAddress.getByName(host) } catch (_: Exception) { return false }
                 if (!isPublicAddress(parsed)) return false
             }
             return true
+        }
+
+        private fun isNonCanonicalIpv4Literal(host: String): Boolean {
+            if (host.contains(':')) return false
+            val parts = host.split('.')
+            if (parts.isEmpty() || parts.size > 4) return false
+            val allNumericLike = parts.all { part ->
+                if (part.isEmpty()) return false
+                if (part.startsWith("0x")) {
+                    part.length > 2 && part.substring(2).all { it in '0'..'9' || it in 'a'..'f' }
+                } else {
+                    part.all { it in '0'..'9' }
+                }
+            }
+            if (!allNumericLike) return false
+            if (parts.size != 4) return true
+            return parts.any { it.startsWith("0x") || (it.length > 1 && it[0] == '0') }
         }
 
         private fun isIpLiteral(host: String): Boolean {
@@ -269,13 +288,35 @@ internal class LutLoader(
                 if (a == 169 && b == 254) return false     // Link-local
                 if (a == 172 && b in 16..31) return false  // Private 172.16/12
                 if (a == 192 && b == 168) return false     // Private 192.168/16
+                if (a == 198 && (b == 18 || b == 19)) return false // Benchmark 198.18/15
                 if (a >= 224) return false                 // Multicast / reserved
             } else if (addr is Inet6Address && bytes.size == 16) {
                 val b0 = bytes[0].toInt() and 0xFF
                 val b1 = bytes[1].toInt() and 0xFF
+                val b2 = bytes[2].toInt() and 0xFF
+                val b3 = bytes[3].toInt() and 0xFF
+                val b4 = bytes[4].toInt() and 0xFF
+                val b5 = bytes[5].toInt() and 0xFF
+                val b8 = bytes[8].toInt() and 0xFF
+                val b9 = bytes[9].toInt() and 0xFF
+                val b10 = bytes[10].toInt() and 0xFF
+                val b11 = bytes[11].toInt() and 0xFF
                 if ((b0 and 0xFE) == 0xFC) return false    // fc00::/7 ULA
-                if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return false
-                if (b0 == 0xFF) return false
+                if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return false // fe80::/10 link-local
+                if (b0 == 0xFE && (b1 and 0xC0) == 0xC0) return false // fec0::/10 site-local
+                if (b0 == 0xFF) return false               // ff00::/8 multicast
+                // v3.10.3 (#10): Block IPv6 embedded-IPv4 & transition prefixes (aligned with iOS v3.10.2 #19).
+                val zeroPrefix12 = (0 until 12).all { bytes[it].toInt() == 0 }
+                if (zeroPrefix12) return false             // ::/96 IPv4-compatible / loopback / unspecified
+                val zeroPrefix10 = (0 until 10).all { bytes[it].toInt() == 0 }
+                if (zeroPrefix10 && b10 == 0xFF && b11 == 0xFF) return false // ::ffff:0:0/96 IPv4-mapped
+                val zeroPrefix8 = (0 until 8).all { bytes[it].toInt() == 0 }
+                if (zeroPrefix8 && b8 == 0xFF && b9 == 0xFF && b10 == 0x00 && b11 == 0x00) return false // ::ffff:0:0:0/96 SIIT
+                val zeroMid4To11 = (4 until 12).all { bytes[it].toInt() == 0 }
+                if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B && zeroMid4To11) return false // 64:ff9b::/96 NAT64 well-known
+                if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B && b4 == 0x00 && b5 == 0x01) return false // 64:ff9b:1::/48 NAT64 local
+                if (b0 == 0x20 && b1 == 0x02) return false // 2002::/16 6to4
+                if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return false // 2001::/32 Teredo
             }
             return true
         }

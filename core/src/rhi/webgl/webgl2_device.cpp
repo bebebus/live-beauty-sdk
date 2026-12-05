@@ -291,8 +291,8 @@ void WebGl2Device::eraseStaleExternalTexture(uint32_t glTex) {
 
 TextureId WebGl2Device::wrapExternalTexture(uint32_t webglTexId, bool persistent) {
     if (webglTexId == 0) return kInvalidTexture;
-    // v3.9.16 (#19) + v3.10.2 (#1): Prefer active internal TextureId on handle reuse;
-    // protect persistent asset wrappers and apply true LRU eviction for transient external wrappers.
+    // v3.9.16 (#19) + v3.10.2 (#1) + v3.10.3 (#1): Prefer active internal TextureId on handle reuse;
+    // reference-count persistent asset wrappers (pinCount) and apply true LRU eviction for transient external wrappers.
     for (const auto& [id, rec] : textures_) {
         if (!rec.external && rec.glTex == webglTexId) return id;
     }
@@ -302,11 +302,11 @@ TextureId WebGl2Device::wrapExternalTexture(uint32_t webglTexId, bool persistent
     for (auto& [id, rec] : textures_) {
         if (rec.external) {
             if (rec.glTex == webglTexId) {
-                if (persistent) rec.persistent = true;
+                if (persistent) ++rec.pinCount;
                 rec.lastUseTick = ++lruTick_;
                 return id;
             }
-            if (!rec.persistent) {
+            if (rec.pinCount == 0u) {
                 ++transientCount;
                 if (lruVictim == kInvalidTexture || rec.lastUseTick < lruMinTick) {
                     lruVictim = id;
@@ -319,14 +319,14 @@ TextureId WebGl2Device::wrapExternalTexture(uint32_t webglTexId, bool persistent
         textures_.erase(lruVictim);
     }
     const TextureId id = nextId_++;
-    textures_[id] = TexRecord{webglTexId, true, persistent, ++lruTick_};
+    textures_[id] = TexRecord{webglTexId, true, persistent ? 1u : 0u, ++lruTick_};
     return id;
 }
 
 void WebGl2Device::unpinExternalTexture(TextureId tex) {
     auto it = textures_.find(tex);
-    if (it != textures_.end() && it->second.external) {
-        it->second.persistent = false;
+    if (it != textures_.end() && it->second.external && it->second.pinCount > 0u) {
+        --it->second.pinCount;
     }
 }
 

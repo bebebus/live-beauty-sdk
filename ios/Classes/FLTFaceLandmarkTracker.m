@@ -291,16 +291,17 @@
                     }
                     if (result.faceLandmarks.count >= 1) {
                         NSUInteger nFaces = MIN(result.faceLandmarks.count, (NSUInteger)2);
+                        const float aspectInv = (width > 0) ? ((float)height / (float)width) : 1.0f;
                         float cxs[2] = {0.5f, 0.5f}, cys[2] = {0.5f, 0.5f}, fws[2] = {0.0f, 0.0f};
                         for (NSUInteger fi = 0; fi < nFaces; fi++) {
                             NSArray<MPPNormalizedLandmark *> *f = result.faceLandmarks[fi];
                             if (f.count >= 468) {
                                 cxs[fi] = 0.25f * (f[234].x + f[454].x + f[10].x + f[152].x);
                                 cys[fi] = 0.25f * (f[234].y + f[454].y + f[10].y + f[152].y);
-                                fws[fi] = hypotf(f[454].x - f[234].x, f[454].y - f[234].y);
+                                // v3.10.3 (#27): Weight vertical delta by aspectInv to match FLTFaceAnchorSelector & Android.
+                                fws[fi] = hypotf(f[454].x - f[234].x, (f[454].y - f[234].y) * aspectInv);
                             }
                         }
-                        const float aspectInv = (width > 0) ? ((float)height / (float)width) : 1.0f;
                         FLTFaceAnchorSelection sel = [self->_anchorSelector selectFromCentersX:cxs
                                                                                       centersY:cys
                                                                                         widths:fws

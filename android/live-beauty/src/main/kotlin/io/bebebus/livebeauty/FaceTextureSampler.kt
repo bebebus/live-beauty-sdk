@@ -230,20 +230,22 @@ internal class FaceTextureSampler(private val maxSide: Int = 256) {
         }
         glViewport(0, 0, vpW, vpH)
         glUseProgram(program)
-        quad.position(0)
-        glVertexAttribPointer(position, 2, GL_FLOAT, false, 16, quad)
-        glEnableVertexAttribArray(position)
-        quad.position(2)
-        glVertexAttribPointer(coordinate, 2, GL_FLOAT, false, 16, quad)
-        glEnableVertexAttribArray(coordinate)
-        glActiveTexture(GL_TEXTURE0)
-        glBindTexture(GL_TEXTURE_2D, sourceTex)
-        glUniform1i(sampler, 0)
-        if (stepLoc >= 0) glUniform2f(stepLoc, stepX, stepY)
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
-        glDisableVertexAttribArray(position)
-        glDisableVertexAttribArray(coordinate)
-        glBindTexture(GL_TEXTURE_2D, 0)
+        withUnboundVaoAndVbo(es3Context) {
+            quad.position(0)
+            glVertexAttribPointer(position, 2, GL_FLOAT, false, 16, quad)
+            glEnableVertexAttribArray(position)
+            quad.position(2)
+            glVertexAttribPointer(coordinate, 2, GL_FLOAT, false, 16, quad)
+            glEnableVertexAttribArray(coordinate)
+            glActiveTexture(GL_TEXTURE0)
+            glBindTexture(GL_TEXTURE_2D, sourceTex)
+            glUniform1i(sampler, 0)
+            if (stepLoc >= 0) glUniform2f(stepLoc, stepX, stepY)
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
+            glDisableVertexAttribArray(position)
+            glDisableVertexAttribArray(coordinate)
+            glBindTexture(GL_TEXTURE_2D, 0)
+        }
     }
 
     private fun fillRoiVertices(crop: FaceRoiSelector.CropRect) {

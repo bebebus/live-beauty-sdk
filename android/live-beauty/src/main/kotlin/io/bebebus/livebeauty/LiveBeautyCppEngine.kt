@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory
 import android.opengl.GLES20.*
 import android.opengl.GLUtils
 import android.os.Build
+import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
@@ -60,12 +61,19 @@ internal class LiveBeautyCppEngine(
     private val isCameraShaking: () -> Boolean = { false },
 ) : BeautyEngine {
 
+    // v3.10.3 (#28): 跨线程可读的单一 @Volatile 延迟快照，消除 ARM64 弱内存模型下对 GL 线程字段的数据竞争。
+    @Volatile private var publishedLatencyFrames: Int = 0
+
     override val latencyFrames: Int
-        get() = if (alignEngaged && alignHealthy && frameDelay.schedule.count > 0) {
+        get() = publishedLatencyFrames
+
+    private fun refreshPublishedLatencyFrames() {
+        publishedLatencyFrames = if (alignEngaged && alignHealthy && frameDelay.schedule.count > 0) {
             frameDelay.schedule.delay.coerceIn(0, DelaySchedule.MAX_DELAY)
         } else {
             frameDelayFrames.coerceIn(0, 4)
         }
+    }
 
     private val lifecycleLock = Any()
     private val extLock = Any()
@@ -83,6 +91,7 @@ internal class LiveBeautyCppEngine(
         alignEngaged = true
         alignHealthy = true
         frameDelay.engage(prior)
+        refreshPublishedLatencyFrames()
     }
     internal fun pacingDelayForTest(): Int = frameDelay.schedule.lock.delay
     internal fun pacingDeferredForTest(): Boolean = frameDelay.schedule.lock.deferredReadback
@@ -96,6 +105,7 @@ internal class LiveBeautyCppEngine(
         alignHealthy = true
         alignOffSince = Long.MIN_VALUE
         setDeferred(state.deferredReadback)
+        refreshPublishedLatencyFrames()
     }
     private var appContext: Context? = null
     private var assets: AssetManager? = null
@@ -300,6 +310,7 @@ internal class LiveBeautyCppEngine(
             alignEngaged = keepLock
             alignHealthy = true
             alignOffSince = Long.MIN_VALUE
+            refreshPublishedLatencyFrames()
             hairTex.release()
             lutHealthy = true
             lutFailed = ""
@@ -402,6 +413,9 @@ internal class LiveBeautyCppEngine(
             }
             this.frameDelayFrames = clampedDelay
             pipelineOptionsDirty = true
+            if (!(alignEngaged && alignHealthy && frameDelay.schedule.count > 0)) {
+                publishedLatencyFrames = clampedDelay
+            }
         }
     }
 
@@ -647,6 +661,7 @@ internal class LiveBeautyCppEngine(
                     alignOffSince = Long.MIN_VALUE
                 }
             }
+            refreshPublishedLatencyFrames()
         }
         reclaimIdleWorkers(
             nowMs = nowMs,
@@ -967,6 +982,7 @@ internal class LiveBeautyCppEngine(
                 setDeferred(false)
             }
         }
+        refreshPublishedLatencyFrames()
 
         // 宿主 FrameDelay 已对齐时强制 C++ FrameDelayRing 为 0，避免双重延后。
         syncDynamicExtensions(h, hostAlignActive = alignEngaged && alignHealthy && timestampNs != 0L)
@@ -1065,24 +1081,45 @@ internal class LiveBeautyCppEngine(
     }
 
     override fun onHostDetached() {
-        // v3.9.11 (#8): Mark detached first and synchronize ALL worker/manager/native teardown under lifecycleLock
-        // so an in-flight GL frame can never race with SurfaceTexture/MediaCodec/worker shutdown.
+        // v3.9.11 (#8) + v3.10.3 (#20): 主线程仅做非阻塞快速标记与唤醒，将争锁与视频解码线程 join(250ms) 卸载至后台守护线程，
+        // 避免 surfaceDestroyed/dispose 触发主线程掉帧或 ANR（非主线程/JVM 单测路径保持同步执行）。
         detached = true
         releaseThermalMonitor()
-        synchronized(lifecycleLock) {
-            clearFaceBoundsIfActive()
-            faceWorker?.close(); faceWorker = null
-            bodyWorker?.close(); bodyWorker = null
-            rawAuxWorker?.close(); rawAuxWorker = null
-            multiclassWorker?.close(); multiclassWorker = null
-            handWorker?.close(); handWorker = null
-            personSegmenter?.close(); personSegmenter = null
-            hairSegmenter?.close(); hairSegmenter = null
-            virtualBgManager.close(contextAlive = false)
-            arAccessoryManager.release(contextAlive = false)
-            lutLoader.release()
-            atlasDecoder.cancel()
-            destroyNativeHandle(contextAlive = false)
+        clearFaceBoundsIfActive()
+        atlasDecoder.cancel()
+        virtualBgManager.requestStop()
+        val teardown = Runnable {
+            synchronized(lifecycleLock) {
+                clearFaceBoundsIfActive()
+                faceWorker?.close(); faceWorker = null
+                bodyWorker?.close(); bodyWorker = null
+                rawAuxWorker?.close(); rawAuxWorker = null
+                multiclassWorker?.close(); multiclassWorker = null
+                handWorker?.close(); handWorker = null
+                personSegmenter?.close(); personSegmenter = null
+                hairSegmenter?.close(); hairSegmenter = null
+                virtualBgManager.close(contextAlive = false)
+                arAccessoryManager.release(contextAlive = false)
+                lutLoader.release()
+                atlasDecoder.cancel()
+                destroyNativeHandle(contextAlive = false)
+                publishedLatencyFrames = 0
+            }
+        }
+        val onMainThread = try {
+            val main = Looper.getMainLooper()
+            main != null && Looper.myLooper() === main
+        } catch (_: Throwable) {
+            false
+        }
+        if (onMainThread) {
+            try {
+                TEARDOWN_EXECUTOR.execute(teardown)
+            } catch (_: RejectedExecutionException) {
+                teardown.run()
+            }
+        } else {
+            teardown.run()
         }
     }
 
@@ -1400,6 +1437,7 @@ internal class LiveBeautyCppEngine(
         alignEngaged = false
         alignHealthy = true
         alignOffSince = Long.MIN_VALUE
+        refreshPublishedLatencyFrames()
         invalidateBoundAssets()
 
         destroyNativeHandle(contextAlive)
@@ -3510,6 +3548,10 @@ internal class LiveBeautyCppEngine(
                 if (widths[i] > widths[largestIdx]) largestIdx = i
             }
             return largestIdx
+        }
+
+        private val TEARDOWN_EXECUTOR = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "livebeauty-teardown").apply { isDaemon = true }
         }
     }
 }

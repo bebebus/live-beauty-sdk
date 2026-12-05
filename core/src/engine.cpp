@@ -207,6 +207,7 @@ void LiveBeautyEngine::resetTracking() {
         ++auxEpoch_;
         {
             std::lock_guard<std::mutex> mlock(mapperMutex_);
+            mapperEpoch_ = auxEpoch_;
             occlusionSolver_.reset();
             faceParsingMapper_.reset();
         }
@@ -280,6 +281,12 @@ void LiveBeautyEngine::releaseGpuResources() {
         // on GPU resource release so EGL context recreation never uploads stale masks or blocks fallback.
         std::lock_guard<std::mutex> lock(auxMutex_);
         ++auxEpoch_;
+        {
+            std::lock_guard<std::mutex> mlock(mapperMutex_);
+            mapperEpoch_ = auxEpoch_;
+            occlusionSolver_.reset();
+            faceParsingMapper_.reset();
+        }
         semanticOccActive_ = false;
         lastSemanticSubmitMs_ = kTimeInvalid;
         stagedOccDirty_ = false;
@@ -484,7 +491,8 @@ bool LiveBeautyEngine::submitAuxRgbaSample(
     const uint8_t* rgbaTopDown,
     int srcWidth,
     int srcHeight,
-    float retouchStrength) {
+    float retouchStrength,
+    uint64_t expectedAuxEpoch) {
     if (!rgbaTopDown || srcWidth <= 0 || srcHeight <= 0) return false;
     bool hasBounds = false;
     CropRect bounds{};
@@ -494,6 +502,7 @@ bool LiveBeautyEngine::submitAuxRgbaSample(
     uint64_t reqEpoch = 0;
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
+        if (expectedAuxEpoch != UINT64_MAX && auxEpoch_ != expectedAuxEpoch) return false;
         reqEpoch = auxEpoch_;
         hasBounds = hasLatestFaceBounds_;
         bounds = latestFaceBounds_;
@@ -524,6 +533,7 @@ bool LiveBeautyEngine::submitAuxRgbaSample(
     bool computedResidual = false;
     {
         std::lock_guard<std::mutex> mlock(mapperMutex_);
+        if (reqEpoch != mapperEpoch_) return false;
         if (!semanticAlive) {
             occlusionSolver_.compute(rgbaTopDown, srcWidth, srcHeight, &bounds, localOcc.data(), rollRad);
             localLowerOcc = occlusionSolver_.lowerFaceOcclusion();
@@ -595,6 +605,7 @@ bool LiveBeautyEngine::submitFaceParsingClassMap(
     std::array<uint8_t, math::FaceParsingMapper::kOutPixels> localHair{};
     {
         std::lock_guard<std::mutex> mlock(mapperMutex_);
+        if (reqEpoch != mapperEpoch_) return false;
         if (prevSemMs != kTimeInvalid && safeAbsDiffMs(sampleTsMs, prevSemMs) > 800ULL) {
             faceParsingMapper_.reset();
         }
@@ -647,6 +658,7 @@ bool LiveBeautyEngine::submitFaceParsingLogits(
     std::array<uint8_t, math::FaceParsingMapper::kOutPixels> localHair{};
     {
         std::lock_guard<std::mutex> mlock(mapperMutex_);
+        if (reqEpoch != mapperEpoch_) return false;
         if (prevSemMs != kTimeInvalid && safeAbsDiffMs(sampleTsMs, prevSemMs) > 800ULL) {
             faceParsingMapper_.reset();
         }
@@ -708,6 +720,7 @@ bool LiveBeautyEngine::submitMulticlass6LogitsRegion(
     std::array<uint8_t, math::FaceParsingMapper::kOutPixels> localPerson{};
     {
         std::lock_guard<std::mutex> mlock(mapperMutex_);
+        if (reqEpoch != mapperEpoch_) return false;
         if (prevSemMs != kTimeInvalid && safeAbsDiffMs(sampleTsMs, prevSemMs) > 800ULL) {
             faceParsingMapper_.reset();
         }
@@ -753,7 +766,8 @@ bool LiveBeautyEngine::submitMulticlass6PlanarRegion(
     const float* const planes[6],
     int srcWidth, int srcHeight,
     int padX, int padY, int validW, int validH,
-    int64_t sampleTsMs) {
+    int64_t sampleTsMs,
+    uint64_t expectedAuxEpoch) {
     if (!planes || srcWidth <= 0 || srcHeight <= 0 || validW <= 0 || validH <= 0) return false;
     bool hasP = false, hasS = false;
     CropRect pBounds{}, sBounds{};
@@ -761,6 +775,7 @@ bool LiveBeautyEngine::submitMulticlass6PlanarRegion(
     uint64_t reqEpoch = 0;
     {
         std::lock_guard<std::mutex> lock(auxMutex_);
+        if (expectedAuxEpoch != UINT64_MAX && auxEpoch_ != expectedAuxEpoch) return false;
         reqEpoch = auxEpoch_;
         hasP = hasLatestFaceBounds_;
         pBounds = latestFaceBounds_;
@@ -774,6 +789,7 @@ bool LiveBeautyEngine::submitMulticlass6PlanarRegion(
     std::array<uint8_t, math::FaceParsingMapper::kOutPixels> localPerson{};
     {
         std::lock_guard<std::mutex> mlock(mapperMutex_);
+        if (reqEpoch != mapperEpoch_) return false;
         if (prevSemMs != kTimeInvalid && safeAbsDiffMs(sampleTsMs, prevSemMs) > 800ULL) {
             faceParsingMapper_.reset();
         }

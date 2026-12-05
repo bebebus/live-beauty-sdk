@@ -564,6 +564,7 @@ static BOOL FLTIsBlockedIPv4Address(const struct in_addr *addr) {
     if (a == 169 && b == 254) return YES;                                    // Link-local 169.254/16
     if (a == 172 && b >= 16 && b <= 31) return YES;                          // Private 172.16/12
     if (a == 192 && b == 168) return YES;                                    // Private 192.168/16
+    if (a == 198 && (b == 18 || b == 19)) return YES;                        // Benchmark 198.18/15
     if (a >= 224) return YES;                                                // Multicast / reserved / broadcast
     return NO;
 }
@@ -587,10 +588,16 @@ static BOOL FLTIsBlockedHost(NSString *host) {
     }
     const char *cHost = [lower UTF8String];
     if (!cHost) return YES;
-    struct in_addr v4;
-    // v3.10.2 (#19): Also check inet_aton to catch Darwin IPv4 shorthands (127.1, 2130706433, 0x7f000001, 0177.1).
-    if (inet_pton(AF_INET, cHost, &v4) == 1 || inet_aton(cHost, &v4) == 1) {
-        return FLTIsBlockedIPv4Address(&v4);
+    struct in_addr v4p, v4a;
+    // v3.10.2 (#19) + v3.10.3 (#9): Evaluate both inet_pton and inet_aton without short-circuiting so Darwin's
+    // decimal-vs-octal leading-zero ambiguity (0177.0.0.1, 012.0.0.1) is always rejected.
+    BOOL pOk = (inet_pton(AF_INET, cHost, &v4p) == 1);
+    BOOL aOk = (inet_aton(cHost, &v4a) == 1);
+    if (pOk || aOk) {
+        if (pOk && aOk && v4p.s_addr != v4a.s_addr) return YES;
+        if (pOk && FLTIsBlockedIPv4Address(&v4p)) return YES;
+        if (aOk && FLTIsBlockedIPv4Address(&v4a)) return YES;
+        return NO;
     }
     struct in6_addr v6;
     if (inet_pton(AF_INET6, cHost, &v6) == 1) {
@@ -607,6 +614,7 @@ static BOOL FLTIsBlockedHost(NSString *host) {
         if (isLoopback && bytes[15] == 1) return YES;                        // ::1
         if ((bytes[0] & 0xFE) == 0xFC) return YES;                           // fc00::/7 ULA
         if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80) return YES;       // fe80::/10 link-local
+        if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0) return YES;       // fec0::/10 site-local
         if (bytes[0] == 0xFF) return YES;                                    // ff00::/8 multicast
         // v3.10.2 (#19): Block embedded-IPv4 / transition prefixes (::/96, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 2002::/16, 2001::/32).
         if (bytes[0] == 0x20 && bytes[1] == 0x02) return YES;                // 6to4 2002::/16
@@ -680,7 +688,7 @@ static BOOL FLTIsBlockedHost(NSString *host) {
         @"relight", @"oilControl", @"neckTone", @"ambientMakeupBlend", @"matteTemporal", @"blemishRemove",
         @"virtualBgStrength", @"hairDye", @"hairShine",
         @"bloom", @"filmGrain", @"autoWhiteBalance",
-        @"chromaKeySimilarity", @"chromaKeySmoothness", @"chromaKeyDespill",
+        @"chromaKeyDespill",
     ];
     for (NSString *key in unitKeys) {
         id value = values[key];
@@ -689,6 +697,19 @@ static BOOL FLTIsBlockedHost(NSString *host) {
         if (![value isKindOfClass:NSNumber.class] ||
             CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() ||
             !isfinite([value doubleValue]) || [value doubleValue] < 0 || [value doubleValue] > maximum) return NO;
+    }
+    // v3.10.3 (#14): Align chromaKeySimilarity [0.05, 0.95] & chromaKeySmoothness [0.01, 0.80] across C++/Android/iOS/Dart.
+    id simVal = values[@"chromaKeySimilarity"];
+    if (simVal) {
+        if (![simVal isKindOfClass:NSNumber.class] ||
+            CFGetTypeID((__bridge CFTypeRef)simVal) == CFBooleanGetTypeID() ||
+            !isfinite([simVal doubleValue]) || [simVal doubleValue] < 0.05 || [simVal doubleValue] > 0.95) return NO;
+    }
+    id smoothVal = values[@"chromaKeySmoothness"];
+    if (smoothVal) {
+        if (![smoothVal isKindOfClass:NSNumber.class] ||
+            CFGetTypeID((__bridge CFTypeRef)smoothVal) == CFBooleanGetTypeID() ||
+            !isfinite([smoothVal doubleValue]) || [smoothVal doubleValue] < 0.01 || [smoothVal doubleValue] > 0.80) return NO;
     }
     for (NSString *key in @[@"chinShape", @"foreheadShape", @"eyeDistance", @"eyeCorner", @"noseLength", @"mouthSize", @"colorTemp", @"colorTint"]) {
         id value = values[key];
@@ -1001,8 +1022,12 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
                 _activeFrameDelayFrames = 0;
                 return NULL;
             }
+            const BOOL extFaceAnchor = [metal respondsToSelector:@selector(hasExternalFaceAnchoredLayers)] &&
+                                       [(id)metal hasExternalFaceAnchoredLayers];
+            const BOOL faceTrackingNeeded = FLTFaceTrackingWanted(config, !self.faceTrackingFailed) ||
+                                            (!self.faceTrackingFailed && extFaceAnchor);
             const BOOL faceWantedForDelay = (self.faceTracker != nil && config[@"frameDelayFrames"] == nil &&
-                                             FLTFaceTrackingWanted(config, !self.faceTrackingFailed));
+                                             faceTrackingNeeded);
             int desiredDelay = 0;
             if (faceWantedForDelay) {
                 desiredDelay = [self.faceTracker respondsToSelector:@selector(recommendedFrameDelayFrames)]
@@ -1065,7 +1090,7 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
                                                  height:rawH
                                              sampleTsMs:rawTs
                                              receivedMs:nowMs];
-                    } else if (faceCount == 0 && FLTFaceTrackingWanted(config, !self.faceTrackingFailed) &&
+                    } else if (faceCount == 0 && faceTrackingNeeded &&
                                [lmTracker respondsToSelector:@selector(latestCompletedTimestampMs:hasFace:)]) {
                         int64_t completedTs = -1;
                         BOOL hasFace = NO;
@@ -1085,7 +1110,7 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
                         _lastMetalLandmarkTs = rawTs;
                         _lastMetalCompletedTs = rawTs;
                         [metal submitFaceLandmarks:rawPts pointCount:nPts width:rawW height:rawH sampleTsMs:rawTs receivedMs:nowMs];
-                    } else if (FLTFaceTrackingWanted(config, !self.faceTrackingFailed) &&
+                    } else if (faceTrackingNeeded &&
                                [lmTracker respondsToSelector:@selector(latestCompletedTimestampMs:hasFace:)]) {
                         int64_t completedTs = -1;
                         BOOL hasFace = NO;

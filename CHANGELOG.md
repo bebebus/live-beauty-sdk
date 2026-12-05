@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.10.3] - 2026-12-05
+
+### Fixed
+- **C++ Core, RHI & JNI (`GlesDevice`, `WebGl2Device`, `LiveBeautyEngine`, `live_beauty_jni.cpp`)**:
+  - Replaced boolean `persistent` with reference-counted `uint32_t pinCount` in both `GlesDevice` and `WebGl2Device` so shared persistent external textures never unpin prematurely, and closed all JNI pin/unpin tracking gaps (`occTex`, `aiResidualTex`, `stickerTex[4]`, `ar3dTex[4]`, `bundleTexs`) (`#1`).
+  - Added `mapperEpoch_` synchronization under `mapperMutex_` (in both `resetTracking()` and `releaseGpuResources()`) plus `auxEpoch()` and optional `expectedAuxEpoch` on `submitAuxRgbaSample` / `submitMulticlass6PlanarRegion` to prevent async workers from contaminating reset EMA history or committing split-lock stale masks (`#7`).
+- **Android SDK & GL (`LiveBeautyProcessor`, `VideoEffectsFilter`, `LiveBeautyCppEngine`, `LutLoader`, `VideoBackgroundPlayer`, `VirtualBackgroundManager`, `FaceTextureSampler`, `FrameDelay`, `MakeupPass`)**:
+  - Added `onExternalEngineAttached` / `onExternalEngineDetached` lifecycle callbacks so `LiveBeautyProcessor.activeCppEngine` is published only after `onGlCreated` succeeds and cleared immediately on failure/fallback/release; cleared stale GL texture ID caches in `onGlReleased` and eliminated duplicate `lutLoader.restart` on `initGlFilter` failure (`#8`).
+  - Hardened `LutLoader` SSRF protection to block non-canonical IPv4 literals (hex/octal/short), `198.18.0.0/15`, IPv6 `fec0::/10`, and embedded-IPv4 / transition prefixes (`::/96`, `::ffff:0:0/96`, `::ffff:0:0:0/96`, `64:ff9b::/96`, `64:ff9b:1::/48`, `2002::/16`, `2001::/32`) (`#10`).
+  - Added ES 3.0 default-VAO & unbound-VBO guards (`withUnboundVaoAndVbo` + `saveAndUnbindHostVertexState`/`restoreHostVertexState`) around all Kotlin client-side `FloatBuffer` draws and saved/restored `GL_TEXTURE_BINDING_2D`, `GL_TEXTURE_BINDING_EXTERNAL_OES`, `GL_ACTIVE_TEXTURE`, and `GL_VERTEX_ARRAY_BINDING` in `VideoBackgroundPlayer` (`#11`).
+  - Serialized `MakeupPass.AtlasLoader.request()` under `publishLock`, switched non-GL `VideoEffectsFilter.release()` to `makeupPass.cancelPending()` (`#17`), offloaded `LiveBeautyCppEngine.onHostDetached()` blocking teardown/join off the Android main thread (`#20`), and published `LiveBeautyCppEngine.latencyFrames` via a single `@Volatile` snapshot (`#28`).
+- **iOS SDK & Flutter Plugin (`FLTVideoEffects`, `FLTLiveBeautyMetalEngine`, `FLTFaceLandmarkTracker`, `LiveBeautySdkPlugin`, `beauty_config.dart`, `beauty_extensions.dart`)**:
+  - Eliminated Darwin `inet_pton || inet_aton` leading-zero IPv4 SSRF short-circuit bypass (`0177.0.0.1`, `012.0.0.1`) and blocked `fec0::/10` + `198.18.0.0/15` (`#9`).
+  - Preserved manual `setVirtualBackgroundImage:mode:strength:` across subsequent `setConfiguration:` calls while stopping prior dynamic/video VBG, scoped built-in `arAccessory` to slot 0 via `_autoAr3dOwned`, released prior AR/sticker handles on `applyEffectBundleJson:`, included `_ownedBundleTextures` in external layer detection, and synced `extFaceAnchor` frame delay & `submitFaceMissAtMs:` (`#12`, `#13`).
+  - Fixed `LiveBeautySdkPlugin.m` `applyMergedConfig:` so explicit `setConfig` changes override prior `setPipelineOptions`/`setVirtualBackgroundTexture` state (`#13`), aligned `chromaKeySimilarity` `[0.05, 0.95]` & `chromaKeySmoothness` `[0.01, 0.80]` on iOS, added `preferHalfFloat` to Flutter `LiveBeautyConfig` (`#14`), weighted multi-face anchor width by `aspectInv` in `FLTFaceLandmarkTracker.m` (`#27`), and exposed `resolvedTier` in Flutter `LiveBeautyPerfStats` across Android/iOS/Dart (`#28`).
+
 ## [3.10.2] - 2026-12-05
 
 ### Fixed

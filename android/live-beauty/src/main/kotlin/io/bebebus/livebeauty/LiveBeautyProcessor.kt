@@ -93,11 +93,30 @@ class LiveBeautyProcessor(
                         if (cachedCameraShaking) {
                             engine.setCameraShaking(true)
                         }
-                        activeCppEngine = engine
                     }
                 }
             }
         } else null,
+        // v3.10.3 (#8): 仅在 onGlCreated 成功后发布 activeCppEngine，初始化失败/运行期回退/释放时同步清空，避免延迟失配与调用死引擎。
+        onExternalEngineAttached = { attached ->
+            if (attached is LiveBeautyCppEngine) {
+                synchronized(extLock) {
+                    activeCppEngine = attached
+                }
+            }
+        },
+        onExternalEngineDetached = { detached ->
+            synchronized(extLock) {
+                if (activeCppEngine === detached) {
+                    activeCppEngine = null
+                    lastOesSyncedConfig = null
+                    if (lastOesReportedLoad != 0) {
+                        lastOesReportedLoad = 0
+                        onLoadReducedCallback(0)
+                    }
+                }
+            }
+        },
     )
 
     override val latencyFrames: Int
@@ -262,6 +281,18 @@ class LiveBeautyProcessor(
 
     override fun onGlReleased(contextAlive: Boolean) {
         val prevEngine = synchronized(extLock) {
+            // v3.10.3 (#8): 清除已随旧 EGLContext 失效的原始 GL 纹理 ID 缓存，仅保留逻辑选项（maxFaces/frameDelay/cameraShaking）。
+            cachedVbgSet = false
+            cachedVbgTex = 0
+            cachedVbgAspect = 0f
+            cachedVbgMode = VirtualBackgroundMode.NONE
+            cachedVbgStrength = 1f
+            cachedStickers.fill(null)
+            cachedAr3d.fill(null)
+            cachedOcclusionTex = 0
+            cachedAiResSet = false
+            cachedAiResTex = 0
+            cachedAiResStrength = 0f
             activeCppEngine.also { activeCppEngine = null }
         }
         lastOesSyncedConfig = null

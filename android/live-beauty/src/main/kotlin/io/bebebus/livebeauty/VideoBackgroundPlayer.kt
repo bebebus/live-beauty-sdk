@@ -6,6 +6,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.opengl.GLES11Ext
 import android.opengl.GLES20.*
+import android.opengl.GLES30
 import android.os.SystemClock
 import android.view.Surface
 import java.io.File
@@ -153,11 +154,21 @@ internal class VideoBackgroundPlayer {
         val prevProgram = IntArray(1)
         val prevArrayBuf = IntArray(1)
         val prevActiveTex = IntArray(1)
+        val prevTex2d = IntArray(1)
+        val prevTexOes = IntArray(1)
+        val prevVao = IntArray(1)
+        val isEs3 = probeEs3Context()
         glGetIntegerv(GL_FRAMEBUFFER_BINDING, prevFbo, 0)
         glGetIntegerv(GL_VIEWPORT, prevVp, 0)
         glGetIntegerv(GL_CURRENT_PROGRAM, prevProgram, 0)
         glGetIntegerv(GL_ARRAY_BUFFER_BINDING, prevArrayBuf, 0)
         glGetIntegerv(GL_ACTIVE_TEXTURE, prevActiveTex, 0)
+        glActiveTexture(GL_TEXTURE0)
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, prevTex2d, 0)
+        glGetIntegerv(GLES11Ext.GL_TEXTURE_BINDING_EXTERNAL_OES, prevTexOes, 0)
+        if (isEs3) {
+            try { GLES30.glGetIntegerv(GLES30.GL_VERTEX_ARRAY_BINDING, prevVao, 0) } catch (_: Throwable) { prevVao[0] = 0 }
+        }
         val prevBlend = glIsEnabled(GL_BLEND)
         val prevCull = glIsEnabled(GL_CULL_FACE)
         val prevScissor = glIsEnabled(GL_SCISSOR_TEST)
@@ -181,7 +192,10 @@ internal class VideoBackgroundPlayer {
             glDisable(GL_CULL_FACE)
             glDisable(GL_SCISSOR_TEST)
             glDisable(GL_DEPTH_TEST)
-            // v3.10.2 (#15): Unbind host VBO before passing client-side FloatBuffer to glVertexAttribPointer.
+            // v3.10.2 (#15) + v3.10.3 (#11): Unbind host VAO & VBO before passing client-side FloatBuffer to glVertexAttribPointer.
+            if (isEs3 && prevVao[0] != 0) {
+                try { GLES30.glBindVertexArray(0) } catch (_: Throwable) {}
+            }
             glBindBuffer(GL_ARRAY_BUFFER, 0)
             glUseProgram(oesProgram)
 
@@ -200,7 +214,6 @@ internal class VideoBackgroundPlayer {
 
             glDisableVertexAttribArray(attrPos)
             glDisableVertexAttribArray(attrUv)
-            glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
 
             textureAspect = fboW.toFloat() / max(1, fboH).toFloat()
             true
@@ -208,7 +221,13 @@ internal class VideoBackgroundPlayer {
             false
         } finally {
             glBindBuffer(GL_ARRAY_BUFFER, prevArrayBuf[0])
+            if (isEs3 && prevVao[0] != 0) {
+                try { GLES30.glBindVertexArray(prevVao[0]) } catch (_: Throwable) {}
+            }
             glUseProgram(prevProgram[0])
+            glActiveTexture(GL_TEXTURE0)
+            glBindTexture(GL_TEXTURE_2D, prevTex2d[0])
+            glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, prevTexOes[0])
             glActiveTexture(if (prevActiveTex[0] >= GL_TEXTURE0) prevActiveTex[0] else GL_TEXTURE0)
             if (prevBlend) glEnable(GL_BLEND) else glDisable(GL_BLEND)
             if (prevCull) glEnable(GL_CULL_FACE) else glDisable(GL_CULL_FACE)
@@ -224,13 +243,18 @@ internal class VideoBackgroundPlayer {
         glGenTextures(1, ids, 0)
         oesTexId = ids[0]
         if (oesTexId == 0) return false
+        val prevActiveTex = IntArray(1)
+        val prevTexOes = IntArray(1)
+        glGetIntegerv(GL_ACTIVE_TEXTURE, prevActiveTex, 0)
         glActiveTexture(GL_TEXTURE0)
+        glGetIntegerv(GLES11Ext.GL_TEXTURE_BINDING_EXTERNAL_OES, prevTexOes, 0)
         glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
         glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
         glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
         glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
-        glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+        glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, prevTexOes[0])
+        glActiveTexture(if (prevActiveTex[0] >= GL_TEXTURE0) prevActiveTex[0] else GL_TEXTURE0)
 
         val st = SurfaceTexture(oesTexId)
         val sf = Surface(st)
@@ -429,6 +453,12 @@ internal class VideoBackgroundPlayer {
         glTextureId = 0
         fboW = 0
         fboH = 0
+    }
+
+    /** v3.10.3 (#20): 非阻塞发出停播信号（不 join），供主线程 onHostDetached 立即唤醒解码线程退出。 */
+    fun requestStop() {
+        activeSession?.stopFlag?.set(true)
+        decodeThread?.interrupt()
     }
 
     fun release(contextAlive: Boolean) {

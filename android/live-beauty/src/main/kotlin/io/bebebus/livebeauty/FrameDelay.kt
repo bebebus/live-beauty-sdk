@@ -100,17 +100,19 @@ internal class FrameDelay(private val gl: Ops = GlesOps) {
             }
             glViewport(0, 0, width, height)
             glUseProgram(program)
-            vertices.position(0)
-            glVertexAttribPointer(position, 2, GL_FLOAT, false, 16, vertices)
-            glEnableVertexAttribArray(position)
-            vertices.position(2)
-            glVertexAttribPointer(coordinate, 2, GL_FLOAT, false, 16, vertices)
-            glEnableVertexAttribArray(coordinate)
-            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, source)
-            glUniform1i(sampler, 0)
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
-            glDisableVertexAttribArray(position); glDisableVertexAttribArray(coordinate)
-            glBindTexture(GL_TEXTURE_2D, 0)
+            withUnboundVaoAndVbo(invalidate) {
+                vertices.position(0)
+                glVertexAttribPointer(position, 2, GL_FLOAT, false, 16, vertices)
+                glEnableVertexAttribArray(position)
+                vertices.position(2)
+                glVertexAttribPointer(coordinate, 2, GL_FLOAT, false, 16, vertices)
+                glEnableVertexAttribArray(coordinate)
+                glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, source)
+                glUniform1i(sampler, 0)
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
+                glDisableVertexAttribArray(position); glDisableVertexAttribArray(coordinate)
+                glBindTexture(GL_TEXTURE_2D, 0)
+            }
         }
 
         override fun checkNoError(): Boolean = glGetError() == GL_NO_ERROR

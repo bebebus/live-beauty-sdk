@@ -43,6 +43,10 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
     NSMutableDictionary<NSString *, id> *_pipelineOptions;
     NSMutableDictionary<NSString *, id> *_virtualBgState;
     NSMutableDictionary<NSNumber *, NSDictionary *> *_stickers;
+    NSNumber *_lastConfigMaxFaces;
+    NSNumber *_lastConfigBgBlur;
+    NSString *_lastConfigVbgPreset;
+    NSNumber *_lastConfigVbgStrength;
 }
 
 - (instancetype)init {
@@ -133,20 +137,46 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
 
 - (void)applyMergedConfig:(NSDictionary *)dict {
     NSMutableDictionary *merged = [dict mutableCopy];
-    // v3.10.2 (#7): Honor explicit setPipelineOptions / setVirtualBackgroundTexture overrides even when
-    // LiveBeautyConfig.toMap() carries default maxFaces / virtualBgStrength values.
+    // v3.10.2 (#7) + v3.10.3 (#13): Keep setPipelineOptions / setVirtualBackgroundTexture overrides only while
+    // subsequent setConfig calls leave those fields unchanged; explicit changes in setConfig take precedence (matching Android).
+    NSNumber *inMaxFaces = isStrictNumber(dict[@"maxFaces"]) ? (NSNumber *)dict[@"maxFaces"] : nil;
     if (_pipelineOptions[@"maxFaces"]) {
-        merged[@"maxFaces"] = _pipelineOptions[@"maxFaces"];
+        if (inMaxFaces && _lastConfigMaxFaces && ![inMaxFaces isEqualToNumber:_lastConfigMaxFaces]) {
+            [_pipelineOptions removeObjectForKey:@"maxFaces"];
+        } else {
+            merged[@"maxFaces"] = _pipelineOptions[@"maxFaces"];
+        }
     }
     if (_pipelineOptions[@"frameDelayFrames"] && !merged[@"frameDelayFrames"]) {
         merged[@"frameDelayFrames"] = _pipelineOptions[@"frameDelayFrames"];
     }
+    NSNumber *inBgBlur = isStrictNumber(dict[@"backgroundBlur"]) ? (NSNumber *)dict[@"backgroundBlur"] : nil;
+    NSString *inVbgPreset = [dict[@"virtualBgPreset"] isKindOfClass:[NSString class]] ? (NSString *)dict[@"virtualBgPreset"] : nil;
+    NSNumber *inVbgStrength = isStrictNumber(dict[@"virtualBgStrength"]) ? (NSNumber *)dict[@"virtualBgStrength"] : nil;
+    BOOL bgModeChangedInConfig =
+        (inBgBlur && _lastConfigBgBlur && fabs([inBgBlur doubleValue] - [_lastConfigBgBlur doubleValue]) > 1e-6) ||
+        (inVbgPreset && _lastConfigVbgPreset && ![inVbgPreset isEqualToString:_lastConfigVbgPreset]);
     if (_virtualBgState[@"mode"]) {
-        merged[@"backgroundMode"] = _virtualBgState[@"mode"];
+        if (bgModeChangedInConfig) {
+            [_virtualBgState removeObjectForKey:@"mode"];
+        } else {
+            merged[@"backgroundMode"] = _virtualBgState[@"mode"];
+        }
     }
+    BOOL bgStrengthChangedInConfig =
+        (inVbgStrength && _lastConfigVbgStrength && fabs([inVbgStrength doubleValue] - [_lastConfigVbgStrength doubleValue]) > 1e-6);
     if (_virtualBgState[@"strength"]) {
-        merged[@"virtualBgStrength"] = _virtualBgState[@"strength"];
+        if (bgStrengthChangedInConfig || bgModeChangedInConfig) {
+            [_virtualBgState removeObjectForKey:@"strength"];
+        } else {
+            merged[@"virtualBgStrength"] = _virtualBgState[@"strength"];
+        }
     }
+    _lastConfigMaxFaces = inMaxFaces ?: @1;
+    _lastConfigBgBlur = inBgBlur ?: @0.0;
+    _lastConfigVbgPreset = inVbgPreset ?: @"none";
+    _lastConfigVbgStrength = inVbgStrength ?: @1.0;
+
     [[self ensureEffects] setConfiguration:merged];
     [_sharedMetalEngine setConfiguration:merged];
 }
@@ -375,6 +405,7 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
                 @"activePassesMask": @0,
                 @"frameCount": @0,
                 @"activeFaces": @0,
+                @"resolvedTier": @2,
             });
         }
     } else if ([@"dispose" isEqualToString:call.method]) {
@@ -383,6 +414,10 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
         [_stickers removeAllObjects];
         [_virtualBgState removeAllObjects];
         [_pipelineOptions removeAllObjects];
+        _lastConfigMaxFaces = nil;
+        _lastConfigBgBlur = nil;
+        _lastConfigVbgPreset = nil;
+        _lastConfigVbgStrength = nil;
         result(nil);
     } else {
         result(FlutterMethodNotImplemented);

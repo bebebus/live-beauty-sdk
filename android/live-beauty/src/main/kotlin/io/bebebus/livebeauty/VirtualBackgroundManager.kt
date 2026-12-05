@@ -226,6 +226,11 @@ internal class VirtualBackgroundManager {
 
     internal val isClosed: Boolean get() = closed.get()
 
+    /** v3.10.3 (#20): 非阻塞向后台视频解码线程发送中断停止信号，不阻塞主线程。 */
+    fun requestStop() {
+        videoPlayer.requestStop()
+    }
+
     fun close(contextAlive: Boolean) {
         synchronized(publishLock) {
             closed.set(true)

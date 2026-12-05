@@ -423,6 +423,11 @@ internal class MakeupPass(private val assets: AssetManager?) {
         blushTex = 0; contourTex = 0; browTex = 0; eyeTex = 0; irisTex = 0
     }
 
+    /** v3.10.3 (#17): 非 GL 线程拆除路径仅取消后台贴图解码，不触碰 GL 线程字段。 */
+    fun cancelPending() {
+        atlases.cancel()
+    }
+
     /** 上下文已销毁，遗忘旧句柄；在途的解码结果作废，新上下文重新解码。 */
     fun release() {
         baseTexture = 0; baseFbo = 0; w = 0; h = 0
@@ -455,9 +460,12 @@ internal class MakeupPass(private val assets: AssetManager?) {
         private var requested = false // 仅 GL 线程
 
         fun request(mgr: AssetManager) {
-            if (requested) return
-            requested = true
-            val gen = generation
+            // v3.10.3 (#17): 在 publishLock 下原子检查并置位 requested 与捕获 generation，消除与 cancel() 的竞态。
+            val gen = synchronized(publishLock) {
+                if (requested) return
+                requested = true
+                generation
+            }
             DECODER.execute {
                 for (index in ATLAS_PATHS.indices) {
                     if (gen != generation) return@execute

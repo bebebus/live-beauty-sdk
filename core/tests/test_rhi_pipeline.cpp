@@ -4982,6 +4982,54 @@ void testV3916AuditPipelineFixes() {
             wgl.wrapExternalTexture(h, false);
         }
         EXPECT_TRUE(wgl.unwrapWebGlTexture(atlasId) == 0u);
+
+        // v3.10.3 (#1): Reference-counted pinCount prevents premature unpin when two slots share one GL texture.
+        const TextureId sharedA = wgl.wrapExternalTexture(600, true);
+        const TextureId sharedB = wgl.wrapExternalTexture(600, true);
+        EXPECT_TRUE(sharedA == sharedB && sharedA != kInvalidTexture);
+        wgl.unpinExternalTexture(sharedA);
+        for (uint32_t h = 3000; h < 3200; ++h) {
+            wgl.wrapExternalTexture(h, false);
+        }
+        // Still pinned by sharedB -> MUST survive 200 transient churn wraps.
+        EXPECT_TRUE(wgl.unwrapWebGlTexture(sharedB) == 600u);
+        // Unpin second reference -> now reclaimable.
+        wgl.unpinExternalTexture(sharedB);
+        for (uint32_t h = 4000; h < 4200; ++h) {
+            wgl.wrapExternalTexture(h, false);
+        }
+        EXPECT_TRUE(wgl.unwrapWebGlTexture(sharedB) == 0u);
+    }
+
+    // v3.10.3 (#7): auxEpoch() + expectedAuxEpoch rejects stale split-lock submissions after resetTracking().
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        engine.setHardwareProfile("Adreno (TM) 750", 8, 12288);
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.smoothing = 0.45f;
+        cfg.blemishRemove = 0.65f;
+        engine.setConfig(cfg);
+
+        std::array<float, FaceMeshFrame::kCoordCount> mpXy{};
+        makeMediaPipeFace(720.0f / 1280.0f, mpXy);
+        engine.submitFaceLandmarks(1000, mpXy.data(), 478, 720, 1280, 1000);
+        const uint64_t epochBefore = engine.auxEpoch();
+        engine.resetTracking();
+        const uint64_t epochAfter = engine.auxEpoch();
+        EXPECT_TRUE(epochAfter > epochBefore);
+
+        std::vector<uint8_t> auxRgba(64 * 64 * 4, 160);
+        EXPECT_TRUE(!engine.submitAuxRgbaSample(auxRgba.data(), 64, 64, 0.50f, epochBefore));
+
+        std::vector<float> plane0(16 * 16, 0.0f);
+        std::vector<float> plane5(16 * 16, 1.0f);
+        const float* planes[6] = {plane0.data(), plane0.data(), plane0.data(), plane0.data(), plane0.data(), plane5.data()};
+        EXPECT_TRUE(!engine.submitMulticlass6PlanarRegion(planes, 16, 16, 0, 0, 16, 16, 1033, epochBefore));
+        // Current epoch still succeeds cleanly.
+        EXPECT_TRUE(engine.submitMulticlass6PlanarRegion(planes, 16, 16, 0, 0, 16, 16, 1066, epochAfter));
+        engine.releaseGpuResources();
     }
 }
 

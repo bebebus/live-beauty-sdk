@@ -216,8 +216,8 @@ void GlesDevice::eraseStaleExternalFramebuffer(uint32_t fbo) {
 
 TextureId GlesDevice::wrapExternalTexture(uint32_t glTexId, bool persistent) {
     if (glTexId == 0) return kInvalidTexture;
-    // v3.9.13 (#13) + v3.9.16 (#19) + v3.10.2 (#1): Prefer active internal TextureId on GL name reuse;
-    // protect persistent asset wrappers (makeup atlases, LUT, VBG, stickers, AR3D) and use true LRU for transient ones.
+    // v3.9.13 (#13) + v3.9.16 (#19) + v3.10.2 (#1) + v3.10.3 (#1): Prefer active internal TextureId on GL name reuse;
+    // reference-count persistent asset wrappers (pinCount) so shared slots never unpin prematurely, and LRU-evict transient ones.
     for (const auto& [id, rec] : textures_) {
         if (!rec.external && rec.glTex == glTexId) return id;
     }
@@ -227,11 +227,11 @@ TextureId GlesDevice::wrapExternalTexture(uint32_t glTexId, bool persistent) {
     for (auto& [id, rec] : textures_) {
         if (rec.external) {
             if (rec.glTex == glTexId) {
-                if (persistent) rec.persistent = true;
+                if (persistent) ++rec.pinCount;
                 rec.lastUseTick = ++lruTick_;
                 return id;
             }
-            if (!rec.persistent) {
+            if (rec.pinCount == 0u) {
                 ++transientCount;
                 if (lruVictim == kInvalidTexture || rec.lastUseTick < lruMinTick) {
                     lruVictim = id;
@@ -244,14 +244,14 @@ TextureId GlesDevice::wrapExternalTexture(uint32_t glTexId, bool persistent) {
         textures_.erase(lruVictim);
     }
     const TextureId id = nextId_++;
-    textures_[id] = TexRecord{glTexId, true, persistent, ++lruTick_};
+    textures_[id] = TexRecord{glTexId, true, persistent ? 1u : 0u, ++lruTick_};
     return id;
 }
 
 void GlesDevice::unpinExternalTexture(TextureId tex) {
     auto it = textures_.find(tex);
-    if (it != textures_.end() && it->second.external) {
-        it->second.persistent = false;
+    if (it != textures_.end() && it->second.external && it->second.pinCount > 0u) {
+        --it->second.pinCount;
     }
 }
 
