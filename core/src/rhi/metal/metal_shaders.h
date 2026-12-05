@@ -739,7 +739,7 @@ fragment float4 fs_body_warp(QuadOut in [[stage_in]],
         }
         if (c.x > 0.0f) {
             float ts = (t + 0.95f * torso) / (0.18f * torso);
-            float r = abs(s) / (1.60f * width);
+            float r = abs(s) / (1.85f * width);
             float f = r < 1.0f ? (1.0f - r * r) * (1.0f - r * r) : 0.0f;
             s *= 1.0f + c.x * exp(-0.5f * ts * ts) * f;
         }
@@ -747,7 +747,7 @@ fragment float4 fs_body_warp(QuadOut in [[stage_in]],
         if (b.w > 0.0f) {
             for (int i = 0; i < 2; ++i) {
                 float2 center = hip - axis * (0.65f * torso) + side * ((float(i) * 2.0f - 1.0f) * 0.45f * width);
-                float ratio = length(m - center) / max(0.42f * width, 0.001f);
+                float ratio = length(m - center) / max(0.56f * width, 0.001f);
                 m = center + (m - center) * clamp(1.0f - (1.0f - ratio * ratio) * b.w, 0.0f, 1.0f);
             }
         }

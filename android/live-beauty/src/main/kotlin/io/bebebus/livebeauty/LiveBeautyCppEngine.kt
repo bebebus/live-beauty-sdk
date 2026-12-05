@@ -2636,9 +2636,9 @@ internal class LiveBeautyCppEngine(
                         .setBaseOptions(BaseOptions.builder().setModelAssetPath(BodyPoseTracker.MODEL).build())
                         .setRunningMode(RunningMode.VIDEO)
                         .setNumPoses(1)
-                        .setMinPoseDetectionConfidence(0.5f)
-                        .setMinPosePresenceConfidence(0.5f)
-                        .setMinTrackingConfidence(0.5f)
+                        .setMinPoseDetectionConfidence(0.35f)
+                        .setMinPosePresenceConfidence(0.35f)
+                        .setMinTrackingConfidence(0.35f)
                         .build(),
                 ).also { detector = it }
                 val image = ByteBufferImageBuilder(

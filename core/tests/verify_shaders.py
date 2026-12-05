@@ -237,6 +237,8 @@ def main() -> int:
           "Symmetric matte edge motion release in GLES & Metal (seg-9)")
     check("2.80 * width" in g_body and "2.80f * width" in m_body and "3.80 * width" in g_body and "3.80f * width" in m_body,
           "Widened C1 neck & leg lateral falloff in GLES & Metal (shape-10)")
+    check("1.85 * width" in g_body and "1.85f * width" in m_body and "0.56 * width" in g_body and "0.56f * width" in m_body,
+          "Widened shoulder envelope (1.85w) & bust radius (0.56w) in GLES & Metal (v3.10.9)")
 
     # 9. v3.9.9 Code Review shader fixes (GLES + Metal parity)
     g_skin_blur = extract_body(gles, "kSkinMaskBlurPersonFrag", "kGuidedDiffFrag")

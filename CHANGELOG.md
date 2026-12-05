@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.10.9] - 2026-12-05
+
+### 修复
+- **C++ 核心与双端美体管线（`body_geometry.h`, `body_geometry.cpp`, `engine.cpp`, `render_pipeline.cpp`, `gles_shaders.cpp`, `metal_shaders.h`, Android `LiveBeautyCppEngine.kt`, `BodyPoseTracker.kt`）**：
+  - 修复半身/坐姿与近景直播场景美体完全失效的问题：`BodyGeometry::fromPose` 支持仅双肩有效（髋部画外或低置信度）时自动按解剖比例重建虚拟躯干锚点，并将首次锁定/维持可见度阈值分别放宽至 `0.40` / `0.25`（兼容 Apple Vision 与 MediaPipe 半身自信度）；3/4 站姿膝盖在画外时同步推理 `legs = 1.0`（坐姿仍严格 `0`），膝盖迟滞门限调整为 `0.40` / `0.25`。
+  - 在 `LiveBeautyEngine::processFrame` 新增正脸直立人脸锚定上半身兜底（仅在无有效 `bodyState` 时按 478 点人脸下颌与脸宽派生临时肩髋状态，真实姿态到达后优先覆盖），并将 `PoseLandmarker` 检测/存在/跟踪置信度下调至 `0.35`、陈旧姿态超时放宽至 `400ms`。
+  - 校准 `RenderPipeline` 5 轴美体形变增益（瘦腰 `0.26`、美胸 `0.34`、长腿 `0.34`、瘦肩 `0.24`、天鹅颈 `0.28`），并将 GLES/Metal `kBodyWarp` 瘦肩横向包络扩至 `1.85w`、美胸半径扩至 `0.56w`。
+
 ## [3.10.8] - 2026-12-05
 
 ### 修复

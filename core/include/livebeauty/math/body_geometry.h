@@ -14,8 +14,8 @@ struct PoseLandmark {
 
 struct BodyGeometry {
     static constexpr int kStateSize = 7;
-    static constexpr float kVisibilityAcquire = 0.6f;
-    static constexpr float kVisibilityKeep = 0.4f;
+    static constexpr float kVisibilityAcquire = 0.40f;
+    static constexpr float kVisibilityKeep = 0.25f;
 
     float hipX = 0.0f;
     float hipY = 0.0f;

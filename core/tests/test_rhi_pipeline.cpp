@@ -5123,6 +5123,89 @@ void testV3107PersonMaskCohesionFixes() {
     dev.destroyTexture(camTex);
 }
 
+void testV3109HalfBodyAndFaceFallbackBodyWarp() {
+    MockRhiDevice dev;
+    LiveBeautyEngine engine(dev);
+    const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+
+    // 1. Half-body pose (only shoulders visible, hips cropped off): kPassBody runs with legs=0
+    {
+        auto cfg = BeautyConfig::original();
+        cfg.enabled = true;
+        cfg.waistSlim = 0.70f;
+        cfg.shoulderSlim = 0.60f;
+        cfg.legLengthen = 0.80f;
+        engine.setConfig(cfg);
+
+        std::array<math::PoseLandmark, 33> pose{};
+        pose[0] = {0.50f, 0.25f, 0.90f};
+        pose[11] = {0.36f, 0.46f, 0.85f};
+        pose[12] = {0.64f, 0.46f, 0.85f};
+        EXPECT_TRUE(engine.submitBodyPose(1000, pose.data(), 33, 720, 1280));
+        engine.processFrame(camTex, 720, 1280, 1000, 1000);
+        dev.calls.clear();
+        engine.processFrame(camTex, 720, 1280, 1033, 1033);
+        EXPECT_TRUE((engine.stats().activePassesMask & kPassBody) != 0);
+
+        float seenLegAxisLen = 0.0f;
+        float seenWaist = 0.0f;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kBodyWarp && c.uniforms.count >= 3) {
+                seenLegAxisLen = std::hypot(c.uniforms.v[0].z, c.uniforms.v[0].w);
+                seenWaist = c.uniforms.v[1].z;
+            }
+        }
+        EXPECT_TRUE(std::fabs(seenLegAxisLen - 1.0f) < 1e-4f);  // legs=0 -> unit axis vector
+        EXPECT_TRUE(seenWaist > 0.01f);
+    }
+
+    // 2. Close-up / pose miss with active face tracking: face-anchored upper-body fallback activates kPassBody
+    {
+        engine.resetTracking();
+        auto cfg = BeautyConfig::original();
+        cfg.enabled = true;
+        cfg.waistSlim = 0.65f;
+        cfg.shoulderSlim = 0.65f;
+        cfg.bustEnhance = 0.65f;
+        cfg.neckLengthen = 0.65f;
+        engine.setConfig(cfg);
+
+        std::array<float, FaceMeshFrame::kCoordCount> mp{};
+        makeMediaPipeFace(720.0f / 1280.0f, mp);
+        EXPECT_TRUE(engine.submitFaceLandmarks(2000, mp.data(), 478, 720, 1280, 2000));
+        engine.processFrame(camTex, 720, 1280, 2000, 2000);
+        dev.calls.clear();
+        engine.processFrame(camTex, 720, 1280, 2050, 2050);
+        EXPECT_TRUE((engine.stats().activePassesMask & kPassBody) != 0);
+
+        float seenLegAxisLen = 0.0f;
+        float seenWaist = 0.0f;
+        float seenShoulder = 0.0f;
+        float seenBust = 0.0f;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kBodyWarp && c.uniforms.count >= 3) {
+                seenLegAxisLen = std::hypot(c.uniforms.v[0].z, c.uniforms.v[0].w);
+                seenWaist = c.uniforms.v[1].z;
+                seenBust = c.uniforms.v[1].w;
+                seenShoulder = c.uniforms.v[2].x;
+            }
+        }
+        EXPECT_TRUE(std::fabs(seenLegAxisLen - 1.0f) < 1e-4f);
+        EXPECT_TRUE(seenWaist > 0.02f && seenBust > 0.02f && seenShoulder > 0.02f);
+
+        // Once person leaves (face miss past timeout), kPassBody turns off cleanly.
+        for (int f = 1; f <= 25; ++f) {
+            const int64_t ts = 2050 + f * 40;
+            engine.submitFaceMiss(ts);
+            engine.processFrame(camTex, 720, 1280, ts, ts);
+        }
+        EXPECT_TRUE((engine.stats().activePassesMask & kPassBody) == 0);
+    }
+
+    engine.releaseGpuResources();
+    dev.destroyTexture(camTex);
+}
+
 }  // namespace
 
 int main() {
@@ -5158,6 +5241,7 @@ int main() {
     testV3915AuditPipelineFixes();
     testV3916AuditPipelineFixes();
     testV3107PersonMaskCohesionFixes();
+    testV3109HalfBodyAndFaceFallbackBodyWarp();
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty RHI & RenderPipeline tests passed!\n";
         return 0;

@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "io.bebebus"
-version = "3.10.8"
+version = "3.10.9"
 
 android {
     namespace = "io.bebebus.livebeauty"

@@ -1546,11 +1546,11 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
     float appliedNeck = 0.0f;
     float neckBandOverride = 0.0f;
     if (in.hasBody && in.bodyState7 && bodyMod > 1e-4f && config.hasBodyReshape()) {
-        const float legStrength = config.legLengthen * 0.28f * bodyMod * in.bodyState7[6];
-        const float waist = config.waistSlim * 0.16f * bodyMod;
-        const float bust = config.bustEnhance * 0.14f * bodyMod;
-        const float shoulder = config.shoulderSlim * 0.12f * bodyMod;
-        float neck = config.neckLengthen * 0.22f * bodyMod;
+        const float legStrength = config.legLengthen * 0.34f * bodyMod * in.bodyState7[6];
+        const float waist = config.waistSlim * 0.26f * bodyMod;
+        const float bust = config.bustEnhance * 0.34f * bodyMod;
+        const float shoulder = config.shoulderSlim * 0.24f * bodyMod;
+        float neck = config.neckLengthen * 0.28f * bodyMod;
 
         // v3.9.6 (shape-n3/shape-m4): Stateful 150ms smoothed chin-aware neckBand ratio AND chinClearance
         // prevent single-frame neck jump during head nod or transient face loss (< 1000ms).

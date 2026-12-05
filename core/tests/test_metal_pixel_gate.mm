@@ -3464,6 +3464,98 @@ void testV397MetalAuditPixelInvariants(MetalDevice& dev) {
     }
 }
 
+void testV3109MetalHalfBodyAndFaceFallbackBodyWarp(MetalDevice& dev) {
+    constexpr int kW = 128, kH = 128;
+    std::vector<uint8_t> camPx(kW * kH * 4, 255);
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            const int o = (y * kW + x) * 4;
+            camPx[o + 0] = static_cast<uint8_t>(128.0f + 95.0f * std::sin(x * 0.25f));
+            camPx[o + 1] = static_cast<uint8_t>(128.0f + 95.0f * std::sin(y * 0.25f));
+            camPx[o + 2] = static_cast<uint8_t>(128.0f + 60.0f * std::cos((x + y) * 0.20f));
+        }
+    }
+    const TextureId camTex = dev.createTexture2D(kW, kH, TextureFormat::kRgba8, camPx.data());
+
+    // 1. Half-body pose (shoulders only, hips offscreen) + 5-axis reshape produces clear visible Metal warp
+    {
+        LiveBeautyEngine engine(dev);
+        BeautyConfig cfg = BeautyConfig::original();
+        cfg.enabled = true;
+        cfg.waistSlim = 0.85f;
+        cfg.shoulderSlim = 0.85f;
+        cfg.bustEnhance = 0.85f;
+        cfg.neckLengthen = 0.85f;
+        engine.setConfig(cfg);
+
+        std::array<PoseLandmark, 33> pose{};
+        pose[0] = {0.50f, 0.22f, 0.90f};
+        pose[11] = {0.34f, 0.44f, 0.85f};
+        pose[12] = {0.66f, 0.44f, 0.85f};
+        TextureId outTex = kInvalidTexture;
+        for (int f = 0; f < 6; ++f) {
+            const int64_t ts = 1000 + f * 66;
+            EXPECT_TRUE(engine.submitBodyPose(ts, pose.data(), 33, kW, kH));
+            outTex = engine.processFrame(camTex, kW, kH, ts, ts);
+        }
+        EXPECT_TRUE((engine.stats().activePassesMask & kPassBody) != 0);
+
+        std::vector<uint8_t> out(kW * kH * 4, 0);
+        EXPECT_TRUE(dev.readbackTextureRgba8(outTex, out.data(), kW, kH));
+        int maxHorizDelta = 0;
+        int maxVertDelta = 0;
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const int o = (y * kW + x) * 4;
+                maxHorizDelta = std::max(maxHorizDelta, std::abs(int(out[o + 0]) - int(camPx[o + 0])));
+                maxVertDelta = std::max(maxVertDelta, std::abs(int(out[o + 1]) - int(camPx[o + 1])));
+            }
+        }
+        EXPECT_TRUE(maxHorizDelta >= 20 && maxVertDelta >= 15);
+        engine.releaseGpuResources();
+    }
+
+    // 2. Close-up face-anchored fallback (no submitBodyPose) still drives fs_body_warp cleanly on Metal
+    {
+        LiveBeautyEngine engine(dev);
+        BeautyConfig cfg = BeautyConfig::original();
+        cfg.enabled = true;
+        cfg.waistSlim = 0.80f;
+        cfg.shoulderSlim = 0.80f;
+        cfg.neckLengthen = 0.80f;
+        engine.setConfig(cfg);
+
+        const auto& xyz = FaceMeshTopology::kCanonicalXyz;
+        const float scale = 0.24f / FaceMeshFilter::canonicalFaceWidth();
+        std::array<float, FaceMeshFrame::kCoordCount> mpXy{};
+        for (int i = 0; i < FaceMeshTopology::kFaceVertexCount; ++i) {
+            mpXy[i * 2] = 0.50f + xyz[i * 3] * scale;
+            mpXy[i * 2 + 1] = 0.30f - xyz[i * 3 + 1] * scale;
+        }
+        for (int i = 468; i < 478; ++i) { mpXy[i * 2] = 0.50f; mpXy[i * 2 + 1] = 0.28f; }
+        TextureId outTex = kInvalidTexture;
+        for (int f = 0; f < 6; ++f) {
+            const int64_t ts = 2000 + f * 33;
+            EXPECT_TRUE(engine.submitFaceLandmarks(ts, mpXy.data(), 478, kW, kH, ts));
+            outTex = engine.processFrame(camTex, kW, kH, ts, ts);
+        }
+        EXPECT_TRUE((engine.stats().activePassesMask & kPassBody) != 0);
+        std::vector<uint8_t> out(kW * kH * 4, 0);
+        EXPECT_TRUE(dev.readbackTextureRgba8(outTex, out.data(), kW, kH));
+        int maxHorizDelta = 0;
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const int o = (y * kW + x) * 4;
+                maxHorizDelta = std::max(maxHorizDelta, std::abs(int(out[o + 0]) - int(camPx[o + 0])));
+            }
+        }
+        EXPECT_TRUE(maxHorizDelta >= 20);
+        engine.releaseGpuResources();
+    }
+
+    dev.destroyTexture(camTex);
+}
+
 }  // namespace
 
 int main() {
@@ -3499,6 +3591,7 @@ int main() {
         testV393NoDarkShadowPatchesBodyFaceHairGuided(dev);
         testV394MetalAuditPixelInvariants(dev);
         testV397MetalAuditPixelInvariants(dev);
+        testV3109MetalHalfBodyAndFaceFallbackBodyWarp(dev);
 
         if (gFailures == 0) {
             std::cout << "PASS  all Apple Metal GPU pixel gates (L1/L2/L6, E1-E4, R1, V1/H1, H2, S1, M1, P1-P4, E2E) passed!\n";

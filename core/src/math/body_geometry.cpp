@@ -10,22 +10,25 @@ namespace livebeauty::math {
 
 bool BodyGeometry::fromPose(const PoseLandmark* points, int count, float aspect, BodyGeometry& out) {
     if (!points || count < 33 || !std::isfinite(aspect) || aspect <= 0.0f) return false;
+    constexpr int kNose = 0;
     constexpr int kLShoulder = 11;
     constexpr int kRShoulder = 12;
     constexpr int kLHip = 23;
     constexpr int kRHip = 24;
     constexpr int kLKnee = 25;
     constexpr int kRKnee = 26;
-    constexpr float kMinVis = 0.5f;
+    constexpr float kMinVis = 0.35f;
 
-    auto visible = [&](int idx, float margin, float minVis) {
+    auto visibleBox = [&](int idx, float loX, float hiX, float loY, float hiY, float minVis) {
         const auto& pt = points[idx];
         return std::isfinite(pt.x) && std::isfinite(pt.y) && pt.visibility >= minVis &&
-               pt.x >= -margin && pt.x <= 1.0f + margin &&
-               pt.y >= -margin && pt.y <= 1.0f + margin;
+               pt.x >= loX && pt.x <= hiX &&
+               pt.y >= loY && pt.y <= hiY;
     };
-    if (!visible(kLShoulder, 0.1f, kVisibilityKeep) || !visible(kRShoulder, 0.1f, kVisibilityKeep) ||
-        !visible(kLHip, 0.1f, kVisibilityKeep) || !visible(kRHip, 0.1f, kVisibilityKeep)) {
+    auto visible = [&](int idx, float margin, float minVis) {
+        return visibleBox(idx, -margin, 1.0f + margin, -margin, 1.0f + margin, minVis);
+    };
+    if (!visible(kLShoulder, 0.1f, kVisibilityKeep) || !visible(kRShoulder, 0.1f, kVisibilityKeep)) {
         return false;
     }
 
@@ -37,48 +40,124 @@ bool BodyGeometry::fromPose(const PoseLandmark* points, int count, float aspect,
 
     const double shX = 0.5 * (px(kLShoulder) + px(kRShoulder));
     const double shY = 0.5 * (py(kLShoulder) + py(kRShoulder));
-    const double hipX = 0.5 * (px(kLHip) + px(kRHip));
-    const double hipY = 0.5 * (py(kLHip) + py(kRHip));
-
     const double msX = shX;
     const double msY = shY / ratio;
-    const double mhX = hipX;
-    const double mhY = hipY / ratio;
-    const double dx = mhX - msX;
-    const double dy = mhY - msY;
-    const double torso = std::hypot(dx, dy);
-    if (torso < 0.05 || torso > 1.5) return false;
-
     const double shSpan = std::hypot(mx(kLShoulder) - mx(kRShoulder), my(kLShoulder) - my(kRShoulder));
-    const double hipSpan = std::hypot(mx(kLHip) - mx(kRHip), my(kLHip) - my(kRHip));
-    const double half = 0.5 * std::max(shSpan, hipSpan);
-    if (half < 0.02 || half > 0.8) return false;
+    if (shSpan < 0.04 || shSpan > 1.6) return false;
 
-    const double ax = dx / torso;
-    const double ay = dy / torso;
+    const bool lHipOk = visibleBox(kLHip, -0.1f, 1.1f, -0.1f, 1.15f, kVisibilityKeep);
+    const bool rHipOk = visibleBox(kRHip, -0.1f, 1.1f, -0.1f, 1.15f, kVisibilityKeep);
+
+    if (lHipOk && rHipOk) {
+        const double hipX = 0.5 * (px(kLHip) + px(kRHip));
+        const double hipY = 0.5 * (py(kLHip) + py(kRHip));
+        const double mhX = hipX;
+        const double mhY = hipY / ratio;
+        const double dx = mhX - msX;
+        const double dy = mhY - msY;
+        const double torso = std::hypot(dx, dy);
+        if (torso < 0.05 || torso > 1.5) return false;
+
+        const double hipSpan = std::hypot(mx(kLHip) - mx(kRHip), my(kLHip) - my(kRHip));
+        const double half = 0.5 * std::max(shSpan, hipSpan);
+        if (half < 0.02 || half > 0.8) return false;
+
+        const double ax = dx / torso;
+        const double ay = dy / torso;
+        if (-ay < 0.64) return false;
+
+        auto belowHip = [&](int idx, float minVis) {
+            if (!visible(idx, 0.15f, minVis)) return false;
+            return (mx(idx) - mhX) * ax + (my(idx) - mhY) * ay > 0.3 * torso;
+        };
+        auto kneeSeated = [&](int idx) {
+            if (!visible(idx, 0.15f, 0.35f)) return false;
+            return (mx(idx) - mhX) * ax + (my(idx) - mhY) * ay <= 0.3 * torso;
+        };
+        const bool lkHard = belowHip(kLKnee, kMinVis);
+        const bool rkHard = belowHip(kRKnee, kMinVis);
+        const bool lkSoft = belowHip(kLKnee, 0.25f);
+        const bool rkSoft = belowHip(kRKnee, 0.25f);
+        const bool lSeated = kneeSeated(kLKnee);
+        const bool rSeated = kneeSeated(kRKnee);
+
+        float kneeVis = 0.0f;
+        float legs = 0.0f;
+        if (lkSoft && rkSoft) {
+            kneeVis = std::min(points[kLKnee].visibility, points[kRKnee].visibility);
+            legs = (lkHard && rkHard) ? 1.0f : 0.0f;
+        } else if (lkHard && !rSeated) {
+            kneeVis = points[kLKnee].visibility;
+            legs = 1.0f;
+        } else if (rkHard && !lSeated) {
+            kneeVis = points[kRKnee].visibility;
+            legs = 1.0f;
+        } else if (!lSeated && !rSeated && hipY >= 0.22) {
+            // 3/4 standing pose with knees cropped below frame: infer straight lower legs unless seated.
+            kneeVis = std::min(points[kLHip].visibility, points[kRHip].visibility);
+            legs = 1.0f;
+        }
+        const float vis = std::min({points[kLShoulder].visibility, points[kRShoulder].visibility,
+                                    points[kLHip].visibility, points[kRHip].visibility});
+
+        out.hipX = static_cast<float>(hipX);
+        out.hipY = static_cast<float>(hipY);
+        out.axisX = static_cast<float>(ax);
+        out.axisY = static_cast<float>(ay);
+        out.torso = static_cast<float>(torso);
+        out.half = static_cast<float>(half);
+        out.legs = legs;
+        out.visibility = vis;
+        out.kneeVisibility = kneeVis;
+        return true;
+    }
+
+    // Half-body / seated / close-up mode: shoulders visible while one or both hips are cropped or occluded.
+    if (lHipOk && py(kLHip) >= shY - 0.02) return false;
+    if (rHipOk && py(kRHip) >= shY - 0.02) return false;
+    if (visible(kNose, 0.1f, 0.40f) && py(kNose) < shY - 0.05) return false;
+
+    const double sx = mx(kLShoulder) - mx(kRShoulder);
+    const double sy = my(kLShoulder) - my(kRShoulder);
+    double nx = -sy;
+    double ny = sx;
+    if (ny > 0.0) {
+        nx = -nx;
+        ny = -ny;
+    }
+    const double nLen = std::hypot(nx, ny);
+    if (nLen < 1e-5) return false;
+    nx /= nLen;
+    ny /= nLen;
+    double ax = 0.30 * nx;
+    double ay = 0.30 * ny - 0.70;
+    const double aLen = std::hypot(ax, ay);
+    if (aLen < 1e-5) return false;
+    ax /= aLen;
+    ay /= aLen;
     if (-ay < 0.64) return false;
 
-    auto belowHip = [&](int idx, float minVis) {
-        if (!visible(idx, 0.05f, minVis)) return false;
-        return (mx(idx) - mhX) * ax + (my(idx) - mhY) * ay > 0.3 * torso;
-    };
-    const bool kneesBelow = belowHip(kLKnee, 0.35f) && belowHip(kRKnee, 0.35f);
-    const float kneeVis = kneesBelow
-        ? std::min(points[kLKnee].visibility, points[kRKnee].visibility)
-        : 0.0f;
-    const float legs = (belowHip(kLKnee, kMinVis) && belowHip(kRKnee, kMinVis)) ? 1.0f : 0.0f;
-    const float vis = std::min({points[kLShoulder].visibility, points[kRShoulder].visibility,
-                                points[kLHip].visibility, points[kRHip].visibility});
+    double torso = detail::clampd(1.45 * shSpan, 0.12, 1.35);
+    if (lHipOk || rHipOk) {
+        const int hipIdx = lHipOk ? kLHip : kRHip;
+        const double proj = (mx(hipIdx) - msX) * ax + (my(hipIdx) - msY) * ay;
+        if (proj <= 0.05) return false;
+        torso = detail::clampd(proj, 1.0 * shSpan, 2.0 * shSpan);
+    }
+    const double half = 0.5 * shSpan;
+    if (half < 0.02 || half > 0.8) return false;
 
-    out.hipX = static_cast<float>(hipX);
-    out.hipY = static_cast<float>(hipY);
+    const double mhX = msX + ax * torso;
+    const double mhY = msY + ay * torso;
+    out.hipX = static_cast<float>(mhX);
+    out.hipY = static_cast<float>(mhY * ratio);
     out.axisX = static_cast<float>(ax);
     out.axisY = static_cast<float>(ay);
     out.torso = static_cast<float>(torso);
     out.half = static_cast<float>(half);
-    out.legs = legs;
-    out.visibility = vis;
-    out.kneeVisibility = kneeVis;
+    out.legs = 0.0f;
+    out.visibility = std::min(points[kLShoulder].visibility, points[kRShoulder].visibility);
+    out.kneeVisibility = 0.0f;
     return true;
 }
 
@@ -141,7 +220,7 @@ const float* BodyGeometrySmoother::update(
             lastLeadY_ = 0.0f;
             lastAlpha_ = 0.5f;
             lastSampleIntervalMs_ = 67.0f;
-            legsOn_ = (kneeVis >= 0.0f) ? (kneeVis >= 0.6f) : (targetState[6] > 0.5f);
+            legsOn_ = (kneeVis >= 0.0f) ? (kneeVis >= 0.40f) : (targetState[6] > 0.5f);
             legsDropCount_ = 0;
             legsWeight_ = legsOn_ ? 1.0f : 0.0f;
             state_[6] = legsWeight_;
@@ -183,12 +262,12 @@ const float* BodyGeometrySmoother::update(
             }
             if (kneeVis >= 0.0f) {
                 if (!legsOn_) {
-                    if (kneeVis >= 0.60f) {
+                    if (kneeVis >= 0.40f) {
                         legsOn_ = true;
                         legsDropCount_ = 0;
                     }
                 } else {
-                    if (kneeVis < 0.35f) {
+                    if (kneeVis < 0.25f) {
                         if (++legsDropCount_ >= 3) {
                             legsOn_ = false;
                             legsDropCount_ = 0;

@@ -664,7 +664,7 @@ void main() {
         }
         if (uU2.x > 0.0) {
             float ts = (t + 0.95 * torso) / (0.18 * torso);
-            float r = abs(s) / (1.60 * width);
+            float r = abs(s) / (1.85 * width);
             float f = r < 1.0 ? (1.0 - r * r) * (1.0 - r * r) : 0.0;
             s *= 1.0 + uU2.x * exp(-0.5 * ts * ts) * f;
         }
@@ -672,7 +672,7 @@ void main() {
         if (uU1.w > 0.0) {
             for (int i = 0; i < 2; i++) {
                 vec2 c = hip - axis * (0.65 * torso) + side * ((float(i) * 2.0 - 1.0) * 0.45 * width);
-                float ratio = length(m - c) / max(0.42 * width, 0.001);
+                float ratio = length(m - c) / max(0.56 * width, 0.001);
                 m = c + (m - c) * clamp(1.0 - (1.0 - ratio * ratio) * uU1.w, 0.0, 1.0);
             }
         }

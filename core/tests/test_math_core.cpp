@@ -3809,6 +3809,76 @@ void testV3916AuditMathFixes() {
     }
 }
 
+void testV3109HalfBodyAndStandingLegsGeometry() {
+    // 1. Half-body (shoulders only, hips cropped off bottom & vis=0): accepted with legs=0 and synthetic torso
+    {
+        std::array<PoseLandmark, 33> pts{};
+        pts[0] = {0.50f, 0.20f, 0.90f};   // Nose above shoulders
+        pts[11] = {0.36f, 0.42f, 0.85f};
+        pts[12] = {0.64f, 0.42f, 0.85f};
+        pts[23] = {0.40f, 1.35f, 0.05f};  // Offscreen/unreliable hips
+        pts[24] = {0.60f, 1.35f, 0.05f};
+        BodyGeometry bg{};
+        EXPECT_TRUE(BodyGeometry::fromPose(pts.data(), 33, 9.0f / 16.0f, bg));
+        EXPECT_NEAR(bg.legs, 0.0f, 1e-6f);
+        EXPECT_TRUE(bg.axisY < -0.90f);
+        EXPECT_TRUE(bg.torso > 0.30f);
+        EXPECT_NEAR(bg.half, 0.14f, 1e-4f);
+        EXPECT_TRUE(bg.visibility >= 0.80f);
+    }
+
+    // 2. Apple Vision lower confidence (0.42) acquires on first frame & maintains above 0.25
+    {
+        std::array<PoseLandmark, 33> pts{};
+        pts[11] = {0.38f, 0.40f, 0.42f};
+        pts[12] = {0.62f, 0.40f, 0.45f};
+        BodyGeometry bg{};
+        EXPECT_TRUE(BodyGeometry::fromPose(pts.data(), 33, 9.0f / 16.0f, bg));
+        EXPECT_TRUE(bg.visibility >= BodyGeometry::kVisibilityAcquire);
+        float st[BodyGeometry::kStateSize]{};
+        bg.toState(st);
+        BodyGeometrySmoother sm;
+        const float* smoothed = sm.update(st, 1000, 1000, bg.visibility, bg.kneeVisibility);
+        EXPECT_TRUE(smoothed != nullptr);
+    }
+
+    // 3. 3/4 standing pose (high hips at top-down y=0.55 => hipY=0.45 >= 0.22, knees cropped): infers legs=1
+    {
+        std::array<PoseLandmark, 33> pts{};
+        pts[11] = {0.40f, 0.25f, 0.90f};
+        pts[12] = {0.60f, 0.25f, 0.90f};
+        pts[23] = {0.42f, 0.55f, 0.90f};
+        pts[24] = {0.58f, 0.55f, 0.90f};
+        BodyGeometry bg{};
+        EXPECT_TRUE(BodyGeometry::fromPose(pts.data(), 33, 9.0f / 16.0f, bg));
+        EXPECT_NEAR(bg.legs, 1.0f, 1e-6f);
+    }
+
+    // 4. Seated pose (knees visible near hip height): legs strictly stays 0
+    {
+        std::array<PoseLandmark, 33> pts{};
+        pts[11] = {0.40f, 0.25f, 0.90f};
+        pts[12] = {0.60f, 0.25f, 0.90f};
+        pts[23] = {0.42f, 0.55f, 0.90f};
+        pts[24] = {0.58f, 0.55f, 0.90f};
+        pts[25] = {0.43f, 0.58f, 0.90f};
+        pts[26] = {0.57f, 0.58f, 0.90f};
+        BodyGeometry bg{};
+        EXPECT_TRUE(BodyGeometry::fromPose(pts.data(), 33, 9.0f / 16.0f, bg));
+        EXPECT_NEAR(bg.legs, 0.0f, 1e-6f);
+    }
+
+    // 5. Inverted pose (nose far below shoulders / visible hip above shoulders) still rejected
+    {
+        std::array<PoseLandmark, 33> pts{};
+        pts[0] = {0.50f, 0.70f, 0.90f};
+        pts[11] = {0.40f, 0.45f, 0.90f};
+        pts[12] = {0.60f, 0.45f, 0.90f};
+        BodyGeometry bg{};
+        EXPECT_TRUE(!BodyGeometry::fromPose(pts.data(), 33, 9.0f / 16.0f, bg));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3848,6 +3918,7 @@ int main() {
     testV3910DeepAuditMathFixes();
     testV3915AuditMathFixes();
     testV3916AuditMathFixes();
+    testV3109HalfBodyAndStandingLegsGeometry();
 
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty C++17 math core tests passed!\n";

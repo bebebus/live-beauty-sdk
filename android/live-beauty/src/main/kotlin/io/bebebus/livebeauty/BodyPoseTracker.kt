@@ -36,8 +36,8 @@ class BodyPoseTracker(context: Context, private val onFailure: () -> Unit) {
                 PoseLandmarker.PoseLandmarkerOptions.builder()
                     .setBaseOptions(BaseOptions.builder().setModelAssetPath(MODEL).build())
                     .setRunningMode(RunningMode.VIDEO).setNumPoses(1)
-                    .setMinPoseDetectionConfidence(0.5f).setMinPosePresenceConfidence(0.5f)
-                    .setMinTrackingConfidence(0.5f).build()).also { detector = it }
+                    .setMinPoseDetectionConfidence(0.35f).setMinPosePresenceConfidence(0.35f)
+                    .setMinTrackingConfidence(0.35f).build()).also { detector = it }
             val image = ByteBufferImageBuilder(sample.pixels, sample.width, sample.height, MPImage.IMAGE_FORMAT_RGBA).build()
             val geometry = try {
                 val poses = task.detectForVideo(image, ticket.timestamp).landmarks()

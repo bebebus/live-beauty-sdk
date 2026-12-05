@@ -1277,10 +1277,10 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     math::FaceTimeline::SmoothedMeshView secMeshView{};
     const bool hasSecMesh = (effectiveMaxFaces >= 2) && secondaryTl.meshAt(displayTsMs, secMeshView);
 
-    // Stale body pose timeout (>250ms without fresh pose -> fade out body warp cleanly)
+    // Stale body pose timeout (>400ms without fresh pose -> fade out body warp cleanly)
     if (hasPendingBody_ && pendingBodyTs_ != kTimeInvalid &&
         (frameTimestampMs == kTimeInvalid ||
-         (frameTimestampMs > pendingBodyTs_ && safeAbsDiffMs(frameTimestampMs, pendingBodyTs_) > 250ULL))) {
+         (frameTimestampMs > pendingBodyTs_ && safeAbsDiffMs(frameTimestampMs, pendingBodyTs_) > 400ULL))) {
         hasPendingBody_ = false;
     }
     const float* bodyState = bodySmoother_.update(
@@ -1434,9 +1434,43 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     in.secondaryFace.eyeMakeupKeep = secondaryTl.eyeMakeupKeep();
     in.primaryPromotionCount = promoCount;
 
-    in.hasBody = (bodyState != nullptr);
-    in.bodyState7 = bodyState;
-    in.bodyPresence = bodySmoother_.presence();
+    std::array<float, math::BodyGeometry::kStateSize> faceFallbackBodyState{};
+    const float* resolvedBodyState = bodyState;
+    float resolvedBodyPresence = bodySmoother_.presence();
+    if (!resolvedBodyState && config_.enabled && !config_.compareOriginal &&
+        config_.hasBodyReshape() && hasMesh && meshView.landmarks != nullptr &&
+        meshView.meta != nullptr && primaryTl.presence() > 0.20f) {
+        if (meshView.yawWeight() > 0.20f && std::fabs(meshView.axisX()) > 0.70f) {
+            const float chinX = meshView.landmarks[152 * 2];
+            const float chinY = meshView.landmarks[152 * 2 + 1];
+            const float fw = meshView.faceWidth();
+            const float fh = meshView.faceHeight();
+            if (std::isfinite(chinX) && std::isfinite(chinY) &&
+                chinY >= 0.08f && fw >= 0.04f && fh >= 0.04f) {
+                const float rx = meshView.axisX();
+                const float ry = meshView.axisY();
+                const float downMixX = 0.25f * ry;
+                const float downMixY = 0.25f * (-rx) - 0.75f;
+                const float dLen = std::hypot(downMixX, downMixY);
+                if (dLen > 1e-4f) {
+                    const float ax = downMixX / dLen;
+                    const float ay = downMixY / dLen;
+                    const float half = detail::clampf(1.22f * fw, 0.08f, 0.55f);
+                    const float torso = detail::clampf(2.90f * half, 0.22f, 1.35f);
+                    const float shMx = chinX + ax * (0.50f * fh);
+                    const float shMy = chinY / aspect + ay * (0.50f * fh);
+                    const float hipMx = shMx + ax * torso;
+                    const float hipMy = shMy + ay * torso;
+                    faceFallbackBodyState = {hipMx, hipMy * aspect, ax, ay, torso, half, 0.0f};
+                    resolvedBodyState = faceFallbackBodyState.data();
+                    resolvedBodyPresence = primaryTl.presence() * detail::smoothstep(0.08f, 0.20f, chinY);
+                }
+            }
+        }
+    }
+    in.hasBody = (resolvedBodyState != nullptr);
+    in.bodyState7 = resolvedBodyState;
+    in.bodyPresence = resolvedBodyPresence;
     in.handShieldCoords = handShield;
     const bool bgMaskNeeded = config_.enabled && !config_.compareOriginal &&
         ((config_.backgroundMode == BackgroundMode::kVirtualImage ||
