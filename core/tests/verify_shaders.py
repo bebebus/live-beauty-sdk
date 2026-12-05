@@ -241,8 +241,10 @@ def main() -> int:
     # 9. v3.9.9 Code Review shader fixes (GLES + Metal parity)
     g_skin_blur = extract_body(gles, "kSkinMaskBlurPersonFrag", "kGuidedDiffFrag")
     m_skin_blur = extract_body(metal, "fs_skin_mask_blur_person", "fs_guided_diff")
-    check("max(s.r, s.g)" in g_skin_blur and "max(s.r, s.g)" in m_skin_blur,
-          "kSkinMaskBlurPerson protects eyes/lips (s.g) alongside skin (s.r) in GLES & Metal (v3.9.9 Critical #5)")
+    check("smoothstep(0.55, 0.85, s.r)" in g_skin_blur and "smoothstep(0.55f, 0.85f, s.r)" in m_skin_blur and
+          "smoothstep(0.15, 0.45, s.g)" in g_skin_blur and "smoothstep(0.15f, 0.45f, s.g)" in m_skin_blur and
+          "smoothstep(0.38, 0.68, person)" in g_skin_blur and "smoothstep(0.38f, 0.68f, person)" in m_skin_blur,
+          "kSkinMaskBlurPerson protects inner face/eyes/lips and aligns contour threshold [0.38..0.68] in GLES & Metal (v3.10.7)")
     check("uU7.z > 0.5" in g_hair_a and "uni.u[7].z > 0.5f" in m_hair_a,
           "kHairAlpha protects secondary face oval in dual-face mode in GLES & Metal (v3.9.9 Critical #5)")
     check("sem.r / max(portraitPrior" not in g_comp and "sem.r / max(portraitPrior" not in m_comp and
@@ -272,6 +274,96 @@ def main() -> int:
     check(rb_idx_fn >= 0 and rb_idx_unwrap > rb_idx_fn and rb_idx_flush > rb_idx_unwrap and
           "MTLStorageModePrivate" in metal_dev_mm[rb_idx_fn:rb_idx_fn + 800],
           "MetalDevice::readbackTextureRgba8 unwraps before flush() and validates storageMode/bounds/format (v3.9.10 #18)")
+
+    # 11. v3.10.7 Portrait-background brightness cohesion & contour halo elimination
+    check("smoothstep(0.38, 0.68, personProb)" in g_hair_a and
+          "smoothstep(0.38f, 0.68f, personProb)" in m_hair_a,
+          "kHairAlpha aligns outside-face personProb threshold [0.38..0.68] in GLES & Metal (v3.10.7)")
+    check("smoothstep(0.55, 0.85, rawPoly)" in g_comp and
+          "smoothstep(0.55f, 0.85f, rawPoly)" in m_comp,
+          "hairSkinGuard restricted to inner face (rawPoly 0.55..0.85) in GLES & Metal (v3.10.7)")
+    check("pinkRatio" in g_comp and "hemoGate" in g_comp and
+          "pinkRatio" in m_comp and "hemoGate" in m_comp,
+          "Hemoglobin-aware bodyGate rejects warm/beige walls in GLES & Metal (v3.10.7)")
+    check("0.22 * uU3.x" in g_comp and "0.22f * uTone.x" in m_comp and
+          "0.86 * uU3.x" in g_comp and "0.86f * uTone.x" in m_comp,
+          "Cohesive whiten scene-exposure lift (0.22) & recalibrated skin lift (0.86) in GLES & Metal (v3.10.7)")
+
+    def sim_v3107(rgb255, face_m, raw_poly, prior, non_hair, whiten):
+        c = [v / 255.0 for v in rgb255]
+        y_fine = max(luma(*c), 1e-4)
+        gate = skin_weight(*c)
+        chroma_gate = smoothstep(0.045, 0.10, c[0] - c[2])
+        rel_rb = (c[0] - c[2]) / max(y_fine, 0.08)
+        rel_rg = (c[0] - c[1]) / max(y_fine, 0.08)
+        warm_poly = smoothstep(0.065, 0.165, rel_rb) * smoothstep(0.010, 0.065, rel_rg + 0.015)
+        poly_gate = smoothstep(0.05, 0.14, y_fine) * (
+            0.90 * smoothstep(0.04, 0.22, raw_poly) * warm_poly +
+            (1.0 - 0.90 * smoothstep(0.04, 0.22, raw_poly) * warm_poly) * smoothstep(0.0, 0.25, gate)
+        )
+        # Use exact GLSL mix for poly_gate
+        poly_gate = smoothstep(0.05, 0.14, y_fine) * (
+            (1.0 - smoothstep(0.0, 0.25, gate)) * 0.90 * smoothstep(0.04, 0.22, raw_poly) * warm_poly +
+            smoothstep(0.0, 0.25, gate)
+        )
+        norm_scale = clamp(0.68 / max(y_fine, 0.14), 1.0, 3.0)
+        gate_norm = skin_weight(*(clamp(v * norm_scale, 0.0, 1.0) for v in c))
+        pink_ratio = (c[0] - c[1]) / max(c[0] - c[2], 0.001)
+        hemo_gate = max(smoothstep(0.51, 0.60, pink_ratio), smoothstep(0.15, 0.23, rel_rg))
+        rg_gate = smoothstep(0.052, 0.092, rel_rg)
+        body_chroma = smoothstep(0.090, 0.150, rel_rb) * rg_gate * hemo_gate
+        body_gate = max(gate * chroma_gate * rg_gate * hemo_gate,
+                        gate_norm * body_chroma * smoothstep(0.16, 0.25, y_fine))
+        hair_skin_guard = face_m * smoothstep(0.55, 0.85, raw_poly) * smoothstep(0.22, 0.36, y_fine) * warm_poly
+        eff_non_hair = max(non_hair, hair_skin_guard * smoothstep(0.05, 0.35, non_hair))
+        skin = clamp(face_m * poly_gate + (1.0 - raw_poly) * body_gate * prior, 0.0, 1.0) * eff_non_hair
+
+        col = list(c)
+        if whiten > 0.001:
+            y_sc = luma(*col)
+            black_keep = smoothstep(0.06, 0.22, y_sc)
+            hi_protect = 1.0 - 0.65 * smoothstep(0.72, 0.96, y_sc)
+            g_sc = 0.22 * whiten * black_keep * hi_protect
+            y_new_sc = y_sc * (1.0 + g_sc) / (1.0 + g_sc * y_sc)
+            col = [v * y_new_sc / max(y_sc, 1e-4) for v in col]
+        lift_a = 0.86 * whiten * skin
+        if lift_a > 0.0:
+            y0 = luma(*col)
+            y1 = max(y0, 1e-4)
+            sh_gate = smoothstep(0.04, 0.13, y0) * (0.80 + 0.20 * smoothstep(0.10, 0.30, y0))
+            hi_roll = 1.0 - 0.55 * smoothstep(0.78, 0.96, y0)
+            a = lift_a * sh_gate * hi_roll
+            y2 = y0 * (1.0 + a) / (1.0 + a * y0)
+            col = [v * y2 / y1 for v in col]
+        return body_gate, (luma(*col) - luma(*c)) * 255.0
+
+    indoor_walls = [
+        ("warm_white_LED", (205, 192, 178)),
+        ("cream_beige",    (185, 168, 150)),
+        ("dim_beige",      (130, 116, 102)),
+        ("warm_grey",      (140, 130, 118)),
+        ("off_white",      (215, 206, 195)),
+    ]
+    for w_name, w_rgb in indoor_walls:
+        bg_gate, dy_near = sim_v3107(w_rgb, 0.0, 0.0, 1.0, 1.0, 0.50)
+        _, dy_far = sim_v3107(w_rgb, 0.0, 0.0, 0.0, 1.0, 0.50)
+        check(bg_gate == 0.0 and abs(dy_near - dy_far) < 1e-5,
+              f"Indoor wall {w_name} bodyGate={bg_gate:.3f} zero contour halo (near={dy_near:+.2f}, far={dy_far:+.2f})")
+
+    _, dy_face60 = sim_v3107((175, 135, 112), 1.0, 1.0, 1.0, 1.0, 0.60)
+    _, dy_lit = sim_v3107((135, 114, 106), 0.0, 0.0, 1.0, 1.0, 0.50)
+    _, dy_hollow = sim_v3107((115, 102, 99), 0.0, 0.0, 1.0, 1.0, 0.50)
+    _, dy_deep = sim_v3107((85, 72, 66), 0.0, 0.0, 1.0, 1.0, 0.50)
+    _, dy_cool = sim_v3107((138, 126, 123), 0.0, 0.0, 1.0, 1.0, 0.50)
+    check(dy_face60 >= 26.0 and dy_lit >= 22.0 and dy_hollow >= 20.0 and dy_deep >= 18.0 and dy_cool >= 11.0,
+          f"Skin whitening preserved across face/neck/cool-fair ({dy_face60:.1f}, {dy_lit:.1f}, {dy_hollow:.1f}, {dy_deep:.1f}, {dy_cool:.1f})")
+
+    _, dy_gray_w05 = sim_v3107((120, 120, 120), 0.0, 0.0, 0.0, 1.0, 0.50)
+    _, dy_black_w05 = sim_v3107((28, 26, 27), 0.0, 0.0, 1.0, 1.0, 0.50)
+    _, dy_bright_w05 = sim_v3107((220, 215, 210), 0.0, 0.0, 0.0, 1.0, 0.50)
+    _, dy_gray_w00 = sim_v3107((120, 120, 120), 0.0, 0.0, 0.0, 1.0, 0.00)
+    check(4.0 <= dy_gray_w05 <= 8.0 and dy_black_w05 <= 1.0 and dy_bright_w05 <= 3.0 and abs(dy_gray_w00) < 1e-5,
+          f"Scene cohesion lift bounded (gray={dy_gray_w05:+.2f}, black={dy_black_w05:+.2f}, bright={dy_bright_w05:+.2f}, w0={dy_gray_w00:+.2f})")
 
     if failures:
         print(f"\nFAIL  {len(failures)} shader gate check(s) failed.")

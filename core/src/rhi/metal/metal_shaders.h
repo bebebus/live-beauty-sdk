@@ -282,7 +282,8 @@ fragment float4 fs_skin_mask_blur_person(BlurOut in [[stage_in]],
                                          constant Uniforms& uni [[buffer(1)]]) {
     float4 s = blur5Sample(tex0, in);
     float person = tex1.sample(kLinearClamp, toMtlUv(in.c)).r;
-    float personKeep = max(smoothstep(0.02f, 0.20f, max(s.r, s.g)), smoothstep(0.12f, 0.45f, person));
+    float faceCore = max(smoothstep(0.55f, 0.85f, s.r), smoothstep(0.15f, 0.45f, s.g));
+    float personKeep = max(faceCore, smoothstep(0.38f, 0.68f, person));
     return float4(s.rgb, s.a * mix(1.0f, personKeep, clamp(uni.u[1].x, 0.0f, 1.0f)));
 }
 
@@ -773,11 +774,11 @@ static inline float evalPortraitPrior(float2 uv, float aspect, float4 oval, floa
     float bodyRx = max(oval.z, oval.w * 0.77f);
     float ba = dot(dp, fuBody) / max(bodyRx, 0.0001f);
     float bb = dot(dp, float2(-fuBody.y, fuBody.x)) / max(oval.w, 0.0001f);
-    float headHalo = (1.0f - smoothstep(1.02f, 1.56f, length(float2(pa, pb)))) * (1.0f - smoothstep(0.75f, 1.12f, pb));
+    float headHalo = (1.0f - smoothstep(0.88f, 1.40f, length(float2(pa, pb)))) * (1.0f - smoothstep(0.70f, 1.06f, pb));
     float down = -bb;
-    float sideReach = mix(1.35f, 2.55f, smoothstep(0.55f, 1.35f, down));
+    float sideReach = mix(1.05f, 1.95f, smoothstep(0.55f, 1.35f, down));
     float neckChest = smoothstep(0.28f, 0.92f, down) * (1.0f - smoothstep(3.60f, 5.00f, down)) *
-                      (1.0f - smoothstep(sideReach - 0.45f, sideReach + 0.55f, abs(ba)));
+                      (1.0f - smoothstep(sideReach - 0.40f, sideReach + 0.45f, abs(ba)));
     return clamp(max(headHalo, neckChest) * clamp(presence, 0.0f, 1.0f), 0.0f, 1.0f);
 }
 
@@ -863,16 +864,20 @@ fragment float4 fs_composite_pro(QuadOut in [[stage_in]],
         smoothstep(0.010f, 0.065f, relRG + 0.015f);
     float polyGate = smoothstep(0.05f, 0.14f, yFine) *
         mix(0.90f * smoothstep(0.04f, 0.22f, rawPoly) * warmPoly, 1.0f, smoothstep(0.0f, 0.25f, gate));
-    // v3.9.3: Luminance-normalized body/neck skin gate eliminates dark un-whitened shadow cliffs on
-    // shaded or cool-LED collarbones, necks, chests, and arms while keeping neutral walls & dark hair at 0 bleed.
+    // v3.9.3/v3.10.7: Luminance-normalized body/neck skin gate with hemoglobin redness guard
+    // suppresses warm/beige indoor wall whitening halos while preserving shaded & cool-LED skin.
     float normScale = clamp(0.68f / max(yFine, 0.14f), 1.0f, 3.0f);
     float gateNorm = skinWeight(clamp(fineLow * normScale, 0.0f, 1.0f));
-    float bodyChroma = smoothstep(0.080f, 0.145f, relRB) * smoothstep(0.042f, 0.090f, relRG);
-    float bodyGate = max(gate * chromaGate, gateNorm * bodyChroma * smoothstep(0.16f, 0.25f, yFine));
-    // Protect clearly lit warm skin inside the face polygon from coarse 128x128 hairMask edge bleed
+    float pinkRatio = (fineLow.r - fineLow.g) / max(fineLow.r - fineLow.b, 0.001f);
+    float hemoGate = max(smoothstep(0.51f, 0.60f, pinkRatio), smoothstep(0.15f, 0.23f, relRG));
+    float rgGate = smoothstep(0.052f, 0.092f, relRG);
+    float bodyChroma = smoothstep(0.090f, 0.150f, relRB) * rgGate * hemoGate;
+    float bodyGate = max(gate * chromaGate * rgGate * hemoGate,
+                         gateNorm * bodyChroma * smoothstep(0.16f, 0.25f, yFine));
+    // Protect clearly lit warm skin inside the inner face polygon from coarse 128x128 hairMask edge bleed
     // only along transition edges (smoothstep(0.05, 0.35, nonHair)) so high-confidence light/blonde bangs
-    // (nonHair ~ 0) are never re-whitened as skin (v3.9.5 skin-n3).
-    float hairSkinGuard = faceM * smoothstep(0.22f, 0.36f, yFine) * warmPoly;
+    // (nonHair ~ 0) are never re-whitened as skin (v3.9.5 skin-n3) and outer feather rings stay gated.
+    float hairSkinGuard = faceM * smoothstep(0.55f, 0.85f, rawPoly) * smoothstep(0.22f, 0.36f, yFine) * warmPoly;
     float effNonHair = max(nonHair, hairSkinGuard * smoothstep(0.05f, 0.35f, nonHair));
     float skin = clamp(faceM * polyGate + (1.0f - rawPoly) * bodyGate * portraitPrior * (1.0f - 0.70f * exclM), 0.0f, 1.0f) * effNonHair;
     float3 guided = clamp(original.rgb * guidedA + guidedB, 0.0f, 1.0f);
@@ -994,9 +999,20 @@ fragment float4 fs_composite_pro(QuadOut in [[stage_in]],
         color *= yNewAmb / max(yAmb, 0.0001f);
         color = fitGamut(color, yNewAmb);
     }
+    if (uTone.x > 0.001f) {
+        float ySc = luma709(color);
+        float blackKeep = smoothstep(0.06f, 0.22f, ySc);
+        float hiProtect = 1.0f - 0.65f * smoothstep(0.72f, 0.96f, ySc);
+        float gSc = 0.22f * uTone.x * blackKeep * hiProtect;
+        float yNewSc = ySc * (1.0f + gSc) / (1.0f + gSc * ySc);
+        color *= yNewSc / max(ySc, 0.0001f);
+        float satKeepSc = 1.0f + clamp((yNewSc - ySc) * 0.45f, 0.0f, 0.08f);
+        color = float3(yNewSc) + (color - float3(yNewSc)) * satKeepSc;
+        color = fitGamut(color, yNewSc);
+    }
     float yPre = luma709(color);
     float relightFill = 0.22f * uTone.w * w * faceM * (1.0f - smoothstep(0.20f, 0.55f, yPre));
-    float liftA = 1.12f * uTone.x * w + relightFill;
+    float liftA = 0.86f * uTone.x * w + relightFill;
     float rosyA = 0.25f * uTone.y * w;
     float sculptPlane = max(hiM - 0.18f * faceM, -0.05f * smoothstep(0.45f, 0.70f, yPre) * faceM);
     float sculpt = (0.30f * uDetails.x + 0.42f * uTone.w) * sculptPlane * w * faceM;
@@ -1227,7 +1243,7 @@ fragment float4 fs_hair_alpha(SemanticOut in [[stage_in]],
     } else if (uni.u[5].w > 0.001f) {
         // v3.9.8 (skin-5/tone-v1): Constrain outside-face alpha by 6-class/portrait person probability.
         float personProb = tex1.sample(kLinearClamp, toMtlUv(in.dst)).r;
-        float personKeep = max(inFace, smoothstep(0.12f, 0.45f, personProb));
+        float personKeep = max(inFace, smoothstep(0.38f, 0.68f, personProb));
         nonHair *= mix(1.0f, personKeep, clamp(uni.u[5].w, 0.0f, 1.0f));
     }
     return float4(0.0f, 0.0f, 0.0f, nonHair);

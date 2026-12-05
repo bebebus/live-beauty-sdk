@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.10.7] - 2026-12-05
+
+### 修复
+- **C++ 核心与 GLES/Metal 双端着色器（`gles_shaders.cpp`, `metal_shaders.h`, `render_pipeline.cpp`, `engine.cpp`）**：
+  - 修复人物轮廓外围亮光光晕：`kSkinMaskBlurPerson` 仅保护内脸核 `s.r`（`0.55..0.85`）与眼唇 `s.g`（`0.15..0.45`）并将人像分割轮廓门限对齐 `[0.38, 0.68]`（同步 `kHairAlpha`）；`renderSkinMask` 外羽化环收紧为 `(0.022 * fw, 0.055 * fh)`，`hairSkinGuard` 限定内脸区（`rawPoly 0.55..0.85`）；`engine.cpp` 仅在真实相机甩动 `shakeGate <= 0.5` 时释放 `autoParsePersonTex_`，避免说话/轻微动作引起轮廓约束闪烁。
+  - 修复暖色室内墙误美白形成的轮廓亮圈：在 `bodyGate` 新增血红蛋白色相门控（`pinkRatio` / `relRG`）拦截暖白 LED 与米色墙体误提亮，并收紧 `evalPortraitPrior` 的 `headHalo`（`0.88..1.40`）与 `neckChest`（`1.05..1.95`）包络。
+  - 消除人像与背景亮度割裂：在 `kCompositePro` 中增加随 `whiten` 联动的全局场景曝光协同提亮（`0.22 * whiten`，保护黑位 `0.06..0.22` 与高光 `0.72..0.96`），同步将肤色局部提亮增益重标定为 `0.86 * whiten`，大幅缓和人像与背景的亮度反差。
+
 ## [3.10.6] - 2026-12-05
 
 ### 修复

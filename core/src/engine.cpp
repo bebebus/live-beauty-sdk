@@ -1448,7 +1448,7 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     }
     in.personMaskTex = (personMaskTex != rhi::kInvalidTexture)
         ? personMaskTex
-        : ((autoParsePersonValid_ && (bgMaskNeeded || asyncMaskKeep > 1e-4f))
+        : ((autoParsePersonValid_ && (bgMaskNeeded || shakeGate > 0.5f))
             ? autoParsePersonTex_
             : rhi::kInvalidTexture);
     in.hairMaskTex = (effHairShown > 1e-4f || effHairBgShown > 1e-4f) ? resolvedHairTex : rhi::kInvalidTexture;

@@ -2494,12 +2494,12 @@ void testV397AuditFixesPipeline() {
         const float bodyRx = std::max(oval.z, oval.w * 0.77f);
         const float ba = (dpx * bx + dpy * by) / std::max(bodyRx, 0.0001f);
         const float bb = (-dpx * by + dpy * bx) / std::max(oval.w, 0.0001f);
-        const float headHalo = (1.0f - detail::smoothstep(1.02f, 1.56f, std::hypot(pa, pb))) *
-                               (1.0f - detail::smoothstep(0.75f, 1.12f, pb));
+        const float headHalo = (1.0f - detail::smoothstep(0.88f, 1.40f, std::hypot(pa, pb))) *
+                               (1.0f - detail::smoothstep(0.70f, 1.06f, pb));
         const float down = -bb;
-        const float sideReach = 1.35f + (2.55f - 1.35f) * detail::smoothstep(0.55f, 1.35f, down);
+        const float sideReach = 1.05f + (1.95f - 1.05f) * detail::smoothstep(0.55f, 1.35f, down);
         const float neckChest = detail::smoothstep(0.28f, 0.92f, down) * (1.0f - detail::smoothstep(3.60f, 5.00f, down)) *
-                                (1.0f - detail::smoothstep(sideReach - 0.45f, sideReach + 0.55f, std::fabs(ba)));
+                                (1.0f - detail::smoothstep(sideReach - 0.40f, sideReach + 0.45f, std::fabs(ba)));
         return detail::clampf(std::max(headHalo, neckChest) * detail::clampf(pres, 0.0f, 1.0f), 0.0f, 1.0f);
     };
 
@@ -5057,6 +5057,72 @@ void testV3916AuditPipelineFixes() {
     }
 }
 
+void testV3107PersonMaskCohesionFixes() {
+    MockRhiDevice dev;
+    LiveBeautyEngine engine(dev);
+    const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+
+    BeautyConfig cfg = BeautyConfig::naturalStudio();
+    cfg.whiten = 0.50f;
+    cfg.backgroundMode = BackgroundMode::kNone;
+    cfg.backgroundBlur = 0.0f;
+    engine.setConfig(cfg);
+
+    // 1. Submit 6-class segmentation planes (person foreground mask in autoParsePersonTex_)
+    std::vector<float> bgPlane(16 * 16, 1.0f);
+    std::vector<float> facePlane(16 * 16, 0.0f);
+    for (int y = 4; y < 12; ++y) {
+        for (int x = 4; x < 12; ++x) {
+            bgPlane[y * 16 + x] = 0.0f;
+            facePlane[y * 16 + x] = 1.0f;
+        }
+    }
+    const float* planes[6] = {bgPlane.data(), bgPlane.data(), bgPlane.data(), facePlane.data(), bgPlane.data(), bgPlane.data()};
+    EXPECT_TRUE(engine.submitMulticlass6PlanarRegion(planes, 16, 16, 0, 0, 16, 16, 1000));
+
+    // 2. Shift face fast enough (without cameraShaking) so denoiseKeep drops near 0:
+    //    blurSkinMask must STILL use kSkinMaskBlurPerson (autoParsePersonTex_ keeps constraining skin mask)!
+    auto makeCanonMp = [](float cx, float fw) {
+        std::array<float, math::FaceMeshFrame::kCoordCount> mpXy{};
+        const auto& xyz = math::FaceMeshTopology::kCanonicalXyz;
+        const float aspect = 720.0f / 1280.0f;
+        const float scale = fw / math::FaceMeshFilter::canonicalFaceWidth();
+        for (int i = 0; i < math::FaceMeshTopology::kFaceVertexCount; ++i) {
+            const float mx = cx + xyz[i * 3] * scale;
+            const float my = (0.5f / aspect) + xyz[i * 3 + 1] * scale;
+            mpXy[i * 2] = mx;
+            mpXy[i * 2 + 1] = 1.0f - (my * aspect);
+        }
+        for (int i = 468; i < 478; ++i) {
+            mpXy[i * 2] = cx;
+            mpXy[i * 2 + 1] = 0.45f;
+        }
+        return mpXy;
+    };
+    const auto mpA = makeCanonMp(0.46f, 0.30f);
+    const auto mpB = makeCanonMp(0.58f, 0.30f);
+    for (int f = 0; f < 5; ++f) {
+        const int64_t ts = 1000 + f * 33;
+        EXPECT_TRUE(engine.submitFaceLandmarks(ts, mpA.data(), 478, 720, 1280, ts));
+        engine.processFrame(camTex, 720, 1280, ts, ts);
+    }
+
+    dev.calls.clear();
+    EXPECT_TRUE(engine.submitFaceLandmarks(1165, mpB.data(), 478, 720, 1280, 1165));
+    engine.processFrame(camTex, 720, 1280, 1165, 1165);
+
+    bool sawPersonBlur = false;
+    for (const auto& c : dev.calls) {
+        if (c.shader == ShaderId::kSkinMaskBlurPerson) {
+            sawPersonBlur = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(sawPersonBlur);
+    engine.releaseGpuResources();
+    dev.destroyTexture(camTex);
+}
+
 }  // namespace
 
 int main() {
@@ -5091,6 +5157,7 @@ int main() {
     testV3914AuditPipelineFixes();
     testV3915AuditPipelineFixes();
     testV3916AuditPipelineFixes();
+    testV3107PersonMaskCohesionFixes();
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty RHI & RenderPipeline tests passed!\n";
         return 0;

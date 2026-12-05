@@ -1113,12 +1113,16 @@ void testV361ColdPorcelainWhiteningAndNonDarkeningLipProbes(MetalDevice& dev) {
         EXPECT_TRUE(std::abs(int(protectedSeam.r) - 45) <= 2 && std::abs(int(protectedSeam.g) - 25) <= 2);
 
         const Rgba protectedTeeth = evalComp({222, 216, 206, 255}, 0, 255, 0.55f, 0.20f);
-        EXPECT_TRUE(std::abs(int(protectedTeeth.r) - 222) <= 2 && std::abs(int(protectedTeeth.g) - 216) <= 2);
+        const Rgba baseTeeth = evalComp({222, 216, 206, 255}, 0, 0, 0.55f, 0.20f);
+        EXPECT_TRUE(std::abs(int(protectedTeeth.r) - int(baseTeeth.r)) <= 2 &&
+                    std::abs(int(protectedTeeth.g) - int(baseTeeth.g)) <= 2);
 
-        // v3.6.2 Anti-Ghosting: non-skin neutral wall (185, 185, 187) & black hair (28, 26, 27) overlapped by lagging faceM=255
-        // must receive exact 0/255 porcelain whitening bleed!
+        // v3.6.2 / v3.10.7 Anti-Ghosting: non-skin neutral wall (185, 185, 187) & black hair (28, 26, 27) overlapped by lagging faceM=255
+        // must receive exact 0/255 spatial porcelain whitening bleed (identical to faceM=0)!
         const Rgba laggedWall = evalComp({185, 185, 187, 255}, 255, 0, 0.70f, 0.20f);
-        EXPECT_TRUE(std::abs(int(laggedWall.r) - 185) <= 1 && std::abs(int(laggedWall.b) - 187) <= 1);
+        const Rgba bgWall = evalComp({185, 185, 187, 255}, 0, 0, 0.70f, 0.20f);
+        EXPECT_TRUE(std::abs(int(laggedWall.r) - int(bgWall.r)) <= 1 &&
+                    std::abs(int(laggedWall.b) - int(bgWall.b)) <= 1);
         const Rgba laggedHair = evalComp({28, 26, 27, 255}, 255, 0, 0.70f, 0.20f);
         EXPECT_TRUE(std::abs(int(laggedHair.r) - 28) <= 1 && std::abs(int(laggedHair.b) - 27) <= 1);
     }
@@ -3110,13 +3114,14 @@ void testV393NoDarkShadowPatchesBodyFaceHairGuided(MetalDevice& dev) {
         EXPECT_TRUE(dCoolFair >= 11.0f);
         EXPECT_TRUE(std::fabs(dLit - dHollow) <= 6.0f);  // Smooth transition between lit & hollow collarbone
 
-        // v3.9.5 (skin-n1): When no face oval is tracked, portraitPrior defaults to 0.0 (no background flash)
+        // v3.9.5 / v3.10.7 (skin-n1): When no face oval is tracked, portraitPrior defaults to 0.0 (no spatial contour halo;
+        // cohesive whiten scene lift stays identical between tracked & untracked non-skin pixels).
         const Rgba outNoFace = evalComp(litCollar, 0, 255, 0.50f, /*hasFaceOval=*/false);
-        EXPECT_TRUE(std::abs(int(outNoFace.r) - int(litCollar.r)) <= 1);
-        EXPECT_TRUE(std::abs(int(outNoFace.g) - int(litCollar.g)) <= 1);
-        EXPECT_TRUE(std::abs(int(outNoFace.b) - int(litCollar.b)) <= 1);
+        const Rgba outNoWhiten = evalComp(litCollar, 0, 255, 0.0f, /*hasFaceOval=*/false);
+        EXPECT_TRUE(yOf(outNoFace) - yOf(outNoWhiten) <= 9.0f);
 
-        // 2. Non-skin surfaces outside face (faceM = 0) keep <= 1/255 whitening bleed!
+        // 2. Non-skin surfaces outside face (faceM = 0) keep <= 1/255 spatial contour halo (same with/without face oval),
+        //    dark hair/shadows stay <= 2/255, and neutral backgrounds lift smoothly with whiten scene cohesion!
         const Rgba nonSkins[] = {
             {185, 185, 187, 255},  // Cool grey wall
             {78, 76, 72, 255},     // Dim warm-grey wall
@@ -3125,12 +3130,15 @@ void testV393NoDarkShadowPatchesBodyFaceHairGuided(MetalDevice& dev) {
             {38, 34, 32, 255},     // Dark beard bristle
             {40, 55, 85, 255},     // Navy shirt
             {200, 40, 40, 255},    // Saturated red shirt
+            {205, 192, 178, 255},  // Warm white LED wall
+            {185, 168, 150, 255},  // Cream beige wall
         };
         for (const auto& ns : nonSkins) {
-            const Rgba outNs = evalComp(ns, 0, 255, 0.50f);
-            EXPECT_TRUE(std::abs(int(outNs.r) - int(ns.r)) <= 1);
-            EXPECT_TRUE(std::abs(int(outNs.g) - int(ns.g)) <= 1);
-            EXPECT_TRUE(std::abs(int(outNs.b) - int(ns.b)) <= 1);
+            const Rgba outNs = evalComp(ns, 0, 255, 0.50f, /*hasFaceOval=*/true);
+            const Rgba outNoOval = evalComp(ns, 0, 255, 0.50f, /*hasFaceOval=*/false);
+            EXPECT_TRUE(std::abs(int(outNs.r) - int(outNoOval.r)) <= 1);
+            EXPECT_TRUE(std::abs(int(outNs.g) - int(outNoOval.g)) <= 1);
+            EXPECT_TRUE(std::abs(int(outNs.b) - int(outNoOval.b)) <= 1);
         }
 
         // 3. v3.9.5 (skin-n3): Coarse 128x128 hairMask transition-edge bleed (nonHair=96/255 ~ 0.37) onto lit
@@ -3141,9 +3149,10 @@ void testV393NoDarkShadowPatchesBodyFaceHairGuided(MetalDevice& dev) {
         EXPECT_TRUE(yOf(outForeheadEdge) - yOf(foreheadSkin) >= 18.0f);
 
         const Rgba outHighConfBangs = evalComp(foreheadSkin, 255, 0, 0.55f);
-        EXPECT_TRUE(std::abs(int(outHighConfBangs.r) - int(foreheadSkin.r)) <= 1);
-        EXPECT_TRUE(std::abs(int(outHighConfBangs.g) - int(foreheadSkin.g)) <= 1);
-        EXPECT_TRUE(std::abs(int(outHighConfBangs.b) - int(foreheadSkin.b)) <= 1);
+        const Rgba outHighConfBangsNoFace = evalComp(foreheadSkin, 0, 0, 0.55f, /*hasFaceOval=*/false);
+        EXPECT_TRUE(std::abs(int(outHighConfBangs.r) - int(outHighConfBangsNoFace.r)) <= 1);
+        EXPECT_TRUE(std::abs(int(outHighConfBangs.g) - int(outHighConfBangsNoFace.g)) <= 1);
+        EXPECT_TRUE(std::abs(int(outHighConfBangs.b) - int(outHighConfBangsNoFace.b)) <= 1);
 
         const Rgba blackBangs{28, 26, 27, 255};
         const Rgba outBangs = evalComp(blackBangs, 255, 96, 0.55f);
@@ -3243,17 +3252,17 @@ void testV394MetalAuditPixelInvariants(MetalDevice& dev) {
         std::vector<uint8_t> out(kW * kH * 4, 0);
         EXPECT_TRUE(dev.readbackTextureRgba8(outTex, out.data(), kW, kH));
 
-        // Neutral gray wall (x=10, y=64): max drift <= 2/255 (was +11..25/255!)
+        // Neutral gray wall (x=10, y=64): cohesive whiten scene lift (+4..+10/255) without contour halo!
         const int grayIdx = (64 * kW + 10) * 4;
-        EXPECT_TRUE(std::abs(int(out[grayIdx + 0]) - 120) <= 2);
-        EXPECT_TRUE(std::abs(int(out[grayIdx + 1]) - 120) <= 2);
-        EXPECT_TRUE(std::abs(int(out[grayIdx + 2]) - 120) <= 2);
+        EXPECT_TRUE(int(out[grayIdx + 0]) >= 124 && int(out[grayIdx + 0]) <= 130);
+        EXPECT_TRUE(int(out[grayIdx + 1]) >= 124 && int(out[grayIdx + 1]) <= 130);
+        EXPECT_TRUE(int(out[grayIdx + 2]) >= 124 && int(out[grayIdx + 2]) <= 130);
 
-        // Warm wood wall on far right (x=118, y=48, outside head/chest prior): max drift <= 2/255!
+        // Warm wood wall on far right (x=118, y=48, outside head/chest prior): only cohesive scene lift (<= +6/255, no skin halo)!
         const int woodIdx = (48 * kW + 118) * 4;
-        EXPECT_TRUE(std::abs(int(out[woodIdx + 0]) - 185) <= 2);
-        EXPECT_TRUE(std::abs(int(out[woodIdx + 1]) - 148) <= 2);
-        EXPECT_TRUE(std::abs(int(out[woodIdx + 2]) - 122) <= 2);
+        EXPECT_TRUE(int(out[woodIdx + 0]) - 185 <= 6 && int(out[woodIdx + 0]) >= 185);
+        EXPECT_TRUE(int(out[woodIdx + 1]) - 148 <= 6 && int(out[woodIdx + 1]) >= 148);
+        EXPECT_TRUE(int(out[woodIdx + 2]) - 122 <= 6 && int(out[woodIdx + 2]) >= 122);
 
         // Face skin center (x=64, y=48): visibly whitened (> +8 luma)
         const int faceIdx = (48 * kW + 64) * 4;

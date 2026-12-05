@@ -621,7 +621,7 @@ void RenderPipeline::renderSkinMask(
         const float rx = mx / mNorm, ry = my / mNorm;
         const float dv = dx * vx + dy * vy;
         const float crownMix = detail::clampf((dv / fh - 0.22f) / 0.22f, 0.0f, 1.0f);
-        const float pad = (1.0f - crownMix) * (0.045f * fw) + crownMix * (0.08f * fh);
+        const float pad = (1.0f - crownMix) * (0.022f * fw) + crownMix * (0.055f * fh);
         const float dirX = (1.0f - crownMix * 0.50f) * rx + (crownMix * 0.50f) * vx;
         const float dirY = (1.0f - crownMix * 0.50f) * ry + (crownMix * 0.50f) * vy;
         const float dirNorm = std::max(std::hypot(dirX, dirY), 1e-4f);
