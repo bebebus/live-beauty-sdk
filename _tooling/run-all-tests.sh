@@ -43,6 +43,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     -framework CoreMedia \
     -framework CoreVideo \
     -framework QuartzCore \
+    ios/Classes/FLTFaceAnchorSelector.m \
     ios/Classes/FLTFaceGeometry.m \
     ios/Classes/FLTFaceGeometrySmoother.m \
     ios/Classes/FLTFaceLandmarkTracker.m \

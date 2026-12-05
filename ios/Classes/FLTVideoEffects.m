@@ -4,12 +4,12 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
 #import <TargetConditionals.h>
-#if TARGET_OS_IOS
-#import <UIKit/UIKit.h>
-#endif
 #import <arpa/inet.h>
 #import <math.h>
 #import <stdatomic.h>
+#if TARGET_OS_IPHONE
+#import <UIKit/UIKit.h>
+#endif
 
 // CIKL 书写约束（规格 4.3）：不用函数外全局常量，不用 mat2/3/4；uniform 只用 float/vec2/vec3/vec4。
 // 违反时 kernelWithString 仍可能返回非 nil，渲染却静默不写目标缓冲，所以首次使用前必须自检。
@@ -163,17 +163,51 @@ static BOOL FLTShaping(NSDictionary *config) {
     return FLTNumber(config, @"faceSlim", 0) > 0 || FLTNumber(config, @"eyeEnlarge", 0) > 0;
 }
 // 人脸跟踪启用谓词（与 Android 共用同一判定）：enabled && !compareOriginal && faceHealthy && healthy &&
-// (塑形 || whiten || rosy || skinOnly 磨皮)。渲染故障会清空配置，因此 healthy 已含在 enabled 里。
+// (塑形 || whiten || rosy || skinOnly 磨皮 || P1-P4 扩展能力 || 实时美妆)。渲染故障会清空配置，因此 healthy 已含在 enabled 里。
+static BOOL FLTExtendedFaceWanted(NSDictionary *config) {
+    NSArray<NSString *> *keys = @[
+        @"chinShape", @"foreheadShape", @"cranialTop", @"noseSlim", @"vFace", @"faceNarrow",
+        @"faceSmall", @"cheekboneSlim", @"eyeDistance", @"eyeCorner", @"noseLength",
+        @"mouthSize", @"mouthSmile", @"darkCircles", @"brightEyes", @"teethWhiten",
+        @"nasolabial", @"radiance", @"relight", @"oilControl", @"neckTone", @"blemishRemove",
+        @"lipstick", @"blush", @"eyebrow", @"eyeshadow", @"eyeliner", @"aegyoSal",
+        @"contour", @"highlight", @"contactLens", @"catchlight",
+        @"hairDye", @"hairShine",
+    ];
+    for (NSString *k in keys) {
+        if (fabs(FLTNumber(config, k, 0)) > 1e-4) return YES;
+    }
+    NSString *ar = [config[@"arAccessory"] isKindOfClass:[NSString class]] ? config[@"arAccessory"] : @"none";
+    if (ar.length > 0 && ![ar isEqualToString:@"none"]) return YES;
+    return NO;
+}
+static BOOL FLTBodyOrBgWanted(NSDictionary *config) {
+    if ([config[@"chromaKeyEnabled"] boolValue] || [config[@"gestureEffects"] boolValue]) return YES;
+    NSArray<NSString *> *keys = @[
+        @"waistSlim", @"bustEnhance", @"legLengthen", @"shoulderSlim", @"neckLengthen", @"backgroundBlur",
+    ];
+    for (NSString *k in keys) {
+        if (fabs(FLTNumber(config, k, 0)) > 1e-4) return YES;
+    }
+    NSString *vbg = [config[@"virtualBgPreset"] isKindOfClass:[NSString class]] ? config[@"virtualBgPreset"] : @"none";
+    return vbg.length > 0 && ![vbg isEqualToString:@"none"];
+}
 static BOOL FLTFaceTrackingWanted(NSDictionary *config, BOOL faceHealthy) {
     return faceHealthy && FLTActive(config) && (FLTShaping(config) || FLTNumber(config, @"whiten", 0) > 0 ||
-        FLTNumber(config, @"rosy", 0) > 0 || ([config[@"skinOnly"] boolValue] && FLTNumber(config, @"smoothing", 0) > 0));
+        FLTNumber(config, @"rosy", 0) > 0 || ([config[@"skinOnly"] boolValue] && FLTNumber(config, @"smoothing", 0) > 0) ||
+        FLTExtendedFaceWanted(config));
 }
 // 中性参数：除塑形外不做任何处理；再加上「没有塑形几何」才严格直通。
 static BOOL FLTNeutralParameters(NSDictionary *config) {
+    NSString *lut = [config[@"lutUrl"] isKindOfClass:[NSString class]] ? config[@"lutUrl"] : @"";
     return FLTNumber(config, @"smoothing", 0) == 0 && FLTNumber(config, @"sharpness", 0) == 0 &&
         FLTNumber(config, @"whiten", 0) == 0 && FLTNumber(config, @"rosy", 0) == 0 &&
         FLTNumber(config, @"brightness", 0) == 0 && FLTNumber(config, @"saturation", 1) == 1 &&
-        ([config[@"filter"] isEqual:@"none"] || FLTNumber(config, @"filterIntensity", 1) == 0);
+        FLTNumber(config, @"bloom", 0) == 0 && FLTNumber(config, @"filmGrain", 0) == 0 &&
+        fabs(FLTNumber(config, @"colorTemp", 0)) < 1e-4 && fabs(FLTNumber(config, @"colorTint", 0)) < 1e-4 &&
+        FLTNumber(config, @"autoWhiteBalance", 0) == 0 &&
+        ([config[@"filter"] isEqual:@"none"] || FLTNumber(config, @"filterIntensity", 1) == 0) &&
+        lut.length == 0 && !FLTExtendedFaceWanted(config) && !FLTBodyOrBgWanted(config);
 }
 static CIImage *FLTGaussian(CIImage *image, CGRect rect) {
     NSDictionary *parameters = @{kCIInputWeightsKey: [CIVector vectorWithValues:FLTVideoEffectsGaussianWeights count:9], kCIInputBiasKey: @0};
@@ -182,140 +216,393 @@ static CIImage *FLTGaussian(CIImage *image, CGRect rect) {
     return [[horizontal imageByApplyingFilter:@"CIConvolution9Vertical" withInputParameters:parameters] imageByCroppingToRect:rect];
 }
 
+@implementation FLTAudioDelayQueue {
+    CMSampleBufferRef _ring[16];
+    int _head;
+    int _count;
+    CMTime _lastEmittedEndPts;
+    BOOL _hasLastEmittedEndPts;
+    int _delayFrames;
+}
+
+- (int)delayFrames {
+    @synchronized(self) { return _delayFrames; }
+}
+
+- (void)setDelayFrames:(int)delayFrames {
+    int clamped = delayFrames < 0 ? 0 : (delayFrames > 4 ? 4 : delayFrames);
+    @synchronized(self) { _delayFrames = clamped; }
+}
+
+static CMTime FLTSampleEndPts(CMSampleBufferRef sample, CMTime startPts) {
+    if (!CMTIME_IS_VALID(startPts)) return kCMTimeInvalid;
+    const CMTime dur = CMSampleBufferGetDuration(sample);
+    if (CMTIME_IS_VALID(dur) && !CMTIME_IS_INDEFINITE(dur) && CMTimeGetSeconds(dur) > 0.0) {
+        return CMTimeAdd(startPts, dur);
+    }
+    return CMTimeAdd(startPts, CMTimeMake(1, 1000));
+}
+
+static CMSampleBufferRef FLTCreateAudioSampleWithShiftedPts(CMSampleBufferRef sample, CMTime offset, CMTime minPts, BOOL enforceMin, CMTime *outPts) {
+    CMItemCount timingCount = 0;
+    if (CMSampleBufferGetSampleTimingInfoArray(sample, 0, NULL, &timingCount) != noErr || timingCount <= 0) {
+        if (outPts) *outPts = CMSampleBufferGetPresentationTimeStamp(sample);
+        return (CMSampleBufferRef)CFRetain(sample);
+    }
+    CMSampleTimingInfo *infos = (CMSampleTimingInfo *)malloc(sizeof(CMSampleTimingInfo) * (size_t)timingCount);
+    if (!infos) {
+        if (outPts) *outPts = CMSampleBufferGetPresentationTimeStamp(sample);
+        return (CMSampleBufferRef)CFRetain(sample);
+    }
+    if (CMSampleBufferGetSampleTimingInfoArray(sample, timingCount, infos, &timingCount) != noErr) {
+        free(infos);
+        if (outPts) *outPts = CMSampleBufferGetPresentationTimeStamp(sample);
+        return (CMSampleBufferRef)CFRetain(sample);
+    }
+    CMTime shift = offset;
+    if (enforceMin && CMTIME_IS_VALID(infos[0].presentationTimeStamp) && CMTIME_IS_VALID(minPts)) {
+        CMTime candidate = CMTimeAdd(infos[0].presentationTimeStamp, shift);
+        if (CMTimeCompare(candidate, minPts) < 0) {
+            shift = CMTimeSubtract(minPts, infos[0].presentationTimeStamp);
+        }
+    }
+    for (CMItemCount i = 0; i < timingCount; ++i) {
+        if (CMTIME_IS_VALID(infos[i].presentationTimeStamp)) {
+            infos[i].presentationTimeStamp = CMTimeAdd(infos[i].presentationTimeStamp, shift);
+        }
+        if (CMTIME_IS_VALID(infos[i].decodeTimeStamp)) {
+            infos[i].decodeTimeStamp = CMTimeAdd(infos[i].decodeTimeStamp, shift);
+        }
+    }
+    const CMTime shiftedStart = infos[0].presentationTimeStamp;
+    CMSampleBufferRef copy = NULL;
+    OSStatus st = CMSampleBufferCreateCopyWithNewTiming(kCFAllocatorDefault, sample, timingCount, infos, &copy);
+    free(infos);
+    if (st != noErr || !copy) {
+        if (outPts) *outPts = CMSampleBufferGetPresentationTimeStamp(sample);
+        return (CMSampleBufferRef)CFRetain(sample);
+    }
+    if (outPts) *outPts = shiftedStart;
+    return copy;
+}
+
+- (void)processSample:(CMSampleBufferRef)sample emit:(void (^)(CMSampleBufferRef delayedSample))emitBlock {
+    if (!sample || !emitBlock) return;
+    CMSampleBufferRef ready[16];
+    int readyCount = 0;
+    @synchronized(self) {
+        const int delay = _delayFrames;
+        const CMTime nowPts = CMSampleBufferGetPresentationTimeStamp(sample);
+        if (delay <= 0 && _count == 0) {
+            if (_hasLastEmittedEndPts && CMTIME_IS_VALID(nowPts)) {
+                const double behindSec = CMTimeGetSeconds(CMTimeSubtract(_lastEmittedEndPts, nowPts));
+                if (isfinite(behindSec) && behindSec > 0.25) {
+                    // v3.9.12 (#18): Large backward PTS jump (>250ms, e.g. audio route switch or session restart)
+                    // indicates a clock reset — never drop audio permanently.
+                    _hasLastEmittedEndPts = NO;
+                    _lastEmittedEndPts = kCMTimeInvalid;
+                } else if (isfinite(behindSec) && behindSec > 0.002) {
+                    // v3.9.11 (#17): Drop stale audio sample superseded by already-emitted higher-PTS audio
+                    // when video delay shrank (prevents overlapping 23ms PCM packets crammed at 1ms spacing).
+                    return;
+                }
+            }
+            if (_hasLastEmittedEndPts && CMTIME_IS_VALID(nowPts) && CMTimeCompare(nowPts, _lastEmittedEndPts) < 0) {
+                CMTime shiftedPts = kCMTimeInvalid;
+                CMSampleBufferRef out = FLTCreateAudioSampleWithShiftedPts(sample, kCMTimeZero, _lastEmittedEndPts, YES, &shiftedPts);
+                ready[readyCount++] = out;
+                const CMTime endPts = FLTSampleEndPts(out, shiftedPts);
+                if (CMTIME_IS_VALID(endPts)) _lastEmittedEndPts = endPts;
+            } else {
+                ready[readyCount++] = (CMSampleBufferRef)CFRetain(sample);
+                const CMTime endPts = FLTSampleEndPts(sample, nowPts);
+                if (CMTIME_IS_VALID(endPts)) {
+                    _lastEmittedEndPts = endPts;
+                    _hasLastEmittedEndPts = YES;
+                }
+            }
+        } else {
+            if (_count == 16) {
+                CFRelease(_ring[_head]);
+                _ring[_head] = NULL;
+                _head = (_head + 1) % 16;
+                _count--;
+            }
+            const int tail = (_head + _count) % 16;
+            _ring[tail] = (CMSampleBufferRef)CFRetain(sample);
+            _count++;
+
+            const double delaySec = (double)delay / 30.0;
+            const CMTime offset = CMTimeMakeWithSeconds(delaySec, 1000);
+            while (_count > 0 && readyCount < 16) {
+                CMSampleBufferRef front = _ring[_head];
+                const CMTime frontPts = CMSampleBufferGetPresentationTimeStamp(front);
+                const double ageSec = (CMTIME_IS_VALID(nowPts) && CMTIME_IS_VALID(frontPts))
+                    ? CMTimeGetSeconds(CMTimeSubtract(nowPts, frontPts))
+                    : delaySec;
+                // v3.9.13 (#21): Align backward-jump dequeue threshold (-0.25s) with behindSec reset
+                // threshold (>0.25s) so delayFrames > 0 has no 250-500ms silent dead-zone on route switches.
+                if (!isfinite(ageSec) || ageSec < -0.25 || ageSec + 0.004 >= delaySec) {
+                    _ring[_head] = NULL;
+                    _head = (_head + 1) % 16;
+                    _count--;
+                    // v3.9.11 (#17) + v3.9.12 (#18): Discard small superseded overlap (<=250ms) when delay shrinks,
+                    // while treating >250ms backward PTS jumps as a clock reset so audio never goes permanently silent.
+                    if (_hasLastEmittedEndPts && CMTIME_IS_VALID(frontPts)) {
+                        const CMTime targetPts = CMTimeAdd(frontPts, offset);
+                        const double behindSec = CMTimeGetSeconds(CMTimeSubtract(_lastEmittedEndPts, targetPts));
+                        if (isfinite(behindSec) && behindSec > 0.25) {
+                            _hasLastEmittedEndPts = NO;
+                            _lastEmittedEndPts = kCMTimeInvalid;
+                        } else if (isfinite(behindSec) && behindSec > 0.002) {
+                            CFRelease(front);
+                            continue;
+                        }
+                    }
+                    CMTime outPts = kCMTimeInvalid;
+                    CMSampleBufferRef out = FLTCreateAudioSampleWithShiftedPts(front, offset, _lastEmittedEndPts, _hasLastEmittedEndPts, &outPts);
+                    CFRelease(front);
+                    ready[readyCount++] = out;
+                    const CMTime endPts = FLTSampleEndPts(out, outPts);
+                    if (CMTIME_IS_VALID(endPts)) {
+                        _lastEmittedEndPts = endPts;
+                        _hasLastEmittedEndPts = YES;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < readyCount; ++i) {
+        emitBlock(ready[i]);
+        CFRelease(ready[i]);
+    }
+}
+
+- (void)reset {
+    @synchronized(self) {
+        for (int i = 0; i < _count; ++i) {
+            int idx = (_head + i) % 16;
+            if (_ring[idx]) {
+                CFRelease(_ring[idx]);
+                _ring[idx] = NULL;
+            }
+        }
+        _head = 0;
+        _count = 0;
+        _lastEmittedEndPts = kCMTimeInvalid;
+        _hasLastEmittedEndPts = NO;
+    }
+}
+
+- (void)dealloc {
+    [self reset];
+}
+
+@end
+
 @implementation FLTVideoEffects {
     CIContext *_context;
     BOOL _rendererChecked;
     CVPixelBufferPoolRef _pool;
     size_t _width, _height;
-    _Atomic(BOOL) _inBackground;
-#if TARGET_OS_IOS
-    id<NSObject> _resignObserver;
-    id<NSObject> _bgObserver;
-    id<NSObject> _fgObserver;
-#endif
     // 以下只在 copyProcessedSample 内访问（整体 @synchronized(self)）。
     FLTFaceGeometrySmoother *_smoother;
     NSUInteger _generation;
     int _consecutiveFailures;
     NSDictionary *_countedConfiguration;
+    NSDictionary *_lastMetalConfig;
+    int _lastMetalFrameDelay;
+    int _activeFrameDelayFrames;
+    BOOL _metalBypassed;
+    int64_t _lastMetalLandmarkTs;
+    int64_t _lastMetalCompletedTs;
+    int64_t _lastMetalFrameTs;
+    NSUInteger _lastMetalGeneration;
+    int64_t _lastMetalReclaimMs;
+    _Atomic(BOOL) _inBackground;
+    id<NSObject> _resignObserver;
+    id<NSObject> _bgObserver;
+    id<NSObject> _activeObserver;
 }
-- (instancetype)initWithFailure:(void (^)(void))onFailure faceFailure:(void (^)(void))onFaceFailure {
-    if ((self = [super init])) {
-        self.onFailure = onFailure;
-        atomic_init(&_inBackground, NO);
-#if TARGET_OS_IOS
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        BOOL initBg = NO;
+#if TARGET_OS_IPHONE
         if ([NSThread isMainThread]) {
-            atomic_store_explicit(&_inBackground,
-                                  [UIApplication sharedApplication].applicationState != UIApplicationStateActive,
-                                  memory_order_release);
+            initBg = ([UIApplication sharedApplication].applicationState != UIApplicationStateActive);
         }
-        __weak typeof(self) weakLifecycle = self;
+#endif
+        atomic_init(&_inBackground, initBg);
+#if TARGET_OS_IPHONE
+        __weak FLTVideoEffects *weakSelf = self;
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-        _resignObserver = [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification * _Nonnull note) {
-            __strong typeof(weakLifecycle) strong = weakLifecycle;
-            if (strong) [strong setBackgrounded:YES];
+        _resignObserver = [nc addObserverForName:UIApplicationWillResignActiveNotification
+                                          object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            FLTVideoEffects *s = weakSelf;
+            if (s) atomic_store_explicit(&s->_inBackground, YES, memory_order_release);
         }];
-        _bgObserver = [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification * _Nonnull note) {
-            __strong typeof(weakLifecycle) strong = weakLifecycle;
-            if (strong) [strong setBackgrounded:YES];
+        _bgObserver = [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                                      object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            FLTVideoEffects *s = weakSelf;
+            if (s) atomic_store_explicit(&s->_inBackground, YES, memory_order_release);
         }];
-        _fgObserver = [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification * _Nonnull note) {
-            __strong typeof(weakLifecycle) strong = weakLifecycle;
-            if (strong) [strong setBackgrounded:NO];
+        _activeObserver = [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                                          object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            FLTVideoEffects *s = weakSelf;
+            if (s) atomic_store_explicit(&s->_inBackground, NO, memory_order_release);
         }];
         if (![NSThread isMainThread]) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                __strong typeof(weakLifecycle) strong = weakLifecycle;
-                if (!strong) return;
-                [strong setBackgrounded:([UIApplication sharedApplication].applicationState != UIApplicationStateActive)];
+                FLTVideoEffects *s = weakSelf;
+                if (!s) return;
+                BOOL bg = ([UIApplication sharedApplication].applicationState != UIApplicationStateActive);
+                atomic_store_explicit(&s->_inBackground, bg, memory_order_release);
             });
         }
 #endif
+    }
+    return self;
+}
+- (instancetype)initWithFailure:(void (^)(void))onFailure faceFailure:(void (^)(void))onFaceFailure {
+    if ((self = [self init])) {
+        self.onFailure = onFailure;
         FLTFaceLandmarkTracker *tracker = [[FLTFaceLandmarkTracker alloc] init];
         __weak typeof(self) weakSelf = self;
         tracker.onFailure = ^{
-            __strong typeof(weakSelf) strong = weakSelf;
-            if (strong) strong.faceTrackingFailed = YES;
+            __strong typeof(self) strongSelf = weakSelf;
+            if (strongSelf) strongSelf.faceTrackingFailed = YES;
             if (onFaceFailure) onFaceFailure();
         };
-        if (atomic_load_explicit(&_inBackground, memory_order_acquire)) {
-            [tracker setBackgrounded:YES];
-        }
         self.faceTracker = tracker;
     }
     return self;
 }
-- (void)setBackgrounded:(BOOL)backgrounded {
-    atomic_store_explicit(&_inBackground, backgrounded, memory_order_release);
-    if ([self.faceTracker respondsToSelector:@selector(setBackgrounded:)]) {
-        [(FLTFaceLandmarkTracker *)self.faceTracker setBackgrounded:backgrounded];
-    }
-}
 - (void)resetFaceTracking {
     [self.faceTracker reset];
+    [self.metalBackend resetTracking];
 }
-+ (BOOL)isSafeRemoteLutURL:(NSString *)raw {
++ (BOOL)isSafeRemoteLutURLString:(NSString *)raw {
     if (![raw isKindOfClass:NSString.class] || raw.length == 0 || raw.length > 2048) return NO;
     if ([raw rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) return NO;
-    if ([raw rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return NO;
-    NSURLComponents *comp = [NSURLComponents componentsWithString:raw];
-    if (!comp || !comp.scheme || [comp.scheme caseInsensitiveCompare:@"https"] != NSOrderedSame) return NO;
-    if (comp.user.length > 0 || comp.password.length > 0) return NO;
-    NSString *host = comp.host.lowercaseString;
-    while ([host hasSuffix:@"."]) host = [host substringToIndex:host.length - 1];
-    if (host.length == 0) return NO;
-    if ([host isEqualToString:@"localhost"] || [host hasSuffix:@".localhost"] ||
-        [host hasSuffix:@".local"] || [host hasSuffix:@".internal"]) return NO;
-    NSString *ipHost = host;
-    if ([ipHost hasPrefix:@"["] && [ipHost hasSuffix:@"]"] && ipHost.length > 2) {
-        ipHost = [ipHost substringWithRange:NSMakeRange(1, ipHost.length - 2)];
+    NSURL *url = [NSURL URLWithString:raw];
+    return [self isSafeRemoteLutURL:url];
+}
+- (BOOL)isBackgrounded {
+    return atomic_load_explicit(&_inBackground, memory_order_acquire);
+}
+- (void)setBackgrounded:(BOOL)backgrounded {
+    atomic_store_explicit(&_inBackground, backgrounded, memory_order_release);
+}
+- (BOOL)isEffectiveBackgrounded {
+    if (atomic_load_explicit(&_inBackground, memory_order_acquire)) return YES;
+    id<FLTVideoEffectsMetalBackend> metal = self.metalBackend;
+    return (metal != nil && [metal respondsToSelector:@selector(isBackgrounded)] && metal.isBackgrounded);
+}
+- (int)activeFrameDelayFrames {
+    @synchronized(self) { return _activeFrameDelayFrames; }
+}
+static BOOL FLTIsBlockedIPv4Address(const struct in_addr *addr) {
+    uint32_t ip = ntohl(addr->s_addr);
+    uint8_t a = (uint8_t)((ip >> 24) & 0xFF);
+    uint8_t b = (uint8_t)((ip >> 16) & 0xFF);
+    if (a == 0 || a == 10 || a == 127) return YES;                           // 0/8, 10/8, 127/8
+    if (a == 100 && b >= 64 && b <= 127) return YES;                         // CGNAT 100.64/10
+    if (a == 169 && b == 254) return YES;                                    // Link-local 169.254/16
+    if (a == 172 && b >= 16 && b <= 31) return YES;                          // Private 172.16/12
+    if (a == 192 && b == 168) return YES;                                    // Private 192.168/16
+    if (a >= 224) return YES;                                                // Multicast / reserved / broadcast
+    return NO;
+}
+static BOOL FLTIsBlockedHost(NSString *host) {
+    if (!host || host.length == 0 || host.length > 255) return YES;
+    NSString *lower = [host lowercaseString];
+    if ([lower hasPrefix:@"["] && [lower hasSuffix:@"]"] && lower.length > 2) {
+        lower = [lower substringWithRange:NSMakeRange(1, lower.length - 2)];
     }
-    struct in_addr v4;
-    if (inet_pton(AF_INET, ipHost.UTF8String, &v4) == 1) {
-        uint32_t ip = ntohl(v4.s_addr);
-        uint8_t b0 = (ip >> 24) & 0xFF, b1 = (ip >> 16) & 0xFF;
-        if (b0 == 0 || b0 == 10 || b0 == 127 || b0 >= 224) return NO;
-        if (b0 == 100 && b1 >= 64 && b1 <= 127) return NO;
-        if (b0 == 169 && b1 == 254) return NO;
-        if (b0 == 172 && b1 >= 16 && b1 <= 31) return NO;
-        if (b0 == 192 && b1 == 168) return NO;
+    if (lower.length == 0) return YES;
+    if ([lower isEqualToString:@"localhost"] ||
+        [lower hasSuffix:@".localhost"] ||
+        [lower hasSuffix:@".local"] ||
+        [lower hasSuffix:@".internal"] ||
+        [lower isEqualToString:@"metadata.google.internal"]) {
         return YES;
+    }
+    const char *cHost = [lower UTF8String];
+    if (!cHost) return YES;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, cHost, &v4) == 1) {
+        return FLTIsBlockedIPv4Address(&v4);
     }
     struct in6_addr v6;
-    if (inet_pton(AF_INET6, ipHost.UTF8String, &v6) == 1) {
-        const uint8_t *b = v6.s6_addr;
+    if (inet_pton(AF_INET6, cHost, &v6) == 1) {
+        const uint8_t *bytes = v6.s6_addr;
         BOOL allZero = YES;
-        for (int i = 0; i < 16; i++) if (b[i] != 0) { allZero = NO; break; }
-        if (allZero) return NO;
-        BOOL isLoopback = YES;
-        for (int i = 0; i < 15; i++) if (b[i] != 0) { isLoopback = NO; break; }
-        if (isLoopback && b[15] == 1) return NO;
-        if (b[0] == 0xFF) return NO;
-        if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return NO;
-        if ((b[0] & 0xFE) == 0xFC) return NO;
-        BOOL v4Mapped = YES;
-        for (int i = 0; i < 10; i++) if (b[i] != 0) { v4Mapped = NO; break; }
-        if (v4Mapped && b[10] == 0xFF && b[11] == 0xFF) {
-            uint8_t a0 = b[12], a1 = b[13];
-            if (a0 == 0 || a0 == 10 || a0 == 127 || a0 >= 224) return NO;
-            if (a0 == 100 && a1 >= 64 && a1 <= 127) return NO;
-            if (a0 == 169 && a1 == 254) return NO;
-            if (a0 == 172 && a1 >= 16 && a1 <= 31) return NO;
-            if (a0 == 192 && a1 == 168) return NO;
+        for (int i = 0; i < 16; ++i) {
+            if (bytes[i] != 0) { allZero = NO; break; }
         }
-        return YES;
+        if (allZero) return YES;                                             // ::
+        BOOL isLoopback = YES;
+        for (int i = 0; i < 15; ++i) {
+            if (bytes[i] != 0) { isLoopback = NO; break; }
+        }
+        if (isLoopback && bytes[15] == 1) return YES;                        // ::1
+        if ((bytes[0] & 0xFE) == 0xFC) return YES;                           // fc00::/7 ULA
+        if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80) return YES;       // fe80::/10 link-local
+        if (bytes[0] == 0xFF) return YES;                                    // ff00::/8 multicast
+        BOOL isV4Mapped = YES;
+        for (int i = 0; i < 10; ++i) {
+            if (bytes[i] != 0) { isV4Mapped = NO; break; }
+        }
+        if (isV4Mapped && bytes[10] == 0xFF && bytes[11] == 0xFF) {
+            struct in_addr mapped;
+            memcpy(&mapped.s_addr, bytes + 12, 4);
+            if (FLTIsBlockedIPv4Address(&mapped)) return YES;
+        }
     }
+    return NO;
+}
++ (BOOL)isSafeRemoteLutURL:(NSURL *)url {
+    if (!url) return NO;
+    NSString *abs = url.absoluteString;
+    if (!abs || abs.length == 0 || abs.length > 2048) return NO;
+    if ([abs rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound ||
+        [abs rangeOfCharacterFromSet:[NSCharacterSet controlCharacterSet]].location != NSNotFound) {
+        return NO;
+    }
+    NSURLComponents *comp = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES];
+    if (!comp || !comp.scheme || ![[comp.scheme lowercaseString] isEqualToString:@"https"]) return NO;
+    if (comp.user != nil || comp.password != nil) return NO;
+    if (!comp.host || comp.host.length == 0) return NO;
+    if (FLTIsBlockedHost(comp.host)) return NO;
     return YES;
 }
 + (BOOL)validConfiguration:(NSDictionary *)values {
     if (![values isKindOfClass:NSDictionary.class]) return NO;
-    for (NSString *key in @[@"enabled", @"skinOnly", @"compareOriginal"]) {
+    for (NSString *key in @[@"enabled", @"skinOnly", @"compareOriginal", @"arExpressionTrigger", @"preferHalfFloat", @"chromaKeyEnabled", @"gestureEffects"]) {
         id value = values[key];
         if (!value && ![key isEqual:@"enabled"]) continue;
         if (![value isKindOfClass:NSNumber.class] ||
             CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID()) return NO;
     }
-    for (NSString *key in @[@"smoothing", @"brightness", @"sharpness", @"saturation", @"filterIntensity", @"faceSlim", @"eyeEnlarge", @"whiten", @"rosy"]) {
+    NSArray<NSString *> *unitKeys = @[
+        @"smoothing", @"brightness", @"sharpness", @"saturation", @"filterIntensity",
+        @"faceSlim", @"eyeEnlarge", @"whiten", @"rosy",
+        @"skinTexture", @"radiance", @"vFace", @"faceNarrow", @"faceSmall", @"cheekboneSlim",
+        @"cranialTop", @"noseSlim", @"mouthSmile",
+        @"darkCircles", @"brightEyes", @"teethWhiten", @"nasolabial",
+        @"backgroundBlur", @"lutIntensity",
+        @"lipstick", @"blush", @"eyebrow", @"eyeshadow", @"eyeliner", @"aegyoSal",
+        @"contour", @"highlight", @"contactLens", @"catchlight",
+        @"waistSlim", @"bustEnhance", @"legLengthen", @"shoulderSlim", @"neckLengthen",
+        @"relight", @"oilControl", @"neckTone", @"ambientMakeupBlend", @"matteTemporal", @"blemishRemove",
+        @"virtualBgStrength", @"hairDye", @"hairShine",
+        @"bloom", @"filmGrain", @"autoWhiteBalance",
+        @"chromaKeySimilarity", @"chromaKeySmoothness", @"chromaKeyDespill",
+    ];
+    for (NSString *key in unitKeys) {
         id value = values[key];
         if (!value && ![key isEqual:@"smoothing"] && ![key isEqual:@"brightness"]) continue;
         double maximum = [key isEqual:@"saturation"] ? 2 : 1;
@@ -323,11 +610,79 @@ static CIImage *FLTGaussian(CIImage *image, CGRect rect) {
             CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() ||
             !isfinite([value doubleValue]) || [value doubleValue] < 0 || [value doubleValue] > maximum) return NO;
     }
-    id lutUrl = values[@"lutUrl"];
-    if (lutUrl != nil) {
-        if (![lutUrl isKindOfClass:NSString.class]) return NO;
-        NSString *s = (NSString *)lutUrl;
-        if (s.length > 0 && ![s hasPrefix:@"asset://luts/"] && ![self isSafeRemoteLutURL:s]) return NO;
+    for (NSString *key in @[@"chinShape", @"foreheadShape", @"eyeDistance", @"eyeCorner", @"noseLength", @"mouthSize", @"colorTemp", @"colorTint"]) {
+        id value = values[key];
+        if (!value) continue;
+        if (![value isKindOfClass:NSNumber.class] ||
+            CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() ||
+            !isfinite([value doubleValue]) || [value doubleValue] < -1 || [value doubleValue] > 1) return NO;
+    }
+    id maxFacesVal = values[@"maxFaces"];
+    if (maxFacesVal) {
+        if (![maxFacesVal isKindOfClass:NSNumber.class] ||
+            CFGetTypeID((__bridge CFTypeRef)maxFacesVal) == CFBooleanGetTypeID() ||
+            !isfinite([maxFacesVal doubleValue])) return NO;
+        double mf = [maxFacesVal doubleValue];
+        if (mf != floor(mf) || mf < 1 || mf > 2) return NO;
+    }
+    id lutVal = values[@"lutUrl"];
+    if (lutVal) {
+        if (![lutVal isKindOfClass:NSString.class]) return NO;
+        NSString *lut = (NSString *)lutVal;
+        if (lut.length > 0) {
+            static NSRegularExpression *assetRe = nil;
+            static dispatch_once_t onceRe;
+            dispatch_once(&onceRe, ^{
+                assetRe = [NSRegularExpression regularExpressionWithPattern:@"^asset://luts/[a-z0-9_]{1,32}\\.png$" options:0 error:nil];
+            });
+            BOOL isAsset = [assetRe numberOfMatchesInString:lut options:0 range:NSMakeRange(0, lut.length)] == 1;
+            NSURL *parsed = isAsset ? nil : [NSURL URLWithString:lut];
+            BOOL isHttps = !isAsset && [FLTVideoEffects isSafeRemoteLutURL:parsed];
+            if (!isAsset && !isHttps) return NO;
+        }
+    }
+    for (NSString *pathKey in @[@"virtualBgImagePath", @"virtualBgVideoPath"]) {
+        id vbgPathVal = values[pathKey];
+        if (vbgPathVal) {
+            if (![vbgPathVal isKindOfClass:NSString.class]) return NO;
+            NSString *vbgPath = (NSString *)vbgPathVal;
+            if (vbgPath.length > 1024) return NO;
+            if (vbgPath.length > 0) {
+                BOOL hasNul = NO;
+                for (NSUInteger idx = 0; idx < vbgPath.length; ++idx) {
+                    if ([vbgPath characterAtIndex:idx] == 0) {
+                        hasNul = YES;
+                        break;
+                    }
+                }
+                if (![vbgPath hasPrefix:@"/"] || hasNul ||
+                    [[vbgPath pathComponents] containsObject:@".."]) {
+                    return NO;
+                }
+            }
+        }
+    }
+
+    NSDictionary<NSString *, NSArray<NSString *> *> *enumSets = @{
+        @"lipstickColor": @[@"rose_bean", @"coral_peach", @"cherry_red", @"milk_tea", @"berry_plum", @"orange_soda"],
+        @"lipstickFinish": @[@"velvet", @"glossy"],
+        @"blushStyle": @[@"apple", @"drunk", @"under_eye"],
+        @"blushColor": @[@"peach", @"rose", @"apricot", @"berry"],
+        @"eyebrowStyle": @[@"natural", @"arched"],
+        @"eyebrowColor": @[@"dark_brown", @"soft_brown", @"grey_black"],
+        @"eyeshadowColor": @[@"earth", @"peach_pink", @"rose_wine", @"champagne"],
+        @"contactLensStyle": @[@"hazel", @"chocolate", @"mist_grey", @"sakura_pink"],
+        @"relightStyle": @[@"natural", @"studio_softbox", @"butterfly", @"rembrandt"],
+        @"performanceTier": @[@"auto", @"lite", @"standard", @"ultra"],
+        @"virtualBgPreset": @[@"none", @"studio_warm", @"cyber_neon", @"cream_room", @"minimal_slate", @"aurora_motion", @"custom", @"custom_video"],
+        @"arAccessory": @[@"none", @"sunglasses", @"bunny_ears", @"star_crown", @"angel_halo"],
+        @"hairDyeColor": @[@"milk_tea_brown", @"haze_blue", @"ash_purple", @"rose_gold", @"cool_black", @"caramel_copper"],
+        @"chromaKeyColor": @[@"green", @"blue"],
+    };
+    for (NSString *enumKey in enumSets) {
+        id v = values[enumKey];
+        if (!v) continue;
+        if (![v isKindOfClass:NSString.class] || ![enumSets[enumKey] containsObject:v]) return NO;
     }
     return [@[@"none", @"warm", @"cool", @"monochrome", @"sepia", @"rose"] containsObject:values[@"filter"]];
 }
@@ -444,7 +799,10 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
 }
 - (BOOL)prepareRenderer {
     if (_rendererChecked) return _context != nil;
-    if (atomic_load_explicit(&_inBackground, memory_order_acquire)) return NO;
+    // v3.9.13 (#24) + v3.9.15 (#23): Never touch Metal-backed CIContext or latch _rendererChecked while backgrounded.
+    if ([self isEffectiveBackgrounded]) {
+        return NO;
+    }
     _rendererChecked = YES;
     // 不做色彩管理：所有计算在伽马编码值上进行，与 Android 一致；显式给出全部选项以消除 iOS/macOS 默认值差异。
     CIContext *context = [CIContext contextWithOptions:@{
@@ -487,17 +845,194 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
     // 开播时采集委托换队列，前后两帧可能短暂并发进入；平滑器与失败计数都只在锁内读写。
     @synchronized(self) {
     @autoreleasepool {
-        if (atomic_load_explicit(&_inBackground, memory_order_acquire)) {
-            return (CMSampleBufferRef)CFRetain(sample);
-        }
         NSDictionary *config = self.configuration;
         if (config != _countedConfiguration) { _consecutiveFailures = 0; _countedConfiguration = config; }
         CVPixelBufferRef input = CMSampleBufferGetImageBuffer(sample);
         float state[FLTFaceGeometryStateSize], presence = 0;
         BOOL tracked = [self smoothedGeometry:state presence:&presence input:input config:config];
-        if (!FLTActive(config) || (FLTNeutralParameters(config) && !(tracked && FLTShaping(config)))) {
+        id<FLTVideoEffectsMetalBackend> metal = self.metalBackend;
+        const BOOL metalReady = (metal != nil && metal.isReady);
+        // v3.9.10 (#28): Metal uses 478-pt MediaPipe landmarks directly (steep yaw >28 deg, edge faces, dual-face)
+        // so pure faceSlim/eyeEnlarge configs must NOT be gated out by legacy CoreImage FLTFaceGeometry.
+        const BOOL metalShapingReady = metalReady && !self.faceTrackingFailed && FLTShaping(config);
+        if (!FLTActive(config) || (FLTNeutralParameters(config) && !((tracked && FLTShaping(config)) || metalShapingReady))) {
+            _activeFrameDelayFrames = 0;
+            if (metalReady) {
+                // v3.9.13 (#22): Distinguish temporary compareOriginal toggle (preserve GPU LUT/VBG/AR assets
+                // via one-shot setBypassed:YES) from full disable/reset (tear down AVAssetReader & VBG textures
+                // via one-shot disabled setConfiguration). Guard with _metalBypassed to avoid 30fps lock spin.
+                const BOOL compareToggleOnly = (config != nil && [config[@"enabled"] boolValue] &&
+                                                [config[@"compareOriginal"] boolValue]);
+                if (compareToggleOnly) {
+                    if (!_metalBypassed) {
+                        if ([metal respondsToSelector:@selector(setBypassed:)]) {
+                            [metal setBypassed:YES];
+                        } else if (_lastMetalConfig != nil) {
+                            [metal setConfiguration:@{@"enabled": @NO, @"smoothing": @0, @"brightness": @0, @"filter": @"none"}];
+                            _lastMetalConfig = nil;
+                        }
+                        _metalBypassed = YES;
+                    }
+                } else if (_lastMetalConfig != nil || !_metalBypassed) {
+                    [metal setConfiguration:@{@"enabled": @NO, @"smoothing": @0, @"brightness": @0, @"filter": @"none"}];
+                    _lastMetalConfig = nil;
+                    _metalBypassed = YES;
+                }
+                // v3.9.14 (#22): Periodically tick Vision multiclass idle-reclaim (1 Hz) even while bypassed
+                // so the 30-50MB MPPImageSegmenter is released after 5s of non-use.
+                if ([metal respondsToSelector:@selector(reclaimIdleIfNeededAtMs:)]) {
+                    int64_t nowMs = (int64_t)(CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) * 1000.0);
+                    if (_lastMetalReclaimMs == 0 || nowMs - _lastMetalReclaimMs >= 1000) {
+                        _lastMetalReclaimMs = nowMs;
+                        [metal reclaimIdleIfNeededAtMs:nowMs];
+                    }
+                }
+            }
             _consecutiveFailures = 0;
             return (CMSampleBufferRef)CFRetain(sample);
+        }
+
+        // 优先走统一 C++17 Metal 后端（v3.0 全特性）；仅未注入或未就绪时才走 Core Image 基线。
+        if (metalReady && input) {
+            // v3.9.14 (#4): While backgrounded/resigning active, drop frame cleanly (return NULL) instead of
+            // returning raw camera sample so real-room / unretouched frames NEVER leak to RTMP or App Switcher.
+            if ([metal respondsToSelector:@selector(isBackgrounded)] && metal.isBackgrounded) {
+                _activeFrameDelayFrames = 0;
+                return NULL;
+            }
+            const BOOL faceWantedForDelay = (self.faceTracker != nil && config[@"frameDelayFrames"] == nil &&
+                                             FLTFaceTrackingWanted(config, !self.faceTrackingFailed));
+            int desiredDelay = 0;
+            if (faceWantedForDelay) {
+                desiredDelay = [self.faceTracker respondsToSelector:@selector(recommendedFrameDelayFrames)]
+                    ? [(FLTFaceLandmarkTracker *)self.faceTracker recommendedFrameDelayFrames]
+                    : 1;
+            } else if (config[@"frameDelayFrames"] != nil) {
+                desiredDelay = (int)FLTNumber(config, @"frameDelayFrames", 0);
+            }
+            const BOOL delayChanged = (desiredDelay != _lastMetalFrameDelay);
+            if (config != _lastMetalConfig || delayChanged || _metalBypassed) {
+                NSDictionary<NSString *, id> *effectiveConfig = config;
+                if (faceWantedForDelay) {
+                    NSMutableDictionary<NSString *, id> *mut = [config mutableCopy];
+                    mut[@"frameDelayFrames"] = @(desiredDelay);
+                    effectiveConfig = mut;
+                }
+                [metal setConfiguration:effectiveConfig];
+                _lastMetalConfig = config;
+                _lastMetalFrameDelay = desiredDelay;
+                _metalBypassed = NO;
+            }
+            _activeFrameDelayFrames = desiredDelay;
+            if (_generation != _lastMetalGeneration) {
+                [metal resetTracking];
+                _lastMetalGeneration = _generation;
+                _lastMetalLandmarkTs = 0;
+                _lastMetalCompletedTs = -1;
+            }
+            int64_t nowMs = (int64_t)(CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) * 1000.0);
+            // 与 FLTFaceLandmarkTracker 的 CACurrentMediaTime 严格统一在单调主机时钟域，避免相机硬件 PTS 时钟域错位导致 FaceTimeline 过期失效。
+            int64_t frameTsMs = (_lastMetalFrameTs > 0 && nowMs <= _lastMetalFrameTs) ? (_lastMetalFrameTs + 1) : nowMs;
+            _lastMetalFrameTs = frameTsMs;
+            if ([self.faceTracker respondsToSelector:@selector(copyLatestRawLandmarks:maxPoints:width:height:timestampMs:)]) {
+                FLTFaceLandmarkTracker *lmTracker = (FLTFaceLandmarkTracker *)self.faceTracker;
+                float rawPts[478 * 2];
+                float rawPts2[478 * 2];
+                int nPts = 0, nPts2 = 0;
+                int rawW = 0, rawH = 0;
+                int64_t rawTs = 0;
+                int maxFacesCfg = (int)FLTNumber(config, @"maxFaces", 1);
+                if (maxFacesCfg >= 2 &&
+                    [lmTracker respondsToSelector:@selector(copyLatestMultiFaceLandmarks:face0Points:face1:face1Points:maxPoints:width:height:timestampMs:)] &&
+                    [metal respondsToSelector:@selector(submitMultiFaceLandmarks:face0Points:face1:face1Points:width:height:sampleTsMs:receivedMs:)]) {
+                    int faceCount = [lmTracker copyLatestMultiFaceLandmarks:rawPts
+                                                                face0Points:&nPts
+                                                                      face1:rawPts2
+                                                                face1Points:&nPts2
+                                                                  maxPoints:478
+                                                                      width:&rawW
+                                                                     height:&rawH
+                                                                timestampMs:&rawTs];
+                    if (faceCount >= 1 && nPts >= 468 && rawTs != _lastMetalLandmarkTs) {
+                        _lastMetalLandmarkTs = rawTs;
+                        _lastMetalCompletedTs = rawTs;
+                        [metal submitMultiFaceLandmarks:rawPts
+                                            face0Points:nPts
+                                                  face1:(faceCount >= 2 && nPts2 >= 468) ? rawPts2 : NULL
+                                            face1Points:(faceCount >= 2 && nPts2 >= 468) ? nPts2 : 0
+                                                  width:rawW
+                                                 height:rawH
+                                             sampleTsMs:rawTs
+                                             receivedMs:nowMs];
+                    } else if (faceCount == 0 && FLTFaceTrackingWanted(config, !self.faceTrackingFailed) &&
+                               [lmTracker respondsToSelector:@selector(latestCompletedTimestampMs:hasFace:)]) {
+                        int64_t completedTs = -1;
+                        BOOL hasFace = NO;
+                        if ([lmTracker latestCompletedTimestampMs:&completedTs hasFace:&hasFace] &&
+                            !hasFace && completedTs != _lastMetalCompletedTs) {
+                            _lastMetalCompletedTs = completedTs;
+                            [metal submitFaceMissAtMs:completedTs];
+                        }
+                    }
+                } else {
+                    nPts = [lmTracker copyLatestRawLandmarks:rawPts
+                                                   maxPoints:478
+                                                       width:&rawW
+                                                      height:&rawH
+                                                 timestampMs:&rawTs];
+                    if (nPts >= 468 && rawTs != _lastMetalLandmarkTs) {
+                        _lastMetalLandmarkTs = rawTs;
+                        _lastMetalCompletedTs = rawTs;
+                        [metal submitFaceLandmarks:rawPts pointCount:nPts width:rawW height:rawH sampleTsMs:rawTs receivedMs:nowMs];
+                    } else if (FLTFaceTrackingWanted(config, !self.faceTrackingFailed) &&
+                               [lmTracker respondsToSelector:@selector(latestCompletedTimestampMs:hasFace:)]) {
+                        int64_t completedTs = -1;
+                        BOOL hasFace = NO;
+                        if ([lmTracker latestCompletedTimestampMs:&completedTs hasFace:&hasFace] &&
+                            !hasFace && completedTs != _lastMetalCompletedTs) {
+                            _lastMetalCompletedTs = completedTs;
+                            [metal submitFaceMissAtMs:completedTs];
+                        }
+                    }
+                }
+            }
+            CVPixelBufferRef metalOut = [metal copyProcessedPixelBuffer:input frameTimestampMs:frameTsMs nowMs:nowMs];
+            if (metalOut) {
+                CVBufferPropagateAttachments(input, metalOut);
+                CMVideoFormatDescriptionRef mFormat = NULL;
+                CMSampleBufferRef mProcessed = NULL;
+                CMSampleTimingInfo timing;
+                if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, metalOut, &mFormat) == noErr &&
+                    CMSampleBufferGetSampleTimingInfo(sample, 0, &timing) == noErr &&
+                    CMSampleBufferCreateReadyWithImageBuffer(NULL, metalOut, mFormat, &timing, &mProcessed) == noErr &&
+                    mProcessed) {
+                    CFRelease(mFormat);
+                    CVPixelBufferRelease(metalOut);
+                    _consecutiveFailures = 0;
+                    return mProcessed;
+                }
+                if (mFormat) CFRelease(mFormat);
+                CVPixelBufferRelease(metalOut);
+            }
+            // v3.9.14 (#4): If Metal returned NULL because the app entered background concurrently,
+            // drop the frame cleanly without incrementing _consecutiveFailures or leaking raw video.
+            if ([metal respondsToSelector:@selector(isBackgrounded)] && metal.isBackgrounded) {
+                _activeFrameDelayFrames = 0;
+                return NULL;
+            }
+            // v3.9.10 (#27): Metal backend is ready; transient NULL (e.g. @6 pool backpressure) must DROP the frame
+            // rather than falling through to CoreImage (prevents real-room privacy flash & 12-frame double pool).
+            if (++_consecutiveFailures >= FLTMaxConsecutiveFailures) {
+                _activeFrameDelayFrames = 0;
+                [self fallBackToOriginal];
+                return (CMSampleBufferRef)CFRetain(sample);
+            }
+            return NULL;
+        }
+        _activeFrameDelayFrames = 0;
+        // v3.9.14 (#4) + v3.9.15 (#23): Drop frame while backgrounded even when metalBackend is nil.
+        if ([self isEffectiveBackgrounded]) {
+            return NULL;
         }
         CVPixelBufferRef output = NULL;
         CMVideoFormatDescriptionRef format = NULL;
@@ -563,12 +1098,10 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
     }
 }
 - (void)dealloc {
-#if TARGET_OS_IOS
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     if (_resignObserver) [nc removeObserver:_resignObserver];
     if (_bgObserver) [nc removeObserver:_bgObserver];
-    if (_fgObserver) [nc removeObserver:_fgObserver];
-#endif
+    if (_activeObserver) [nc removeObserver:_activeObserver];
     if (_pool) CVPixelBufferPoolRelease(_pool);
 }
 @end

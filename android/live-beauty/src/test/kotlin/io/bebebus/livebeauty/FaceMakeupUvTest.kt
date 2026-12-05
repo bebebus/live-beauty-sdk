@@ -76,6 +76,13 @@ class FaceMakeupUvTest {
         val lipColors = VideoEffectsConfig.LIPSTICK_COLORS.map { FaceMakeupUv.lipstickRgb(it).toList() }.toSet()
         assertEquals(VideoEffectsConfig.LIPSTICK_COLORS.size, lipColors.size)
         for (rgb in lipColors) assertTrue(rgb.all { it in 0f..1f })
+        // v3.9.9 Minor #9: Kotlin fallback lipstick palette matches C++ FaceMakeupUv::lipstickRgb exactly
+        assertArrayEquals(floatArrayOf(0.78f, 0.38f, 0.34f), FaceMakeupUv.lipstickRgb("rose_bean"), 1e-4f)
+        assertArrayEquals(floatArrayOf(0.86f, 0.44f, 0.35f), FaceMakeupUv.lipstickRgb("coral_peach"), 1e-4f)
+        assertArrayEquals(floatArrayOf(0.88f, 0.21f, 0.19f), FaceMakeupUv.lipstickRgb("cherry_red"), 1e-4f)
+        assertArrayEquals(floatArrayOf(0.82f, 0.48f, 0.40f), FaceMakeupUv.lipstickRgb("milk_tea"), 1e-4f)
+        assertArrayEquals(floatArrayOf(0.78f, 0.26f, 0.40f), FaceMakeupUv.lipstickRgb("berry_plum"), 1e-4f)
+        assertArrayEquals(floatArrayOf(0.92f, 0.39f, 0.22f), FaceMakeupUv.lipstickRgb("orange_soda"), 1e-4f)
 
         val blushColors = VideoEffectsConfig.BLUSH_COLORS.map { FaceMakeupUv.blushRgb(it).toList() }.toSet()
         assertEquals(VideoEffectsConfig.BLUSH_COLORS.size, blushColors.size)

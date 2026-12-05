@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "io.bebebus"
-version = "3.9.15"
+version = "3.10.0"
 
 android {
     namespace = "io.bebebus.livebeauty"
@@ -48,6 +48,10 @@ android {
         }
     }
 
+    androidResources {
+        noCompress += listOf("task", "tflite", "onnx")
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -77,9 +81,11 @@ kotlin {
 
 dependencies {
     implementation("com.google.mediapipe:tasks-vision:0.10.35")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
     implementation("androidx.annotation:annotation:1.8.2")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.32.0")
 }
 
 afterEvaluate {

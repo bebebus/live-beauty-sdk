@@ -21,6 +21,9 @@ internal class HairMaskTexture {
         check(mask.width > 0 && mask.height > 0 && mask.pixels.size >= mask.width * mask.height)
         Trace.beginSection("beauty.hair.upload")
         try {
+            // v3.9.6 (gpuperf-d1 P1): 先清掉上游可能残留的 GL 错误，避免非头发上传引起的错误误杀 hairHealthy。
+            var drained = 0
+            while (glGetError() != GL_NO_ERROR && drained++ < 16) Unit
             glActiveTexture(GL_TEXTURE0)
             val fresh = texture == 0 || mask.width != w || mask.height != h
             if (texture == 0) {

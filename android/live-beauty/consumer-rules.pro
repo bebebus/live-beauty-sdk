@@ -5,7 +5,9 @@
 -keep public class io.bebebus.livebeauty.StickerAnchor { public *; }
 -keep public class io.bebebus.livebeauty.LiveBeautySticker { public *; }
 -keep public class io.bebebus.livebeauty.Ar3dAnchor { public *; }
+-keep public class io.bebebus.livebeauty.Ar3dMeshPreset { public *; }
 -keep public class io.bebebus.livebeauty.LiveBeautyAr3dAccessory { public *; }
+-keep public class io.bebebus.livebeauty.LiveBeautyGesture { public *; }
 -keep public class io.bebebus.livebeauty.BeautyPerfStats { public *; }
 -keep public class io.bebebus.livebeauty.NativeBeautyBridge { *; }
 -keep public class io.bebebus.livebeauty.BeautyEngine { public *; }
@@ -28,3 +30,6 @@
 -dontwarn com.google.auto.value.extension.memoized.Memoized
 -dontwarn com.google.mediapipe.proto.CalculatorProfileProto$CalculatorProfile
 -dontwarn com.google.mediapipe.proto.GraphTemplateProto$CalculatorGraphTemplate
+
+# ONNX Runtime Android JNI 入口（用于 6 分类语义解析与 MODNet 回退抠图）不可被 R8 改名或裁剪。
+-keep class ai.onnxruntime.** { *; }

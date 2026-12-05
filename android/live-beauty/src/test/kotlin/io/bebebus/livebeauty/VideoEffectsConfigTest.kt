@@ -255,4 +255,76 @@ class VideoEffectsConfigTest {
             catch (_: IllegalStateException) { }
         }
     }
+    @Test fun parsesSalonHairDyeAndAngelRingShine() {
+        for (color in VideoEffectsConfig.HAIR_DYE_COLORS) {
+            val actual = VideoEffectsConfig.parse(values().apply {
+                put("hairDye", 0.65); put("hairDyeColor", color); put("hairShine", 0.50)
+            })
+            assertEquals(0.65f, actual.hairDye)
+            assertEquals(color, actual.hairDyeColor)
+            assertEquals(0.50f, actual.hairShine)
+            assertTrue(HairMaskTuning.wants(hairHealthy = true, healthy = true, faceWanted = true, value = actual))
+        }
+        val legacy = VideoEffectsConfig.parse(values())
+        assertEquals(0f, legacy.hairDye)
+        assertEquals("milk_tea_brown", legacy.hairDyeColor)
+        assertEquals(0f, legacy.hairShine)
+        for ((key, bad) in listOf<Pair<String, Any?>>(
+            "hairDye" to -0.01, "hairDye" to 1.01, "hairDye" to Double.NaN,
+            "hairShine" to -0.01, "hairShine" to 1.01,
+            "hairDyeColor" to "neon_green", "hairDyeColor" to 42, "hairDyeColor" to null,
+        )) {
+            val input = mutableMapOf<String, Any?>().apply { putAll(values()); put(key, bad) }
+            try { VideoEffectsConfig.parse(input); fail("应拒绝字段 $key=$bad") }
+            catch (_: IllegalArgumentException) { }
+            catch (_: IllegalStateException) { }
+        }
+    }
+
+    @Test fun rejectsUnsafeLutUrlsAndTraversalMediaPaths() {
+        // v3.9.15 (#5/#29): SSRF/private/credential/empty-host lutUrl must be rejected.
+        for (badUrl in listOf(
+            "https://",
+            "http://cdn.example.com/lut.png",
+            "https://user:pass@cdn.example.com/lut.png",
+            "https://localhost/lut.png",
+            "https://foo.local/lut.png",
+            "https://127.0.0.1/lut.png",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/lut.png",
+            "https://192.168.1.1/lut.png",
+            "https://172.16.0.1/lut.png",
+            "https://[::1]/lut.png",
+            "https://[fc00::1]/lut.png",
+        )) {
+            assertFalse("应拒绝不安全 lutUrl=$badUrl", VideoEffectsConfig.isValidLutUrl(badUrl))
+            try {
+                VideoEffectsConfig.parse(values().apply { put("lutUrl", badUrl) })
+                fail("应拒绝不安全 lutUrl=$badUrl")
+            } catch (_: IllegalArgumentException) {}
+        }
+        assertTrue(VideoEffectsConfig.isValidLutUrl("https://cdn.example.com/luts/warm.png"))
+
+        // v3.9.15 (#29): Reject relative / NUL / traversal / >1024 virtualBgImagePath & virtualBgVideoPath
+        for (key in listOf("virtualBgImagePath", "virtualBgVideoPath")) {
+            for (badPath in listOf(
+                "relative/bg.jpg",
+                "/tmp/../etc/passwd",
+                "/tmp/bg\u0000.png",
+                "/" + "a".repeat(1025),
+            )) {
+                try {
+                    VideoEffectsConfig.parse(values().apply { put(key, badPath) })
+                    fail("应拒绝非法路径 $key=$badPath")
+                } catch (_: IllegalArgumentException) {}
+            }
+            val ok = VideoEffectsConfig.parse(values().apply { put(key, "/data/user/0/app/cache/bg.mp4") })
+            assertEquals("/data/user/0/app/cache/bg.mp4", if (key == "virtualBgImagePath") ok.virtualBgImagePath else ok.virtualBgVideoPath)
+        }
+        // Fractional maxFaces must be rejected (matching iOS)
+        try {
+            VideoEffectsConfig.parse(values().apply { put("maxFaces", 1.5) })
+            fail("应拒绝非整数 maxFaces=1.5")
+        } catch (_: IllegalArgumentException) {}
+    }
 }

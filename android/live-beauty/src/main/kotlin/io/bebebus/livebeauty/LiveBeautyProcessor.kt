@@ -62,6 +62,7 @@ class LiveBeautyProcessor(
                     lutAssets = appContext?.assets,
                     onFaceFailure = onFaceFailure,
                     onLowLight = onLowLight,
+                    streaming = streaming,
                 ).also { engine ->
                     synchronized(extLock) {
                         if (cachedVbgSet) {

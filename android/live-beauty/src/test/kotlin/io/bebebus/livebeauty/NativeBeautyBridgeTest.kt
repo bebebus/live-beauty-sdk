@@ -89,10 +89,11 @@ class NativeBeautyBridgeTest {
     fun v3612FaceTrackingEliminatesMediaPipeDoubleSmoothingAndBeatStall() {
         assertEquals(2, LiveBeautyCppEngine.resolveFaceDetectorNumFaces(1))
         assertEquals(2, LiveBeautyCppEngine.resolveFaceDetectorNumFaces(2))
-        assertEquals(1L, LiveBeautyCppEngine.resolveFaceSampleIntervalMs(gpu = true, deferred = false, loadLevel = 0))
-        assertEquals(1L, LiveBeautyCppEngine.resolveFaceSampleIntervalMs(gpu = false, deferred = true, loadLevel = 1))
-        assertEquals(1L, LiveBeautyCppEngine.resolveFaceSampleIntervalMs(gpu = false, deferred = false, loadLevel = 0))
-        assertEquals(45L, LiveBeautyCppEngine.resolveFaceSampleIntervalMs(gpu = false, deferred = false, loadLevel = 1))
+        assertEquals(LiveBeautyCppEngine.FACE_GPU_INTERVAL_MS, LiveBeautyCppEngine.resolveFaceSampleIntervalMs(gpu = true, deferred = false, loadLevel = 0))
+        assertEquals(LiveBeautyCppEngine.FACE_GPU_INTERVAL_MS, LiveBeautyCppEngine.resolveFaceSampleIntervalMs(gpu = true, deferred = true, loadLevel = 1))
+        assertEquals(LiveBeautyCppEngine.FACE_CPU_INTERVAL_MS, LiveBeautyCppEngine.resolveFaceSampleIntervalMs(gpu = false, deferred = true, loadLevel = 1))
+        assertEquals(LiveBeautyCppEngine.FACE_CPU_INTERVAL_MS, LiveBeautyCppEngine.resolveFaceSampleIntervalMs(gpu = false, deferred = false, loadLevel = 0))
+        assertEquals(LiveBeautyCppEngine.FACE_CPU_INTERVAL_MS, LiveBeautyCppEngine.resolveFaceSampleIntervalMs(gpu = false, deferred = false, loadLevel = 1))
         assertEquals(
             1,
             LiveBeautyCppEngine.selectPrimaryFaceIndex(

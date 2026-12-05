@@ -95,7 +95,7 @@ internal class HairSegmenter internal constructor(
             val mask = HairMaskTuning.temporalBlend(previous, previousAnchor, out, anchor, previousEpoch == ticket.epoch, out = out)
             previous = mask; previousAnchor = anchor; previousEpoch = ticket.epoch
             state.complete(ticket, mask, clock())
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             // 本次预览内不重试，由调用方停用头发遮罩（不发 effects_failed，只记一次日志）。
             state.complete(ticket, null, clock())
             state.enable(false)

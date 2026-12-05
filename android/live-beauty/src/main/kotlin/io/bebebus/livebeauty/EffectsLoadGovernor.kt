@@ -28,7 +28,7 @@ import kotlin.math.floor
  * - 3 = 磨皮与时域降噪渐出。
  */
 class EffectsLoadGovernor {
-    var level = 0
+    @Volatile var level = 0
         private set
     private val works = LongArray(WORK_SAMPLES)
     private var workCount = 0

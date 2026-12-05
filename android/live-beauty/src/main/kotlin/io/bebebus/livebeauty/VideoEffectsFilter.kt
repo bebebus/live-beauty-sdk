@@ -14,13 +14,13 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 /**
- * GL 线程处理，预览与编码共用输出纹理；不改变朝向/镜像。GLHost 每帧调用两次（预览 + 编码/拍照），
+ * GL 线程处理，预览与编码共用输出纹理；不改变朝向/镜像。OpenGlView 每帧调用两次（预览 + 编码/拍照），
  * 同一相机帧、同一输入的第二次直接沿用 FBO 中的结果（见 draw 与 FrameReuseGate）。
  * BaseFilterRender.draw() = 绑定自身 FBO → viewport → drawFilter() → glDrawArrays → disableResources()，
  * 所以 drawFilter 只负责设好程序、属性、纹理与 uniform，且不得抛出。
  * 渲染故障（着色器、FBO）→ onFailure：回原画并发 effects_failed；人脸故障 → onFaceFailure：只停用塑形与人脸遮罩。
  * 线程：除 config/claimAttach/resetFaceTracking 与拆除路径的 release 外，状态只在 GL 线程读写；
- * GLHost.stop() 不等待正在执行的 draw，拆除路径的 release 因此只置标志（见 release）。
+ * OpenGlView.stop() 不等待正在执行的 draw，拆除路径的 release 因此只置标志（见 release）。
  */
 class VideoEffectsFilter(
     private val onFailure: () -> Unit,
@@ -51,7 +51,10 @@ class VideoEffectsFilter(
             field = value
             // 跟踪启停只由 drawFilter 按 TrackingGrace 决定：参数临时拖到 0、按住对比原画都不关 tracker（代际不变、不重新渐入）。
             // 外部引擎的 configure 不在这里调：由 GL 线程的 drawEngine 按快照引用对账（EngineConfigSync）。
-            lutLoader.request(if (value.enabled) value.lutUrl else "")
+            // 外部引擎健康启用时由引擎自带 LutLoader 负责下载与解码，宿主跳过重复请求避免双份下载与 Bitmap 峰值。
+            if (engineFactory == null || !engineHealthy) {
+                lutLoader.request(if (value.enabled) value.lutUrl else "")
+            }
         }
     @Volatile var healthy = true
         private set
@@ -61,15 +64,15 @@ class VideoEffectsFilter(
     @Volatile var bodyHealthy = true
         private set
     private val faceFailureSent = AtomicBoolean(false)
-    /** GLHost.stop() 已在别的线程 release：GL 线程停止人脸/预处理、不再上报故障，直到新上下文 initGlFilter。 */
+    /** OpenGlView.stop() 已在别的线程 release：GL 线程停止人脸/预处理、不再上报故障，直到新上下文 initGlFilter。 */
     @Volatile private var released = false
     /**
-     * 当前上下文的 GL 线程（initGlFilter 记录）。GLHost.stop() 不等待在途绘制，新上下文的 initGlFilter 可能先于旧线程的
+     * 当前上下文的 GL 线程（initGlFilter 记录）。OpenGlView.stop() 不等待在途绘制，新上下文的 initGlFilter 可能先于旧线程的
      * 那一帧结束；旧线程上的残余绘制据此视为失效：不上报故障、不建对象、不再推进各道处理的状态。
      */
     @Volatile private var glThread: Thread? = null
     private val stale get() = released || Thread.currentThread() !== glThread
-    /** v3.9.14 (#10): 记录当前已排队/已挂载的宿主目标（GlInterface），跨目标或 release 后允许重新挂载。 */
+    /** v3.9.14 (#10): 当前占位或已挂载的 GlInterface 实例；跨接口切换（预览 ↔ 后台离屏）必然命中重挂。 */
     private val attachedTarget = AtomicReference<Any?>(null)
     private var glContext: EGLContext? = null // 仅 GL 线程写；release 用它判断是否在本滤镜的活上下文里。
     private var originalRetried = false
@@ -111,6 +114,11 @@ class VideoEffectsFilter(
     private var stagedSeg: Long? = null
     private var frameReads = 0L // 仅 GL 线程：本帧开始时共享小图的累计读回次数，测光据此判断能否复用。
     @Volatile private var engine: BeautyEngine? = null
+    internal fun setEngineForTest(testEngine: BeautyEngine?) { engine = testEngine }
+    internal fun setReportedEngineLoadForTest(level: Int) {
+        synchronized(loadReportLock) { lastReportedEngineLoad = level }
+    }
+    internal fun reportLoadLevelForTest(level: Int) { reportLoadLevel(level) }
     private var engineHealthy = true // 外部引擎故障只回退自研管线。
     private val engineSync = EngineConfigSync() // 仅 GL 线程：外部引擎参数按快照引用对账。
     private val engineStamps = EngineStamps() // 仅 GL 线程：最近几个相机帧时间戳，按引擎输出延迟取内容时间。
@@ -184,6 +192,17 @@ class VideoEffectsFilter(
     private var lutRetryAt = Long.MIN_VALUE // 下载失败的 LUT 再次尝试的时间。
     private val load = EffectsLoadGovernor() // 仅 GL 线程。
     private var lastProcessing = false // 仅 GL 线程：上一帧是否在做美颜处理，供负载统计。
+    private val loadReportLock = Any() // 串行化 GL 帧负载上报与 release/initGlFilter 清零，避免 teardown 后迟到回写。
+    @Volatile private var lastReportedEngineLoad = 0 // 外部引擎与宿主回退共享的已上报负载级别。
+
+    private fun reportLoadLevel(level: Int) {
+        synchronized(loadReportLock) {
+            if (released || level == lastReportedEngineLoad) return
+            lastReportedEngineLoad = level
+            try { onLoadReduced(level) } catch (_: Exception) {}
+        }
+    }
+    private var engineDirectRendered = false // 仅 GL 线程：本帧已由外部引擎直写 renderHandler.fboId[0]。
     private val light = LowLightDetector()
     private var lastLightSample = Long.MIN_VALUE
     private var lightHealthy = true // 采样故障只停用暗光检测，不影响画面。
@@ -211,9 +230,8 @@ class VideoEffectsFilter(
      */
     fun resetFaceTracking() { engine?.resetTracking(); tracker?.state?.reset(); segmenter?.state?.reset(); hairSegmenter?.state?.reset() }
     /**
-     * 主线程：滤镜既未挂载、也没有排队中的 SET 时返回 true 并占位，调用方随即 glView.setFilter。
-     * GLHost.setFilter 只入队，filtersCount() 看不到排队中的 SET；同一实例 SET 两次会在活上下文里
-     * release + initGl，重建全部 GL 对象并重启人脸跟踪。
+     * 主线程：滤镜尚未挂载到 [target]（含跨 OpenGlView / 后台离屏 GlStreamInterface 切换或 release 后重挂）时
+     * 返回 true 并占位，调用方随即 `target.setFilter(this)`；同一实例对同一目标连续重复调用返回 false。
      */
     fun claimAttach(target: Any = this): Boolean = attachedTarget.getAndSet(target) !== target
     /** 人脸跟踪启用谓词（规格 4.2）；按住对比原画不算关闭（不重置代际），drawFilter 再经 TrackingGrace 决定启停。 */
@@ -257,7 +275,7 @@ class VideoEffectsFilter(
         tracker?.state?.enable(false)
         if (faceFailureSent.compareAndSet(false, true)) onFaceFailure()
     }
-    /** GLHost 的 RenderErrorCallback（GL 线程）：意外的渲染异常同样回原画；拆除期间的异常不算。 */
+    /** OpenGlView 的 RenderErrorCallback（GL 线程）：意外的渲染异常同样回原画；拆除期间的异常不算。 */
     fun failRender() { if (!stale) failEffects() }
     private var composite = 0
     private var original = 0
@@ -293,7 +311,13 @@ class VideoEffectsFilter(
         try {
             if (light.dark) onLowLight(false)
             if (legsMonitor.hidden) onLegsHidden(false)
-            if (load.level > 0) onLoadReduced(0)
+            // v3.9.5/v3.9.9 (cpuperf-n4): Clear stale load banner under loadReportLock with zero duplicate emit.
+            synchronized(loadReportLock) {
+                if (load.level > 0 || lastReportedEngineLoad > 0) {
+                    lastReportedEngineLoad = 0
+                    onLoadReduced(0)
+                }
+            }
         } catch (_: Exception) {}
         glThread = Thread.currentThread()
         tracker?.close(); tracker = null // 拆除路径已关闭；新上下文按需重建。
@@ -319,18 +343,20 @@ class VideoEffectsFilter(
         frameDelay.release(keepLock); engaged = keepLock; alignHealthy = true; alignOffSince = Long.MIN_VALUE
         lutPass.release(); lutHealthy = true; lutFailed = ""
         makeupPass.release(); makeupHealthy = true; makeupPending = false
-        lutLoader.restart { config.let { if (it.enabled) it.lutUrl else "" } }
         lutRetryAt = Long.MIN_VALUE
         resetFaceState(); resetBodyState()
         reuse.invalidate()
         load.reset(); fades.reset(); lastProcessing = false; legsMonitor.reset()
         faceGrace.reset(); bodyGrace.reset(); segGrace.reset(); hairGrace.reset()
         shownStampNs = 0L; contentStampNs = 0L; lastWorkNs = Long.MAX_VALUE; warmupIndex = 0
-        // 上一个引擎的上下文已随旧上下文销毁（拆除路径不在别的线程碰它）：先丢引用再通知，再按需新建。
+        // 上一个引擎的上下文已随旧上下文销毁（拆除路径不在别的线程碰它）：推流中重建先导出 PacingLock，先丢引用再通知，再按需新建。
         val previousEngine = engine
+        val savedEnginePacing = if (try { streaming() } catch (_: Exception) { false }) {
+            try { previousEngine?.snapshotPacingState() } catch (_: Exception) { null }
+        } else null
         engine = null; engineHealthy = true; engineSync.reset(); engineStamps.reset()
         previousEngine?.let { try { it.onGlReleased(false) } catch (_: Exception) {} }
-        released = false
+        synchronized(loadReportLock) { released = false }
         glContext = EGL14.eglGetCurrentContext()
         this.context = context
         fallbackTexture = createFallbackTexture()
@@ -344,8 +370,16 @@ class VideoEffectsFilter(
                 // 只建引擎并发布引用；参数由第一帧 drawEngine 按快照对账配置（configure 只在 GL 线程调用）。
                 val created = factory()
                 created.onGlCreated(context)
+                if (savedEnginePacing != null) {
+                    try { created.restorePacingState(savedEnginePacing) } catch (_: Exception) {}
+                }
                 engine = created
             } catch (_: Exception) { engineHealthy = false; engine = null }
+        }
+        if (engine != null && engineHealthy) {
+            lutLoader.clearPending()
+        } else {
+            lutLoader.restart { config.let { if (it.enabled) it.lutUrl else "" } }
         }
     }
     private fun createFallbackTexture(): Int = try {
@@ -432,7 +466,15 @@ class VideoEffectsFilter(
 
     /** draw() 的主体；返回时已发布本帧。 */
     private fun render(stamp: Long, value: VideoEffectsConfig, input: Int, ok: Boolean, face: Boolean, start: Long): Boolean {
-        super.draw()
+        engineDirectRendered = false
+        val external = engine
+        val tryDirectEngine = !stale && ok && engineHealthy && external != null && original != 0
+        if (tryDirectEngine) {
+            drawEngineDirect(external, value, stamp)
+        }
+        if (!engineDirectRendered) {
+            super.draw()
+        }
         // 合成之后：实时美妆（若开启）从中间纹理画回本滤镜输出 FBO（基类结束时绑的是 FBO 0，这里同样收尾）。
         // LUT 已在主合成内查表（纹理单元 3），在美妆之前。
         val doMakeup = makeupPending
@@ -451,8 +493,8 @@ class VideoEffectsFilter(
                     presence = makeupPresence,
                     steadyFace = makeupSteadyFace,
                     steadyEye = makeupSteadyEye,
-                    eyeMakeupKeep = makeupEyeKeep,
                     config = makeupConfig,
+                    eyeMakeupKeep = makeupEyeKeep,
                 )
             } catch (_: Exception) {
                 postBroken = true
@@ -477,22 +519,24 @@ class VideoEffectsFilter(
         // 发布点 3：正常结束。
         pacing?.publish(stamp, contentStampNs)
         // 同一相机帧的第二次绘制已在上面复用返回，这里每个新相机帧只统计一次。
-        // v3.9.14 (#39): When external C++ engine is healthy, skip outer legacy sampleLight (extra sync
-        // glReadPixels + duplicate onLowLight) and legacy GLSL warmup().
-        val usingExternalEngine = (engine != null && engineHealthy)
+        // 外部引擎（LiveBeautyCppEngine）自带暗光测光与 onLowLight 回调，此处跳过避免重复同步 glReadPixels 阻塞。
         val now = SystemClock.uptimeMillis()
-        if (!usingExternalEngine) {
+        if (engine == null || !engineHealthy) {
             sampleLight(input, now)
         }
         // 负载按 draw 墙钟耗时（含同步回读与后处理）统计；编码 swap 耗时只做诊断（FramePacing.takeSwapNs），不计入。
         val work = System.nanoTime() - start
         lastWorkNs = work
-        load.onFrame(stamp, work, lastProcessing, now)?.let { level ->
-            try { onLoadReduced(level) } catch (_: Exception) {}
+        val hostLevelChanged = load.onFrame(stamp, work, lastProcessing, now)
+        val activeEngine = engine
+        if (activeEngine != null && engineHealthy) {
+            // v3.9.4/v3.9.9 (E1/cpuperf-2): 外部引擎统一仲裁宿主观测负载与 GPU 耗时，onLoadReduced 经 loadReportLock 串行上报。
+            val engineLevel = try { activeEngine.currentLoadLevel() } catch (_: Exception) { 0 }
+            reportLoadLevel(engineLevel)
+        } else if (hostLevelChanged != null) {
+            reportLoadLevel(hostLevelChanged)
         }
-        if (!usingExternalEngine) {
-            warmup()
-        }
+        warmup()
         return true
     }
 
@@ -503,6 +547,16 @@ class VideoEffectsFilter(
     private fun warmup() {
         if (warmupIndex >= WARMUP_STEPS || stale || !healthy || lastWorkNs >= WARMUP_WORK_MS * 1_000_000L) return
         if (try { streaming() } catch (_: Exception) { true }) return
+        val external = engine
+        if (external != null && engineHealthy) {
+            // v3.9.4 (E4/cpuperf-15): 使用外部 C++ 引擎时只预热外部引擎着色器，不再编译未使用的 Kotlin 回退管线着色器。
+            try {
+                if (!external.prewarmStep()) warmupIndex = WARMUP_STEPS
+            } catch (_: Exception) {
+                warmupIndex = WARMUP_STEPS
+            }
+            return
+        }
         try {
             when (warmupIndex) {
                 0 -> frameDelay.prepare()
@@ -542,7 +596,7 @@ class VideoEffectsFilter(
     override fun drawFilter() {
         val value = config // 每帧不可变快照，避免参数撕裂。
         val now = SystemClock.uptimeMillis()
-        // 拆除路径的 release 已执行（本帧与 GLHost.stop() 并发）：只走直通，不在将死的上下文里建对象，
+        // 拆除路径的 release 已执行（本帧与 OpenGlView.stop() 并发）：只走直通，不在将死的上下文里建对象，
         // 也不把拆除期的异常当成故障。
         val live = !stale
         // 先清掉之前（上一帧合成、LUT 等）遗留的 GL 错误，后面各道只为自己引起的错误负责。
@@ -1152,6 +1206,8 @@ class VideoEffectsFilter(
             lutLoader.restart { config.let { if (it.enabled) it.lutUrl else "" } }
         }
         if (live && lutHealthy && lutUrl.isNotEmpty() && lutUrl != lutPass.loadedUrl && lutUrl != lutFailed) {
+            // 外部引擎运行期回退到 Kotlin 管线时，按需补发宿主 lutLoader 请求（同 URL 幂等 O(1)）。
+            lutLoader.request(lutUrl)
             lutLoader.take(lutUrl)?.let { result ->
                 val bitmap = result.bitmap
                 if (bitmap == null) { lutFailed = lutUrl; lutRetryAt = now + LUT_RETRY_MS }
@@ -1276,16 +1332,29 @@ class VideoEffectsFilter(
     }
     /**
      * 两种调用方：
-     * - RenderPipeline 的 SET/REMOVE/CLEAR：在 GL 线程、本滤镜的上下文仍是当前上下文，没有并发 → 同步删除 GL 对象并重置。
-     * - GLHost.stop()：调用线程（通常是主线程）在拆掉 EGL 之后调用，而 shutdownNow() 不等待，GL 线程可能仍在
+     * - MainRender 的 SET/REMOVE/CLEAR：在 GL 线程、本滤镜的上下文仍是当前上下文，没有并发 → 同步删除 GL 对象并重置。
+     * - OpenGlView.stop()：调用线程（通常是主线程）在拆掉 EGL 之后调用，而 shutdownNow() 不等待，GL 线程可能仍在
      *   本帧 drawFilter 里。此时不碰 GL 线程的状态（预处理、采样器、平滑器），只置 released 并关闭 tracker
      *   （submit 容忍已关闭）；旧 id 由下一次 initGlFilter 在新上下文里忘记，GL 对象随旧上下文销毁。
      */
     override fun release() {
         attachedTarget.set(null)
-        val current = EGL14.eglGetCurrentContext()
-        released = true
-        if (current != EGL14.EGL_NO_CONTEXT && current == glContext) {
+        val current = try {
+            EGL14.eglGetCurrentContext()
+        } catch (_: Throwable) {
+            null
+        }
+        // v3.9.8/v3.9.9 (cpuperf-n4): Serialize released=true and onLoadReduced(0) under loadReportLock so
+        // an in-flight GL frame can never re-emit a stale non-zero load level after release(), and repeated
+        // release()/initGlFilter() calls never emit duplicate onLoadReduced(0).
+        synchronized(loadReportLock) {
+            released = true
+            if (lastReportedEngineLoad > 0) {
+                lastReportedEngineLoad = 0
+                try { onLoadReduced(0) } catch (_: Exception) {}
+            }
+        }
+        if (current != null && current != EGL14.EGL_NO_CONTEXT && current == glContext) {
             tracker?.close(); tracker = null
             bodyTracker?.close(); bodyTracker = null
             segmenter?.close(); segmenter = null
@@ -1296,8 +1365,9 @@ class VideoEffectsFilter(
             guidedFilterPass.delete(); skinMaskPass.delete()
             prePass.delete(); faceSampler.delete(); bodyPass.delete()
             denoisePass.delete(); lutPass.delete(); makeupPass.delete(); frameDelay.delete(); engaged = false
+            lutLoader.clearPending()
             engine?.let { try { it.onGlReleased(true) } catch (_: Exception) {} }
-            engine = null; engineSync.reset(); engineStamps.reset()
+            engine = null; engineSync.reset(); engineStamps.reset(); engineDirectRendered = false
             if (fallbackTexture != 0) glDeleteTextures(1, intArrayOf(fallbackTexture), 0)
             if (composite != 0) glDeleteProgram(composite)
             if (original != 0) glDeleteProgram(original)
@@ -1311,10 +1381,9 @@ class VideoEffectsFilter(
         bodyTracker?.close()
         segmenter?.close()
         hairSegmenter?.close()
-        // v3.9.13 (#2): Always tear down C++ engine and its worker threads even when EGL context
-        // is already gone or release() is called from a non-GL thread.
-        engine?.let { try { it.onGlReleased(false) } catch (_: Exception) {} }
-        engine = null; engineSync.reset(); engineStamps.reset()
+        lutLoader.clearPending()
+        // v3.9.6 (gpuperf-m2/cpuperf-m4): EGL 已销毁时无法触碰 GL 对象，但必须通知外部引擎关闭后台线程与热监控。
+        engine?.let { try { it.onHostDetached() } catch (_: Exception) {} }
     }
 
     /** 本帧取到的票交给各自的 worker（共享小图已读回暂存区）；提交失败的票作废并按各自的故障停用。 */
@@ -1401,10 +1470,60 @@ class VideoEffectsFilter(
     }
 
     /**
-     * 外部引擎路径：自研跟踪暂停（不关闭）、不推进画面延后、不做美妆与 LUT；负载 3 级时整体旁路。
-     * 只设好原画程序、属性与输入纹理，glDrawArrays 由基类发出；configure、process 抛异常只停用引擎，本帧直通。
-     * 参数在这里按快照引用对账（[value] 为本帧快照）；引擎声明 latencyFrames = n 时显示的是 n 帧之前的相机帧，
-     * 发布给 FramePacing 的内容时间与 videoDelayMs 都按那一帧算（EngineStamps）。
+     * v3.9.4 (D3/gpuperf-1): 外部引擎零拷贝直写路径——直接把最终美颜帧渲染进 `renderHandler.fboId[0]`，
+     * 省去宿主全屏拷贝 pass（1080p 约 16MB/帧带宽）。仅在美颜生效且 `processToFbo` 返回 true 时跳过 `super.draw()`；
+     * 对比原画、关闭美颜或外部引擎未实现 `processToFbo` 时自动回落 `super.draw() -> drawEngine()`。
+     */
+    private fun drawEngineDirect(external: BeautyEngine, value: VideoEffectsConfig, stamp: Long) {
+        if (!value.enabled || value.compareOriginal) return
+        val dstFbo = renderHandler.fboId[0]
+        if (dstFbo == 0) return
+        val now = SystemClock.uptimeMillis()
+        drainGlErrors()
+        fades.update(load.level, now)
+        val tier = load.level
+        val prevFrameStamp = lastFrameStamp
+        val prevFrameTime = lastFrameTime
+        val newFrame = if (stamp != 0L) stamp != lastFrameStamp
+            else lastFrameTime == Long.MIN_VALUE || now - lastFrameTime >= SAME_FRAME_MS
+        if (newFrame) { lastFrameStamp = stamp; lastFrameTime = now }
+        tracker?.state?.enable(false); bodyTracker?.state?.enable(false); segmenter?.state?.enable(false)
+        hairSegmenter?.state?.enable(false)
+        setDeferred(false); clearStaged()
+        makeupPending = false
+        lastProcessing = true
+        val configured = try { engineSync.sync(external, value); true } catch (_: Exception) { engineHealthy = false; false }
+        if (!configured) {
+            // v3.9.13 (#33): Roll back lastFrameStamp/Time so fallback drawFilter() still sees newFrame=true.
+            lastFrameStamp = prevFrameStamp
+            lastFrameTime = prevFrameTime
+            return
+        }
+        try { external.setHostLoadLevel(tier) } catch (_: Exception) {}
+        val rendered = try {
+            external.processToFbo(previousTexId, width, height, stamp, dstFbo)
+        } catch (_: Exception) {
+            engineHealthy = false
+            false
+        }
+        if (rendered) {
+            if (newFrame && stamp != 0L) engineStamps.push(stamp)
+            val latency = external.latencyFrames.coerceIn(0, EngineStamps.MAX_LATENCY_FRAMES)
+            contentStampNs = if (stamp == 0L) 0L else engineStamps.content(latency)
+            videoDelayMs = ((stamp - contentStampNs) / 1_000_000L).coerceIn(0L, MAX_VIDEO_DELAY_MS)
+            pacing?.noteEffects(external.currentLoadLevel(), latency, false)
+            glBindFramebuffer(GL_FRAMEBUFFER, 0)
+            engineDirectRendered = true
+        } else {
+            lastFrameStamp = prevFrameStamp
+            lastFrameTime = prevFrameTime
+        }
+    }
+
+    /**
+     * 外部引擎路径：自研跟踪暂停（不关闭）、不推进宿主画面延后、不做宿主美妆与 LUT；
+     * 宿主负载通过 `setHostLoadLevel` 传入由引擎内部统一平滑降级，不再在 3 级时整条硬切旁路。
+     * 对比原画期间调用 `external.passthrough` 保持环形缓冲热更新；关闭美颜期间调用 `external.onBypass` 清理缓冲与空闲模型。
      */
     private fun drawEngine(external: BeautyEngine, value: VideoEffectsConfig, active: Boolean, tier: Int, stamp: Long, newFrame: Boolean) {
         tracker?.state?.enable(false); bodyTracker?.state?.enable(false); segmenter?.state?.enable(false)
@@ -1413,19 +1532,30 @@ class VideoEffectsFilter(
         makeupPending = false
         lastProcessing = active
         val configured = try { engineSync.sync(external, value); true } catch (_: Exception) { engineHealthy = false; false }
+        try { external.setHostLoadLevel(tier) } catch (_: Exception) {}
         if (newFrame && stamp != 0L) engineStamps.push(stamp)
         var input = previousTexId
         var latency = 0
-        if (configured && active && tier < EffectsLoadGovernor.MAX_LEVEL) {
+        if (configured && active) {
             try {
                 input = external.process(previousTexId, width, height, stamp)
                 latency = external.latencyFrames.coerceIn(0, EngineStamps.MAX_LATENCY_FRAMES)
             } catch (_: Exception) { engineHealthy = false; input = previousTexId; latency = 0 }
+        } else if (configured && value.enabled && value.compareOriginal) {
+            try {
+                input = external.passthrough(previousTexId, width, height, stamp)
+                latency = external.latencyFrames.coerceIn(0, EngineStamps.MAX_LATENCY_FRAMES)
+            } catch (_: Exception) { input = previousTexId; latency = 0 }
+        } else if (configured && !value.enabled) {
+            try {
+                input = external.onBypassFrame(previousTexId, width, height, stamp, SystemClock.uptimeMillis())
+                latency = external.latencyFrames.coerceIn(0, EngineStamps.MAX_LATENCY_FRAMES)
+            } catch (_: Exception) { input = previousTexId; latency = 0 }
         }
-        // 旁路（未处理、3 级、故障）时显示的就是本帧，内容时间即 stamp。
+        // 旁路（未处理、故障）时显示的就是本帧，内容时间即 stamp。
         contentStampNs = if (stamp == 0L) 0L else engineStamps.content(latency)
         videoDelayMs = ((stamp - contentStampNs) / 1_000_000L).coerceIn(0L, MAX_VIDEO_DELAY_MS)
-        pacing?.noteEffects(tier, latency, false)
+        pacing?.noteEffects(external.currentLoadLevel(), latency, false)
         glBindFramebuffer(GL_FRAMEBUFFER, renderHandler.fboId[0])
         glViewport(0, 0, width, height)
         if (program != original) use(original)
@@ -1447,31 +1577,30 @@ class VideoEffectsFilter(
         glUniform1i(sampler, 0)
     }
 
-    private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
-        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
-        return t * t * (3f - 2f * t)
-    }
-
-
     /**
      * 推流器/RTC 无关的便捷纹理处理入口（GL 线程调用）：
      * 输入竖屏正立 RGBA8 `GL_TEXTURE_2D` [inputTexture]（尺寸 [width]×[height]，相机采样时间戳 [timestampNs]），
-     * 执行完整 v4.3 美颜/478 点网格微整/导向滤波磨皮/多边形皮肤遮罩/头发保护/实时美妆/3D LUT/美体/背景虚化，
+     * 执行完整美颜/478 点网格微整/导向滤波磨皮/多边形皮肤遮罩/头发保护/实时美妆/3D LUT/美体/背景虚化，
      * 返回输出 `GL_TEXTURE_2D` ID（未启用或直通故障时直接返回已渲染原画纹理）。
      */
     fun processTexture(inputTexture: Int, width: Int, height: Int, timestampNs: Long = 0L): Int {
         if (inputTexture == 0 || width <= 0 || height <= 0) return inputTexture
         prepareRenderTarget(inputTexture, width, height)
-        val prevStampFn = currentDirectStamp
+        val prevStamp = currentDirectStamp
         currentDirectStamp = timestampNs
         try {
             draw()
         } finally {
-            currentDirectStamp = prevStampFn
+            currentDirectStamp = prevStamp
         }
         return outputTextureId.let { if (it != 0) it else inputTexture }
     }
     private var currentDirectStamp: Long = Long.MIN_VALUE
+
+    private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
 
     internal companion object {
         /** 下载失败的 LUT 重试间隔。 */

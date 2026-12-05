@@ -9,9 +9,7 @@
 #else
 #define FLT_HAS_MPP_SEGMENTER 0
 #endif
-#include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -24,15 +22,16 @@
     std::mutex _lock;
 
     VNSequenceRequestHandler *_seqHandler API_AVAILABLE(ios(15.0), macos(12.0));
+    uint64_t _seqHandlerEpoch;
     VNGeneratePersonSegmentationRequest *_segReq API_AVAILABLE(ios(15.0), macos(12.0));
     VNDetectHumanBodyPoseRequest *_poseReq API_AVAILABLE(ios(14.0), macos(11.0));
 #if FLT_HAS_MPP_SEGMENTER
     MPPImageSegmenter *_multiclassSegmenter;
+    CVPixelBufferRef _mcLetterboxBuf;
     BOOL _multiclassFailed;
     int64_t _lastMulticlassInferTsMs;
     int64_t _multiclassIdleSinceMs;
     std::atomic<bool> _hasMulticlassSegmenter;
-    CVPixelBufferRef _mcLetterboxBuf;
 #endif
 
     CVPixelBufferRef _latestMask;
@@ -41,8 +40,8 @@
     float _latestPoseXyv[33 * 3];
     int64_t _latestPoseTsMs;
     bool _poseDirty;
-    bool _poseMissed;
-    int64_t _poseMissTsMs;
+    int64_t _latestPoseMissTsMs;
+    bool _poseMissDirty;
 
     std::atomic<int64_t> _lastSegMs;
     std::atomic<int64_t> _lastPoseMs;
@@ -55,25 +54,27 @@
     self = [super init];
     if (self) {
         _qualityLevel = 1;
+        _loadLevel = 0;
         _inFlight.store(false);
         _inBackground.store(false);
         _epoch.store(1);
+        _seqHandlerEpoch = 0;
         _latestMask = nullptr;
         _latestMaskTsMs = -1;
         _latestPoseTsMs = -1;
         _poseDirty = false;
-        _poseMissed = false;
-        _poseMissTsMs = -1;
+        _latestPoseMissTsMs = -1;
+        _poseMissDirty = false;
         _lastSegMs.store(INT64_MIN, std::memory_order_relaxed);
         _lastPoseMs.store(INT64_MIN, std::memory_order_relaxed);
         _lastAuxMs.store(INT64_MIN, std::memory_order_relaxed);
         _lastMulticlassMs.store(INT64_MIN, std::memory_order_relaxed);
 #if FLT_HAS_MPP_SEGMENTER
+        _mcLetterboxBuf = nullptr;
         _multiclassFailed = NO;
         _lastMulticlassInferTsMs = 0;
         _multiclassIdleSinceMs = INT64_MIN;
         _hasMulticlassSegmenter.store(false, std::memory_order_relaxed);
-        _mcLetterboxBuf = nullptr;
 #endif
         std::memset(_latestPoseXyv, 0, sizeof(_latestPoseXyv));
 
@@ -98,16 +99,6 @@
 #endif
 }
 
-- (void)setBackgrounded:(BOOL)backgrounded {
-    _inBackground.store(backgrounded == YES, std::memory_order_release);
-}
-
-- (void)waitUntilIdle {
-    if (_queue) {
-        dispatch_sync(_queue, ^{});
-    }
-}
-
 - (void)reset {
     _epoch.fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> guard(_lock);
@@ -118,8 +109,8 @@
     _latestMaskTsMs = -1;
     _latestPoseTsMs = -1;
     _poseDirty = false;
-    _poseMissed = false;
-    _poseMissTsMs = -1;
+    _latestPoseMissTsMs = -1;
+    _poseMissDirty = false;
     _lastSegMs.store(INT64_MIN, std::memory_order_relaxed);
     _lastPoseMs.store(INT64_MIN, std::memory_order_relaxed);
     _lastAuxMs.store(INT64_MIN, std::memory_order_relaxed);
@@ -142,6 +133,150 @@
          onMulticlassPlanes:nil];
 }
 
++ (BOOL)shouldReclaimIdleMulticlassWithWanted:(BOOL)wantMulticlass
+                                 hasSegmenter:(BOOL)hasSegmenter
+                                  idleSinceMs:(int64_t)idleSinceMs
+                                        nowMs:(int64_t)nowMs {
+    if (wantMulticlass || !hasSegmenter || idleSinceMs == INT64_MIN) return NO;
+    return (nowMs - idleSinceMs >= 5000) ? YES : NO;
+}
+
++ (BOOL)letterboxBgraPixelBuffer:(CVPixelBufferRef)src
+               into256x256Buffer:(CVPixelBufferRef)dst
+                         outPadX:(nullable int *)outPadX
+                         outPadY:(nullable int *)outPadY
+                       outValidW:(nullable int *)outValidW
+                       outValidH:(nullable int *)outValidH {
+    if (!src || !dst) return NO;
+    const OSType sFmt = CVPixelBufferGetPixelFormatType(src);
+    const OSType dFmt = CVPixelBufferGetPixelFormatType(dst);
+    if ((sFmt != kCVPixelFormatType_32BGRA && sFmt != kCVPixelFormatType_32RGBA) ||
+        dFmt != kCVPixelFormatType_32BGRA) {
+        return NO;
+    }
+    const size_t srcW = CVPixelBufferGetWidth(src);
+    const size_t srcH = CVPixelBufferGetHeight(src);
+    const size_t dstW = CVPixelBufferGetWidth(dst);
+    const size_t dstH = CVPixelBufferGetHeight(dst);
+    if (srcW == 0 || srcH == 0 || dstW != 256 || dstH != 256) return NO;
+
+    int validW = 256;
+    int validH = 256;
+    if (srcW >= srcH) {
+        validW = 256;
+        validH = std::max(1, static_cast<int>((static_cast<uint64_t>(srcH) * 256ULL + srcW / 2ULL) / srcW));
+    } else {
+        validH = 256;
+        validW = std::max(1, static_cast<int>((static_cast<uint64_t>(srcW) * 256ULL + srcH / 2ULL) / srcH));
+    }
+    const int padX = (256 - validW) / 2;
+    const int padY = (256 - validH) / 2;
+
+    if (CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return NO;
+    if (CVPixelBufferLockBaseAddress(dst, 0) != kCVReturnSuccess) {
+        CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+        return NO;
+    }
+    const uint8_t *sBase = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(src));
+    uint8_t *dBase = static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(dst));
+    const size_t sStride = CVPixelBufferGetBytesPerRow(src);
+    const size_t dStride = CVPixelBufferGetBytesPerRow(dst);
+    const bool sIsBgra = (sFmt == kCVPixelFormatType_32BGRA);
+
+    if (!sBase || !dBase || sStride < srcW * 4 || dStride < 256 * 4) {
+        CVPixelBufferUnlockBaseAddress(dst, 0);
+        CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+        return NO;
+    }
+
+    // Fill entire 256x256 with neutral grey (128, 128, 128, 255) for padding bars (matches Android MulticlassFaceBodyParser)
+    for (int y = 0; y < 256; ++y) {
+        uint8_t *dRow = dBase + static_cast<size_t>(y) * dStride;
+        for (int x = 0; x < 256; ++x) {
+            dRow[x * 4 + 0] = 128;
+            dRow[x * 4 + 1] = 128;
+            dRow[x * 4 + 2] = 128;
+            dRow[x * 4 + 3] = 255;
+        }
+    }
+    for (int y = 0; y < validH; ++y) {
+        const size_t sy = (static_cast<size_t>(y) * srcH) / static_cast<size_t>(validH);
+        const uint8_t *sRow = sBase + sy * sStride;
+        uint8_t *dRow = dBase + static_cast<size_t>(padY + y) * dStride + static_cast<size_t>(padX) * 4u;
+        for (int x = 0; x < validW; ++x) {
+            const size_t sx = (static_cast<size_t>(x) * srcW) / static_cast<size_t>(validW);
+            const uint8_t *sp = sRow + sx * 4u;
+            if (sIsBgra) {
+                dRow[x * 4 + 0] = sp[0];
+                dRow[x * 4 + 1] = sp[1];
+                dRow[x * 4 + 2] = sp[2];
+                dRow[x * 4 + 3] = 255;
+            } else {
+                dRow[x * 4 + 0] = sp[2];
+                dRow[x * 4 + 1] = sp[1];
+                dRow[x * 4 + 2] = sp[0];
+                dRow[x * 4 + 3] = 255;
+            }
+        }
+    }
+
+    CVPixelBufferUnlockBaseAddress(dst, 0);
+    CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+    if (outPadX) *outPadX = padX;
+    if (outPadY) *outPadY = padY;
+    if (outValidW) *outValidW = validW;
+    if (outValidH) *outValidH = validH;
+    return YES;
+}
+
+- (void)setBackgrounded:(BOOL)backgrounded {
+    _inBackground.store(backgrounded == YES, std::memory_order_release);
+}
+
+- (void)waitUntilIdle {
+    if (_queue) {
+        dispatch_sync(_queue, ^{});
+    }
+}
+
+- (void)reclaimIdleMulticlassOnQueueAtMs:(int64_t)nowMs {
+#if FLT_HAS_MPP_SEGMENTER
+    if (_multiclassSegmenter) {
+        if (_multiclassIdleSinceMs == INT64_MIN) {
+            _multiclassIdleSinceMs = nowMs;
+        } else if ([FLTVisionTracker shouldReclaimIdleMulticlassWithWanted:NO
+                                                              hasSegmenter:YES
+                                                               idleSinceMs:_multiclassIdleSinceMs
+                                                                     nowMs:nowMs]) {
+            _multiclassSegmenter = nil;
+            if (_mcLetterboxBuf) {
+                CFRelease(_mcLetterboxBuf);
+                _mcLetterboxBuf = nullptr;
+            }
+            _multiclassIdleSinceMs = INT64_MIN;
+            _hasMulticlassSegmenter.store(false, std::memory_order_relaxed);
+        }
+    }
+#else
+    (void)nowMs;
+#endif
+}
+
+- (void)reclaimIdleIfNeededAtMs:(int64_t)nowMs {
+#if FLT_HAS_MPP_SEGMENTER
+    if (!_hasMulticlassSegmenter.load(std::memory_order_relaxed)) return;
+    bool expectedIdle = false;
+    if (_inFlight.compare_exchange_strong(expectedIdle, true)) {
+        dispatch_async(_queue, ^{
+            [self reclaimIdleMulticlassOnQueueAtMs:nowMs];
+            self->_inFlight.store(false);
+        });
+    }
+#else
+    (void)nowMs;
+#endif
+}
+
 - (void)submitPixelBuffer:(CVPixelBufferRef)pixelBuffer
           sampleTimestamp:(int64_t)sampleTsMs
          wantSegmentation:(BOOL)wantSeg
@@ -149,49 +284,39 @@
               wantFaceAux:(BOOL)wantAux
            wantMulticlass:(BOOL)wantMulticlass
           onAuxRgbaSample:(nullable void (^)(const uint8_t *rgba, int width, int height))auxBlock
-       onMulticlassPlanes:(nullable void (^)(const float * const _Nonnull * _Nonnull planes, int width, int height, int64_t sampleTsMs))multiclassBlock {
-    if (!pixelBuffer || _inBackground.load(std::memory_order_acquire)) return;
-
+       onMulticlassPlanes:(nullable void (^)(const float * const _Nonnull * _Nonnull planes, int width, int height, int padX, int padY, int validW, int validH, int64_t sampleTsMs))multiclassBlock {
+    // v3.9.11 (#6): Never launch new Vision/ANE requests while backgrounded.
+    if (_inBackground.load(std::memory_order_acquire)) return;
+    // v3.9.11 (#18): Release stale Vision person mask (>800ms) once segmentation is turned off.
     if (!wantSeg) {
         std::lock_guard<std::mutex> guard(_lock);
-        if (_latestMask) {
+        if (_latestMask && (_latestMaskTsMs < 0 || std::llabs(sampleTsMs - _latestMaskTsMs) > 800)) {
             CFRelease(_latestMask);
             _latestMask = nullptr;
             _latestMaskTsMs = -1;
         }
+    }
+    if (!pixelBuffer || (!wantSeg && !wantPose && !wantAux && !wantMulticlass)) {
+        // v3.9.11 (#4): Only dispatch standalone idle-reclaim task when no Vision work is scheduled,
+        // so reclaimIdleIfNeededAtMs NEVER steals _inFlight from active seg/pose/aux tasks!
+        if (!wantMulticlass) [self reclaimIdleIfNeededAtMs:sampleTsMs];
+        return;
     }
 
     const int64_t prevSeg = _lastSegMs.load(std::memory_order_relaxed);
     const int64_t prevPose = _lastPoseMs.load(std::memory_order_relaxed);
     const int64_t prevAux = _lastAuxMs.load(std::memory_order_relaxed);
     const int64_t prevMc = _lastMulticlassMs.load(std::memory_order_relaxed);
-    const BOOL doSeg = wantSeg && (prevSeg == INT64_MIN || sampleTsMs - prevSeg >= 33);
+    const int curLoad = self.loadLevel;
+    const int64_t segIntervalMs = (curLoad >= 2) ? 100 : ((curLoad == 1) ? 66 : 33);
+    const BOOL doSeg = wantSeg && (prevSeg == INT64_MIN || sampleTsMs - prevSeg >= segIntervalMs);
     const BOOL doPose = wantPose && (prevPose == INT64_MIN || sampleTsMs - prevPose >= 66);
     const BOOL doAux = wantAux && auxBlock != nil &&
                        (prevAux == INT64_MIN || (doSeg && prevSeg == INT64_MIN) || sampleTsMs - prevAux >= 95);
     const BOOL doMc = wantMulticlass && multiclassBlock != nil &&
                       (prevMc == INT64_MIN || sampleTsMs - prevMc >= 95);
     if (!doSeg && !doPose && !doAux && !doMc) {
-#if FLT_HAS_MPP_SEGMENTER
-        // Idle 5s reclamation: runs even when all 4 tasks are disabled so RAM is reclaimed cleanly.
-        if (!wantMulticlass && _hasMulticlassSegmenter.load(std::memory_order_relaxed)) {
-            bool expectedIdle = false;
-            if (_inFlight.compare_exchange_strong(expectedIdle, true)) {
-                dispatch_async(_queue, ^{
-                    if (self->_multiclassSegmenter) {
-                        if (self->_multiclassIdleSinceMs == INT64_MIN) {
-                            self->_multiclassIdleSinceMs = sampleTsMs;
-                        } else if (sampleTsMs - self->_multiclassIdleSinceMs >= 5000) {
-                            self->_multiclassSegmenter = nil;
-                            self->_multiclassIdleSinceMs = INT64_MIN;
-                            self->_hasMulticlassSegmenter.store(false, std::memory_order_relaxed);
-                        }
-                    }
-                    self->_inFlight.store(false);
-                });
-            }
-        }
-#endif
+        if (!wantMulticlass) [self reclaimIdleIfNeededAtMs:sampleTsMs];
         return;
     }
 
@@ -207,24 +332,37 @@
     CVPixelBufferRetain(pixelBuffer);
     const int reqQuality = self.qualityLevel;
     void (^copiedAux)(const uint8_t *, int, int) = [auxBlock copy];
-    void (^copiedMc)(const float * const *, int, int, int64_t) = [multiclassBlock copy];
+    void (^copiedMc)(const float * const *, int, int, int, int, int, int, int64_t) = [multiclassBlock copy];
 
     dispatch_async(_queue, ^{
         @autoreleasepool {
-            [self runOnQueueWithBuffer:pixelBuffer
-                       sampleTimestamp:sampleTsMs
-                                 epoch:reqEpoch
-                                 doSeg:doSeg
-                                doPose:doPose
-                                 doAux:doAux
-                          doMulticlass:doMc
-                          qualityLevel:reqQuality
-                       onAuxRgbaSample:copiedAux
-                    onMulticlassPlanes:copiedMc];
+            if (!self->_inBackground.load(std::memory_order_acquire) &&
+                self->_epoch.load(std::memory_order_acquire) == reqEpoch) {
+                [self runOnQueueWithBuffer:pixelBuffer
+                           sampleTimestamp:sampleTsMs
+                                     epoch:reqEpoch
+                                     doSeg:doSeg
+                                    doPose:doPose
+                                     doAux:doAux
+                              doMulticlass:doMc
+                            wantMulticlass:wantMulticlass
+                              qualityLevel:reqQuality
+                           onAuxRgbaSample:copiedAux
+                        onMulticlassPlanes:copiedMc];
+            }
         }
         CVPixelBufferRelease(pixelBuffer);
         self->_inFlight.store(false);
     });
+}
+
++ (NSInteger)visionSegmentationQualityForTierQuality:(int)qualityLevel {
+    if (@available(iOS 15.0, macOS 12.0, *)) {
+        return (qualityLevel <= 0)
+            ? (NSInteger)VNGeneratePersonSegmentationRequestQualityLevelFast
+            : (NSInteger)VNGeneratePersonSegmentationRequestQualityLevelBalanced;
+    }
+    return (qualityLevel <= 0) ? 2 : 1;
 }
 
 - (void)runOnQueueWithBuffer:(CVPixelBufferRef)pb
@@ -234,16 +372,17 @@
                       doPose:(BOOL)doPose
                        doAux:(BOOL)doAux
                 doMulticlass:(BOOL)doMulticlass
+              wantMulticlass:(BOOL)wantMulticlass
                 qualityLevel:(int)qualityLevel
              onAuxRgbaSample:(nullable void (^)(const uint8_t *rgba, int width, int height))auxBlock
-          onMulticlassPlanes:(nullable void (^)(const float * const _Nonnull * _Nonnull planes, int width, int height, int64_t sampleTsMs))multiclassBlock {
-    if (_inBackground.load(std::memory_order_acquire) || _epoch.load(std::memory_order_acquire) != reqEpoch) {
-        return;
-    }
+          onMulticlassPlanes:(nullable void (^)(const float * const _Nonnull * _Nonnull planes, int width, int height, int padX, int padY, int validW, int validH, int64_t sampleTsMs))multiclassBlock {
     if (@available(iOS 15.0, macOS 12.0, *)) {
-        if (doSeg || doPose) {
-            if (!_seqHandler) {
+        if ((doSeg || doPose) && !_inBackground.load(std::memory_order_acquire)) {
+            if (!_seqHandler || _seqHandlerEpoch != reqEpoch) {
+                // v3.9.13 (#65): Recreate VNSequenceRequestHandler after reset/camera switch so stale
+                // cross-camera sequence history does not bleed into the new stream.
                 _seqHandler = [[VNSequenceRequestHandler alloc] init];
+                _seqHandlerEpoch = reqEpoch;
             }
             NSMutableArray<VNRequest *> *requests = [NSMutableArray arrayWithCapacity:2];
             if (doSeg) {
@@ -251,8 +390,9 @@
                     _segReq = [[VNGeneratePersonSegmentationRequest alloc] init];
                     _segReq.outputPixelFormat = kCVPixelFormatType_OneComponent8;
                 }
-                (void)qualityLevel;
-                _segReq.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelBalanced;
+                // Honor resolved qualityLevel (0 = Fast for Lite tier / L1+ overload, 1 = Balanced for Standard/Ultra L0).
+                _segReq.qualityLevel = (VNGeneratePersonSegmentationRequestQualityLevel)
+                    [FLTVisionTracker visionSegmentationQualityForTierQuality:qualityLevel];
                 [requests addObject:_segReq];
             }
             if (doPose) {
@@ -283,21 +423,36 @@
                 }
                 if (doPose) {
                     VNHumanBodyPoseObservation *poseObs = _poseReq.results.firstObject;
-                    float mapped[33 * 3];
-                    const BOOL gotPose = (poseObs != nil) && [self mapBodyObservation:poseObs toMediaPipe33:mapped];
-                    std::lock_guard<std::mutex> guard(_lock);
-                    if (_epoch.load(std::memory_order_acquire) == reqEpoch) {
-                        if (gotPose) {
-                            std::memcpy(_latestPoseXyv, mapped, sizeof(mapped));
-                            _latestPoseTsMs = sampleTsMs;
-                            _poseDirty = true;
-                            _poseMissed = false;
-                        } else {
-                            _poseDirty = false;
-                            _poseMissed = true;
-                            _poseMissTsMs = sampleTsMs;
+                    bool poseValid = false;
+                    if (poseObs) {
+                        float mapped[33 * 3];
+                        if ([self mapBodyObservation:poseObs toMediaPipe33:mapped]) {
+                            std::lock_guard<std::mutex> guard(_lock);
+                            if (_epoch.load(std::memory_order_acquire) == reqEpoch) {
+                                std::memcpy(_latestPoseXyv, mapped, sizeof(mapped));
+                                _latestPoseTsMs = sampleTsMs;
+                                _poseDirty = true;
+                                _poseMissDirty = false;
+                            }
+                            poseValid = true;
                         }
                     }
+                    if (!poseValid) {
+                        std::lock_guard<std::mutex> guard(_lock);
+                        if (_epoch.load(std::memory_order_acquire) == reqEpoch) {
+                            _latestPoseMissTsMs = sampleTsMs;
+                            _poseMissDirty = true;
+                            _poseDirty = false;
+                        }
+                    }
+                }
+            } else if (doPose && !_inBackground.load(std::memory_order_acquire) &&
+                       _epoch.load(std::memory_order_acquire) == reqEpoch) {
+                std::lock_guard<std::mutex> guard(_lock);
+                if (_epoch.load(std::memory_order_acquire) == reqEpoch) {
+                    _latestPoseMissTsMs = sampleTsMs;
+                    _poseMissDirty = true;
+                    _poseDirty = false;
                 }
             }
         }
@@ -317,14 +472,18 @@
     }
 
 #if FLT_HAS_MPP_SEGMENTER
-    if (doMulticlass && multiclassBlock && !_multiclassFailed &&
-        !_inBackground.load(std::memory_order_acquire) &&
-        _epoch.load(std::memory_order_acquire) == reqEpoch) {
+    if (!wantMulticlass) {
+        [self reclaimIdleMulticlassOnQueueAtMs:sampleTsMs];
+    } else if (doMulticlass && multiclassBlock && !_multiclassFailed &&
+               !_inBackground.load(std::memory_order_acquire) &&
+               _epoch.load(std::memory_order_acquire) == reqEpoch) {
         _multiclassIdleSinceMs = INT64_MIN;
         if (!_multiclassSegmenter) {
             NSBundle *owner = [NSBundle bundleForClass:self.class];
-            NSString *modelPath = [owner pathForResource:@"selfie_multiclass_256x256" ofType:@"tflite"] ?:
-                [NSBundle.mainBundle pathForResource:@"selfie_multiclass_256x256" ofType:@"tflite"];
+            NSString *bundlePath = [owner pathForResource:@"LiveBeautyModels" ofType:@"bundle"] ?:
+                [NSBundle.mainBundle pathForResource:@"LiveBeautyModels" ofType:@"bundle"];
+            NSString *modelPath = [[NSBundle bundleWithPath:bundlePath]
+                pathForResource:@"selfie_multiclass_256x256" ofType:@"tflite"];
             if (modelPath) {
                 MPPImageSegmenterOptions *opts = [MPPImageSegmenterOptions new];
                 opts.baseOptions.modelAssetPath = modelPath;
@@ -335,7 +494,10 @@
                 _multiclassSegmenter = [[MPPImageSegmenter alloc] initWithOptions:opts error:&initErr];
                 if (!_multiclassSegmenter || initErr) {
                     _multiclassSegmenter = nil;
-                    _multiclassFailed = YES;
+                    // v3.9.13 (#65): Do not permanently lock out multiclass if init failed while backgrounded.
+                    if (!_inBackground.load(std::memory_order_acquire)) {
+                        _multiclassFailed = YES;
+                    }
                 } else {
                     _hasMulticlassSegmenter.store(true, std::memory_order_relaxed);
                 }
@@ -343,16 +505,28 @@
                 _multiclassFailed = YES;
             }
         }
-        const OSType fmt = CVPixelBufferGetPixelFormatType(pb);
         if (_multiclassSegmenter &&
-            (fmt == kCVPixelFormatType_32BGRA || fmt == kCVPixelFormatType_32RGBA) &&
-            !_inBackground.load(std::memory_order_acquire)) {
+            !_inBackground.load(std::memory_order_acquire) &&
+            (CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA ||
+             CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32RGBA)) {
+            // v3.9.10 (#24): Letterbox into reusable 256x256 BGRA buffer with neutral grey (128) bars
+            // so MediaPipe selfie_multiclass receives upright aspect-preserving input (~1.5MB vs 22.1MB).
+            if (!_mcLetterboxBuf) {
+                CVPixelBufferCreate(
+                    kCFAllocatorDefault, 256, 256, kCVPixelFormatType_32BGRA, nullptr, &_mcLetterboxBuf);
+            }
             int padX = 0, padY = 0, validW = 256, validH = 256;
-            CVPixelBufferRef mcInput = [self letterboxBufferForMulticlass:pb padX:&padX padY:&padY validW:&validW validH:&validH];
-            if (mcInput && !_inBackground.load(std::memory_order_acquire)) {
+            if (_mcLetterboxBuf &&
+                [FLTVisionTracker letterboxBgraPixelBuffer:pb
+                                         into256x256Buffer:_mcLetterboxBuf
+                                                   outPadX:&padX
+                                                   outPadY:&padY
+                                                 outValidW:&validW
+                                                 outValidH:&validH] &&
+                !_inBackground.load(std::memory_order_acquire)) {
                 NSError *imgErr = nil;
-                MPPImage *mppImg = [[MPPImage alloc] initWithPixelBuffer:mcInput error:&imgErr];
-                if (mppImg && !imgErr) {
+                MPPImage *mppImg = [[MPPImage alloc] initWithPixelBuffer:_mcLetterboxBuf error:&imgErr];
+                if (mppImg && !imgErr && !_inBackground.load(std::memory_order_acquire)) {
                     int64_t inferTs = (sampleTsMs > _lastMulticlassInferTsMs)
                         ? sampleTsMs
                         : (_lastMulticlassInferTsMs + 1);
@@ -363,37 +537,21 @@
                                                               NSError * _Nullable segErr) {
                         if (segErr || !result || result.confidenceMasks.count < 6) return;
                         if (self->_epoch.load(std::memory_order_acquire) != reqEpoch) return;
+                        const float *planes[6];
                         const int mw = static_cast<int>(result.confidenceMasks[0].width);
                         const int mh = static_cast<int>(result.confidenceMasks[0].height);
-                        if (mw <= 0 || mh <= 0 || validW <= 0 || validH <= 0) return;
-                        const float *rawPlanes[6];
+                        if (mw <= 0 || mh <= 0) return;
                         for (int c = 0; c < 6; ++c) {
                             MPPMask *m = result.confidenceMasks[static_cast<NSUInteger>(c)];
                             const float *ptr = m.float32Data;
                             if (!ptr || static_cast<int>(m.width) != mw || static_cast<int>(m.height) != mh) return;
-                            rawPlanes[c] = ptr;
+                            planes[c] = ptr;
                         }
-                        if (padX == 0 && padY == 0 && validW == mw && validH == mh) {
-                            multiclassBlock(rawPlanes, mw, mh, sampleTsMs);
-                            return;
-                        }
-                        const int cx = std::clamp(padX * mw / 256, 0, mw - 1);
-                        const int cy = std::clamp(padY * mh / 256, 0, mh - 1);
-                        const int cw = std::clamp(validW * mw / 256, 1, mw - cx);
-                        const int ch = std::clamp(validH * mh / 256, 1, mh - cy);
-                        std::vector<float> cropped(static_cast<size_t>(6 * cw * ch));
-                        const float *croppedPlanes[6];
-                        for (int c = 0; c < 6; ++c) {
-                            float *dst = cropped.data() + static_cast<size_t>(c) * static_cast<size_t>(cw * ch);
-                            croppedPlanes[c] = dst;
-                            for (int y = 0; y < ch; ++y) {
-                                std::memcpy(
-                                    dst + static_cast<size_t>(y) * static_cast<size_t>(cw),
-                                    rawPlanes[c] + static_cast<size_t>(cy + y) * static_cast<size_t>(mw) + static_cast<size_t>(cx),
-                                    static_cast<size_t>(cw) * sizeof(float));
-                            }
-                        }
-                        multiclassBlock(croppedPlanes, cw, ch, sampleTsMs);
+                        const int sPadX = (mw == 256) ? padX : (padX * mw) / 256;
+                        const int sPadY = (mh == 256) ? padY : (padY * mh) / 256;
+                        const int sValidW = std::max(1, (mw == 256) ? validW : (validW * mw) / 256);
+                        const int sValidH = std::max(1, (mh == 256) ? validH : (validH * mh) / 256);
+                        multiclassBlock(planes, mw, mh, sPadX, sPadY, sValidW, sValidH, sampleTsMs);
                     }];
                 }
             }
@@ -401,74 +559,10 @@
     }
 #else
     (void)doMulticlass;
+    (void)wantMulticlass;
     (void)multiclassBlock;
 #endif
 }
-
-#if FLT_HAS_MPP_SEGMENTER
-- (nullable CVPixelBufferRef)letterboxBufferForMulticlass:(CVPixelBufferRef)pb
-                                                     padX:(int *)outPadX
-                                                     padY:(int *)outPadY
-                                                   validW:(int *)outValidW
-                                                   validH:(int *)outValidH {
-    constexpr int kSide = 256;
-    const size_t srcW = CVPixelBufferGetWidth(pb);
-    const size_t srcH = CVPixelBufferGetHeight(pb);
-    if (srcW == 0 || srcH == 0) return nullptr;
-    if (!_mcLetterboxBuf) {
-        NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
-        if (CVPixelBufferCreate(kCFAllocatorDefault, kSide, kSide, kCVPixelFormatType_32BGRA,
-                                (__bridge CFDictionaryRef)attrs, &_mcLetterboxBuf) != kCVReturnSuccess) {
-            return nullptr;
-        }
-    }
-    const double scale = std::min(static_cast<double>(kSide) / static_cast<double>(srcW),
-                                  static_cast<double>(kSide) / static_cast<double>(srcH));
-    const int validW = std::clamp(static_cast<int>(std::lround(srcW * scale)), 1, kSide);
-    const int validH = std::clamp(static_cast<int>(std::lround(srcH * scale)), 1, kSide);
-    const int padX = (kSide - validW) / 2;
-    const int padY = (kSide - validH) / 2;
-    if (outPadX) *outPadX = padX;
-    if (outPadY) *outPadY = padY;
-    if (outValidW) *outValidW = validW;
-    if (outValidH) *outValidH = validH;
-
-    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return nullptr;
-    if (CVPixelBufferLockBaseAddress(_mcLetterboxBuf, 0) != kCVReturnSuccess) {
-        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-        return nullptr;
-    }
-    const uint8_t *srcBase = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(pb));
-    const size_t srcStride = CVPixelBufferGetBytesPerRow(pb);
-    const bool srcIsRgba = (CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32RGBA);
-    uint8_t *dstBase = static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(_mcLetterboxBuf));
-    const size_t dstStride = CVPixelBufferGetBytesPerRow(_mcLetterboxBuf);
-
-    if (srcBase && dstBase) {
-        for (int y = 0; y < kSide; ++y) {
-            std::memset(dstBase + static_cast<size_t>(y) * dstStride, 0, static_cast<size_t>(kSide) * 4);
-        }
-        for (int y = 0; y < validH; ++y) {
-            const size_t sy = (static_cast<size_t>(y) * srcH) / static_cast<size_t>(validH);
-            const uint8_t *sRow = srcBase + sy * srcStride;
-            uint8_t *dRow = dstBase + static_cast<size_t>(padY + y) * dstStride + static_cast<size_t>(padX) * 4;
-            for (int x = 0; x < validW; ++x) {
-                const size_t sx = (static_cast<size_t>(x) * srcW) / static_cast<size_t>(validW);
-                const uint8_t *sp = sRow + sx * 4;
-                uint8_t *dp = dRow + static_cast<size_t>(x) * 4;
-                if (srcIsRgba) {
-                    dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = sp[3];
-                } else {
-                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = sp[3];
-                }
-            }
-        }
-    }
-    CVPixelBufferUnlockBaseAddress(_mcLetterboxBuf, 0);
-    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-    return _mcLetterboxBuf;
-}
-#endif
 
 - (BOOL)mapBodyObservation:(VNHumanBodyPoseObservation *)obs
              toMediaPipe33:(float *)outXyv99 API_AVAILABLE(ios(14.0), macos(11.0)) {
@@ -560,32 +654,32 @@
     return CVPixelBufferRetain(_latestMask);
 }
 
-- (nullable CVPixelBufferRef)copyFreshPersonMaskBufferAtMs:(int64_t)nowMs
-                                                  maxAgeMs:(int64_t)maxAgeMs
-                                             outSampleTsMs:(nullable int64_t *)outSampleTsMs {
-    std::lock_guard<std::mutex> guard(_lock);
-    if (!_latestMask || _latestMaskTsMs < 0) return nullptr;
-    if (nowMs - _latestMaskTsMs > maxAgeMs) return nullptr;
-    if (outSampleTsMs) *outSampleTsMs = _latestMaskTsMs;
-    return CVPixelBufferRetain(_latestMask);
-}
-
 - (BOOL)pollLatestBodyPose:(float *)outXyv99 sampleTimestamp:(int64_t *)outSampleTsMs {
-    if (!outXyv99) return NO;
-    std::lock_guard<std::mutex> guard(_lock);
-    if (!_poseDirty) return NO;
-    _poseDirty = false;
-    std::memcpy(outXyv99, _latestPoseXyv, sizeof(_latestPoseXyv));
-    if (outSampleTsMs) *outSampleTsMs = _latestPoseTsMs;
-    return YES;
+    return [self pollBodyPoseResult:outXyv99 sampleTimestamp:outSampleTsMs] == 1;
 }
 
-- (BOOL)pollBodyMissSampleTimestamp:(nullable int64_t *)outSampleTsMs {
+- (int)pollBodyPoseResult:(float *)outXyv99 sampleTimestamp:(int64_t *)outSampleTsMs {
     std::lock_guard<std::mutex> guard(_lock);
-    if (!_poseMissed) return NO;
-    _poseMissed = false;
-    if (outSampleTsMs) *outSampleTsMs = _poseMissTsMs;
-    return YES;
+    if (_poseDirty) {
+        _poseDirty = false;
+        _poseMissDirty = false;
+        if (outXyv99) std::memcpy(outXyv99, _latestPoseXyv, sizeof(_latestPoseXyv));
+        if (outSampleTsMs) *outSampleTsMs = _latestPoseTsMs;
+        return 1;
+    }
+    if (_poseMissDirty) {
+        _poseMissDirty = false;
+        if (outSampleTsMs) *outSampleTsMs = _latestPoseMissTsMs;
+        return -1;
+    }
+    return 0;
+}
+
+- (void)recordBodyPoseMissForTestingAtMs:(int64_t)sampleTsMs {
+    std::lock_guard<std::mutex> guard(_lock);
+    _latestPoseMissTsMs = sampleTsMs;
+    _poseMissDirty = true;
+    _poseDirty = false;
 }
 
 @end

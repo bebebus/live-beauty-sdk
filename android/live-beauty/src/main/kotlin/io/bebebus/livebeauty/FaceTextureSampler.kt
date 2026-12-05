@@ -32,13 +32,16 @@ internal class FaceTextureSampler(private val maxSide: Int = 256) {
     private var position = -1
     private var coordinate = -1
     private var sampler = -1
+    private var stepLoc = -1
     private val textures = IntArray(2)
     private val frames = IntArray(2)
     private val pboIds = IntArray(2)
     private var pboChecked = false
     private var pboAvailable = false
+    private var pboVerified = false
     /** 当前上下文是 ES 3.0+（与 PBO 是否可用无关：PBO 被停用后仍要保护 GL_PACK_ROW_LENGTH 等 ES3 状态）。 */
     private var es3Context = false
+    private val invalidateAttachments = intArrayOf(GLES30.GL_COLOR_ATTACHMENT0)
     private val packSaved = IntArray(5)
     private val packTmp = IntArray(1) // 每帧回读都要查询，复用避免分配。
     private var pboPrimedSlot = -1
@@ -114,11 +117,19 @@ internal class FaceTextureSampler(private val maxSide: Int = 256) {
             if (w != sw || h != sh) { allocate(sw, sh); created = true }
             if (wantRoi && !roiAllocated) { allocateRoi(); created = true }
             val slot = next; next = next xor 1
-            drawQuad(frames[slot], w, h, source, vertices)
+            // v3.9.5 (tracking-7): Scale-adaptive exact 1/4-destination-texel 4-tap box filter for any input resolution.
+            val stepX = if (width > w * 1.5f) 0.25f / w.toFloat() else 0f
+            val stepY = if (height > h * 1.5f) 0.25f / h.toFloat() else 0f
+            drawQuad(frames[slot], w, h, source, vertices, stepX, stepY)
 
             if (wantRoi) {
                 fillRoiVertices(faceCrop)
-                drawQuad(roiFrames[slot], FaceRoiSelector.ROI_SIDE_PX, FaceRoiSelector.ROI_SIDE_PX, source, roiVertices)
+                val roiW = width * faceCrop.width
+                val roiH = height * faceCrop.height
+                val roiSide = FaceRoiSelector.ROI_SIDE_PX
+                val rStepX = if (roiW > roiSide * 1.5f) (0.25f * faceCrop.width) / roiSide.toFloat() else 0f
+                val rStepY = if (roiH > roiSide * 1.5f) (0.25f * faceCrop.height) / roiSide.toFloat() else 0f
+                drawQuad(roiFrames[slot], roiSide, roiSide, source, roiVertices, rStepX, rStepY)
             }
 
             // 新建路径的错误检查须在发起 PBO 回读之前：enqueuePboRead 会读走错误标志用于判断 PBO 是否可用。
@@ -204,8 +215,19 @@ internal class FaceTextureSampler(private val maxSide: Int = 256) {
         pendingRoiCrop = FaceRoiSelector.CropRect.FULL
     }
 
-    private fun drawQuad(fbo: Int, vpW: Int, vpH: Int, sourceTex: Int, quad: java.nio.FloatBuffer) {
+    private fun drawQuad(
+        fbo: Int,
+        vpW: Int,
+        vpH: Int,
+        sourceTex: Int,
+        quad: java.nio.FloatBuffer,
+        stepX: Float,
+        stepY: Float,
+    ) {
         glBindFramebuffer(GL_FRAMEBUFFER, fbo)
+        if (es3Context) {
+            try { GLES30.glInvalidateFramebuffer(GLES30.GL_FRAMEBUFFER, 1, invalidateAttachments, 0) } catch (_: Throwable) {}
+        }
         glViewport(0, 0, vpW, vpH)
         glUseProgram(program)
         quad.position(0)
@@ -217,6 +239,7 @@ internal class FaceTextureSampler(private val maxSide: Int = 256) {
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D, sourceTex)
         glUniform1i(sampler, 0)
+        if (stepLoc >= 0) glUniform2f(stepLoc, stepX, stepY)
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
         glDisableVertexAttribArray(position)
         glDisableVertexAttribArray(coordinate)
@@ -308,7 +331,13 @@ internal class FaceTextureSampler(private val maxSide: Int = 256) {
             GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pbo)
             GLES30.glReadPixels(0, 0, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, 0)
             GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
-            glGetError() == GL_NO_ERROR
+            if (!pboVerified) {
+                val ok = glGetError() == GL_NO_ERROR
+                if (ok) pboVerified = true
+                ok
+            } else {
+                true
+            }
         } catch (_: Throwable) {
             try { GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0) } catch (_: Throwable) {}
             false
@@ -373,6 +402,7 @@ internal class FaceTextureSampler(private val maxSide: Int = 256) {
 
     private fun disablePbo() {
         pboAvailable = false
+        pboVerified = false
         pboPrimedSlot = -1
         deletePbos()
     }
@@ -429,10 +459,11 @@ internal class FaceTextureSampler(private val maxSide: Int = 256) {
     /** @return 是否刚建了程序。 */
     private fun ensureProgram(): Boolean {
         if (program != 0) return false
-        program = GlUtil.createProgram(VideoEffectsShaders.VERTEX, VideoEffectsShaders.ORIGINAL).also { check(it > 0) }
+        program = GlUtil.createProgram(VideoEffectsShaders.VERTEX, DOWNSAMPLE_4TAP_FRAGMENT).also { check(it > 0) }
         position = glGetAttribLocation(program, "aPosition")
         coordinate = glGetAttribLocation(program, "aTextureCoord")
         sampler = glGetUniformLocation(program, "uSampler")
+        stepLoc = glGetUniformLocation(program, "uStep")
         return true
     }
 
@@ -540,8 +571,8 @@ internal class FaceTextureSampler(private val maxSide: Int = 256) {
 
     /** 上下文已销毁（GL 线程在新上下文里调用）：只忘记 id，GL 对象随旧上下文销毁。 */
     fun release() {
-        forget(); program = 0; deferred = false; lastStallNs = -1L
-        pboChecked = false; pboAvailable = false; es3Context = false
+        forget(); program = 0; stepLoc = -1; deferred = false; lastStallNs = -1L
+        pboChecked = false; pboAvailable = false; pboVerified = false; es3Context = false
         for (pair in consumers) pair.fill(null)
         turns.fill(0)
     }
@@ -560,8 +591,30 @@ internal class FaceTextureSampler(private val maxSide: Int = 256) {
         const val SEGMENT = 2
         /** 头发分割（HairSegmenter，约 10 Hz）：独立一对缓冲，与人像分割各用各的 worker。 */
         const val HAIR = 3
-        private const val CONSUMERS = 4
+        /** v3.6: 6 分类人脸/发丝/眼镜/服饰多分类语义分割（约 11 Hz）。 */
+        const val MULTICLASS = 4
+        /** v3.6: MediaPipe 21 点双掌手势与护腰检测（约 15 Hz）。 */
+        const val HAND = 5
+        private const val CONSUMERS = 6
         private const val STAT_MAIN = 1
         private const val STAT_ADD_ROI = 2
+        // 4-tap anti-aliased box downsample (gpuperf-10): avoids Moire aliasing on 1080p -> 384px downsampling;
+        // collapses cleanly to a single tap when uStep == (0, 0).
+        private const val DOWNSAMPLE_4TAP_FRAGMENT = """${VideoEffectsShaders.PRECISION}
+uniform sampler2D uSampler;
+uniform vec2 uStep;
+varying vec2 vTextureCoord;
+void main() {
+    if (uStep.x <= 0.0 && uStep.y <= 0.0) {
+        gl_FragColor = texture2D(uSampler, vTextureCoord);
+        return;
+    }
+    vec4 s = texture2D(uSampler, vTextureCoord + vec2(-uStep.x, -uStep.y))
+           + texture2D(uSampler, vTextureCoord + vec2( uStep.x, -uStep.y))
+           + texture2D(uSampler, vTextureCoord + vec2(-uStep.x,  uStep.y))
+           + texture2D(uSampler, vTextureCoord + vec2( uStep.x,  uStep.y));
+    gl_FragColor = s * 0.25;
+}
+"""
     }
 }

@@ -119,6 +119,60 @@ void main() {
         throwsArgumentError,
       );
     });
+
+    test('supports full v3.6-v3.10 pro, atmosphere, virtualBg, chromaKey, AR and co-stream fields', () {
+      const LiveBeautyConfig full = LiveBeautyConfig(
+        relight: 0.45,
+        relightStyle: 'studio_softbox',
+        oilControl: 0.35,
+        neckTone: 0.40,
+        ambientMakeupBlend: 0.65,
+        matteTemporal: 0.72,
+        blemishRemove: 0.50,
+        performanceTier: 'ultra',
+        virtualBgPreset: 'aurora_motion',
+        virtualBgImagePath: '/var/mobile/Containers/Data/Application/bg.png',
+        virtualBgVideoPath: '/var/mobile/Containers/Data/Application/bg.mp4',
+        virtualBgStrength: 0.92,
+        chromaKeyEnabled: true,
+        chromaKeyColor: 'blue',
+        chromaKeySimilarity: 0.42,
+        chromaKeySmoothness: 0.15,
+        chromaKeyDespill: 0.80,
+        gestureEffects: true,
+        arAccessory: 'star_crown',
+        arExpressionTrigger: true,
+        maxFaces: 2,
+        hairDye: 0.60,
+        hairDyeColor: 'rose_gold',
+        hairShine: 0.45,
+        bloom: 0.30,
+        filmGrain: 0.18,
+        colorTemp: -0.25,
+        colorTint: 0.15,
+        autoWhiteBalance: 0.70,
+      );
+      expect(() => full.validate(), returnsNormally);
+      final Map<String, Object> wire = full.toMap();
+      expect(wire.length, equals(87));
+      final LiveBeautyConfig roundTripped = LiveBeautyConfig.fromMap(wire);
+      expect(roundTripped, equals(full));
+      expect(roundTripped.hashCode, equals(full.hashCode));
+
+      expect(LiveBeautyVirtualBackgroundMode.chromaKey.wireName, equals('chroma_key'));
+      expect(() => full.copyWith(relightStyle: 'invalid').validate(), throwsArgumentError);
+      expect(() => full.copyWith(performanceTier: 'extreme').validate(), throwsArgumentError);
+      expect(() => full.copyWith(virtualBgPreset: 'unknown').validate(), throwsArgumentError);
+      expect(() => full.copyWith(virtualBgImagePath: 'relative/path.png').validate(), throwsArgumentError);
+      expect(() => full.copyWith(virtualBgVideoPath: '/tmp/../etc/passwd').validate(), throwsArgumentError);
+      expect(() => full.copyWith(chromaKeyColor: 'red').validate(), throwsArgumentError);
+      expect(() => full.copyWith(chromaKeySimilarity: 0.01).validate(), throwsRangeError);
+      expect(() => full.copyWith(chromaKeySmoothness: 0.90).validate(), throwsRangeError);
+      expect(() => full.copyWith(arAccessory: 'wings').validate(), throwsArgumentError);
+      expect(() => full.copyWith(maxFaces: 3).validate(), throwsRangeError);
+      expect(() => full.copyWith(colorTemp: -1.5).validate(), throwsRangeError);
+      expect(() => full.copyWith(bloom: double.nan).validate(), throwsRangeError);
+    });
   });
 
   group('LiveBeautyController & Licenses', () {

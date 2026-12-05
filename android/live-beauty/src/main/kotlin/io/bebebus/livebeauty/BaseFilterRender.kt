@@ -23,7 +23,7 @@ abstract class BaseFilterRender {
 
     private var targetWidth: Int = 0
     private var targetHeight: Int = 0
-    private var targetContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var targetContext: EGLContext? = EGL14.EGL_NO_CONTEXT
 
     /** 当前输出 RGBA8 `GL_TEXTURE_2D` 句柄；尚未分配时为 0。 */
     val outputTextureId: Int
@@ -79,7 +79,7 @@ abstract class BaseFilterRender {
     /** 在创建输出 FBO 的存活 EGLContext 中释放显存。 */
     fun releaseRenderTarget() {
         val current = EGL14.eglGetCurrentContext()
-        if (current != EGL14.EGL_NO_CONTEXT && current == targetContext) {
+        if (current != null && current != EGL14.EGL_NO_CONTEXT && current == targetContext) {
             deleteRenderTargetInCurrentContext()
         } else {
             renderHandler.fboId[0] = 0

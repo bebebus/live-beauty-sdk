@@ -48,7 +48,7 @@ class BodyPoseTracker(context: Context, private val onFailure: () -> Unit) {
                 }
             } finally { image.close() }
             state.complete(ticket, geometry, SystemClock.uptimeMillis())
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             // 本次预览内不重试，由调用方停用美体。
             state.complete(ticket, null, SystemClock.uptimeMillis())
             state.enable(false)

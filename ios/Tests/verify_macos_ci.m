@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import "../Classes/FLTFaceAnchorSelector.h"
 #import "../Classes/FLTFaceGeometry.h"
 #import "../Classes/FLTFaceGeometrySmoother.h"
 #import "../Classes/FLTVideoEffects.h"
@@ -29,6 +30,63 @@ int main(int argc, const char * argv[]) {
         }
         if (![FLTVideoEffects validConfiguration:valid]) {
             fprintf(stderr, "FAIL: validConfiguration rejected valid dictionary\n");
+            return 1;
+        }
+        NSDictionary *fullV310 = @{
+            @"enabled": @YES,
+            @"smoothing": @0.5,
+            @"brightness": @0.15,
+            @"filter": @"none",
+            @"relight": @0.4,
+            @"relightStyle": @"studio_softbox",
+            @"oilControl": @0.3,
+            @"neckTone": @0.4,
+            @"ambientMakeupBlend": @0.6,
+            @"matteTemporal": @0.7,
+            @"blemishRemove": @0.35,
+            @"performanceTier": @"ultra",
+            @"virtualBgPreset": @"aurora_motion",
+            @"virtualBgStrength": @0.9,
+            @"chromaKeyEnabled": @YES,
+            @"chromaKeyColor": @"green",
+            @"chromaKeySimilarity": @0.38,
+            @"chromaKeySmoothness": @0.12,
+            @"chromaKeyDespill": @0.75,
+            @"gestureEffects": @YES,
+            @"arAccessory": @"star_crown",
+            @"arExpressionTrigger": @YES,
+            @"maxFaces": @2,
+            @"hairDye": @0.5,
+            @"hairDyeColor": @"rose_gold",
+            @"hairShine": @0.4,
+            @"bloom": @0.3,
+            @"filmGrain": @0.15,
+            @"colorTemp": @(-0.2),
+            @"colorTint": @0.1,
+            @"autoWhiteBalance": @0.6
+        };
+        if (![FLTVideoEffects validConfiguration:fullV310]) {
+            fprintf(stderr, "FAIL: validConfiguration rejected valid v3.10 dictionary\n");
+            return 1;
+        }
+        if ([FLTVideoEffects isSafeRemoteLutURLString:@"http://127.0.0.1/lut.png"] ||
+            [FLTVideoEffects isSafeRemoteLutURLString:@"https://127.0.0.1/lut.png"] ||
+            ![FLTVideoEffects isSafeRemoteLutURLString:@"https://cdn.bebebus.io/luts/film.png"]) {
+            fprintf(stderr, "FAIL: isSafeRemoteLutURLString SSRF check failed\n");
+            return 1;
+        }
+        FLTFaceAnchorSelector *selector = [[FLTFaceAnchorSelector alloc] init];
+        float cxs[2] = {0.50f, 0.52f};
+        float cys[2] = {0.46f, 0.47f};
+        float fws[2] = {0.32f, 0.32f};
+        FLTFaceAnchorSelection dupSel = [selector selectFromCentersX:cxs centersY:cys widths:fws count:2 aspectInv:1.777f sampleTsMs:100];
+        if (!dupSel.isDuplicateOverlap || dupSel.primaryIndex != 1 || dupSel.secondaryIndex != -1) {
+            fprintf(stderr, "FAIL: FLTFaceAnchorSelector failed duplicate-overlap guard\n");
+            return 1;
+        }
+        if ([FLTFaceAnchorSelector recommendedFrameDelayFramesForEmaInferMs:10.0f currentDelay:0] != 1 ||
+            [FLTFaceAnchorSelector recommendedFrameDelayFramesForEmaInferMs:55.0f currentDelay:1] != 3) {
+            fprintf(stderr, "FAIL: FLTFaceAnchorSelector frame delay hysteresis check failed\n");
             return 1;
         }
         if ([FLTVideoEffects validConfiguration:@{@"smoothing": @1.5}]) {

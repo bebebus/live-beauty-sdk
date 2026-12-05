@@ -74,6 +74,36 @@ class FaceRoiAndRetouchTest {
         val lastReceived = (sampleTs - 190L) + 180L
         assertTrue(slow.select(720, 1280, lastReceived + FaceRoiSelector.STALE_MS + 10L).isFullFrame)
         assertFalse(slow.isActive)
+
+        // 激活态宽死区防微漂：中距离轻微手持晃动期间裁剪框保持静止，大幅走位仍可及时重定心。
+        val sway = FaceRoiSelector()
+        var cropMoves = 0
+        var prevCrop = FaceRoiSelector.CropRect.FULL
+        for (f in 0 until 150) {
+            val ts = 5000L + f * 33L
+            val tSec = f * 0.033f
+            val cx = 0.50f + 0.022f * kotlin.math.sin(2f * Math.PI.toFloat() * 0.8f * tSec)
+            val cy = 0.52f + 0.010f * kotlin.math.cos(2f * Math.PI.toFloat() * 0.7f * tSec)
+            val fw = 0.26f + 0.018f * kotlin.math.sin(2f * Math.PI.toFloat() * 0.5f * tSec)
+            sway.onFace(cx, cy, fw, sampleMs = ts, receivedMs = ts + 20L)
+            val cur = sway.select(720, 1280, ts + 25L)
+            assertFalse(cur.isFullFrame)
+            if (f > 5 && (kotlin.math.abs(cur.left - prevCrop.left) > 1e-4f ||
+                    kotlin.math.abs(cur.top - prevCrop.top) > 1e-4f ||
+                    kotlin.math.abs(cur.width - prevCrop.width) > 1e-4f)
+            ) {
+                cropMoves++
+            }
+            prevCrop = cur
+        }
+        assertTrue("轻微手持晃动期间 ROI 裁剪框移动次数应 <= 12，实测=$cropMoves", cropMoves <= 12)
+        for (f in 0 until 25) {
+            val ts = 10000L + f * 33L
+            sway.onFace(0.20f, 0.52f, 0.26f, sampleMs = ts, receivedMs = ts + 20L)
+        }
+        val recentered = sway.select(720, 1280, 10850L)
+        assertFalse(recentered.isFullFrame)
+        assertTrue("大幅走位后 ROI 应及时跟进左侧，实测 left=${recentered.left}", recentered.left <= 0.05f)
     }
 
     @Test

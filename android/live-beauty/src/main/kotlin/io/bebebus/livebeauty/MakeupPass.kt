@@ -136,8 +136,8 @@ internal class MakeupPass(private val assets: AssetManager?) {
         presence: Float,
         steadyFace: Float,
         steadyEye: Float,
-        eyeMakeupKeep: Float = steadyEye,
         config: VideoEffectsConfig,
+        eyeMakeupKeep: Float = steadyEye,
     ) {
         check(baseTexture != 0 && width > 0 && height > 0)
         val fresh = ensureResources()
@@ -178,7 +178,7 @@ internal class MakeupPass(private val assets: AssetManager?) {
 
         val faceGain = presence * steadyFace
         val eyeGain = presence * steadyEye
-        // 精细眼妆（眼影/眼线/卧蚕）附加运动防残影衰减：头部快转时 1 帧隐退，停稳后柔和渐入。
+        // 眼影/眼线/卧蚕叠加运动速度与紧致外推防残影门控，快速转头/平移时 1 帧柔隐不拖尾。
         val fineEyeGain = presence * minOf(steadyEye, eyeMakeupKeep)
         // 口红跟着脸走（与瘦脸同一尺度的外推渐出），不随眼睛尺度的 steadyEye 闪退。
         val lipGain = presence * steadyFace
@@ -219,7 +219,7 @@ internal class MakeupPass(private val assets: AssetManager?) {
                 drawLayer(eyeTex, 0.14f, 0.11f, 0.10f, config.eyeliner * 0.90f * fineEyeGain, 0f, 0f, 1f, 0f, 1f, 1f)
             }
             if (config.aegyoSal > 0f && fineEyeGain > 0f) {
-                // 卧蚕提亮（eyeTex.a, ScreenLift）+ 下缘微阴影（browTex.b, Multiply），均启用局部高清眉眼 UV 与皮肤保护门。
+                // 卧蚕提亮（eyeTex.a, ScreenLift）+ 下缘微阴影（browTex.b, Multiply），均启用局部高清眉眼 UV 与皮肤门控。
                 drawLayer(eyeTex, 1.0f, 0.94f, 0.88f, config.aegyoSal * 0.65f * fineEyeGain, 0f, 0f, 0f, 1f, 2f, 1f, 1f)
                 drawLayer(browTex, 0.46f, 0.34f, 0.28f, config.aegyoSal * 0.42f * fineEyeGain, 0f, 0f, 1f, 0f, 1f, 1f, 1f)
             }
@@ -252,7 +252,14 @@ internal class MakeupPass(private val assets: AssetManager?) {
             glUniform1i(irisBase, 0)
             glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, irisTex)
             glUniform1i(irisAtlas, 1)
-            glUniform4f(irisStrength, config.contactLens * 0.88f * eyeGain, config.catchlight * 0.95f * eyeGain, 0f, 0f)
+            // v3.9.6 (makeup-m1): 与 C++ RenderPipeline 保持一致的分段感知校准（预设 0.29..0.46 落在 0.19..0.25，滑杆满值可达 1.0）。
+            glUniform4f(
+                irisStrength,
+                calibrateIrisStrength(config.contactLens, 0.65f) * eyeGain,
+                calibrateIrisStrength(config.catchlight, 0.55f) * eyeGain,
+                0f,
+                0f,
+            )
 
             if (FaceMakeupUv.computeIrisCircle(landmarks, 468, aspect, irisScratch)) {
                 glUniform4fv(irisCircle, 1, irisScratch, 0)
@@ -442,6 +449,7 @@ internal class MakeupPass(private val assets: AssetManager?) {
     private class AtlasLoader {
         class Decoded(val index: Int, val bitmap: Bitmap?)
 
+        private val publishLock = Any()
         private val ready = ConcurrentLinkedQueue<Pair<Int, Decoded>>()
         @Volatile private var generation = 0
         private var requested = false // 仅 GL 线程
@@ -454,22 +462,35 @@ internal class MakeupPass(private val assets: AssetManager?) {
                 for (index in ATLAS_PATHS.indices) {
                     if (gen != generation) return@execute
                     val bitmap = try { decode(mgr, ATLAS_PATHS[index]) } catch (_: Throwable) { null }
-                    if (gen != generation) { bitmap?.recycle(); return@execute }
-                    ready.add(gen to Decoded(index, bitmap))
+                    if (!publish(gen, Decoded(index, bitmap))) return@execute
                     if (bitmap == null) return@execute
                 }
             }
         }
 
-        fun poll(): Decoded? {
-            while (true) {
-                val (gen, decoded) = ready.poll() ?: return null
-                if (gen == generation) return decoded
+        private fun publish(gen: Int, decoded: Decoded): Boolean = synchronized(publishLock) {
+            if (gen != generation) {
                 decoded.bitmap?.recycle()
+                return false
             }
+            ready.add(gen to decoded)
+            true
         }
 
-        fun cancel() {
+        fun poll(): Decoded? = synchronized(publishLock) {
+            var result: Decoded? = null
+            while (true) {
+                val (gen, decoded) = ready.poll() ?: break
+                if (gen == generation) {
+                    result = decoded
+                    break
+                }
+                decoded.bitmap?.recycle()
+            }
+            result
+        }
+
+        fun cancel() = synchronized(publishLock) {
             generation++
             requested = false
             while (true) { val (_, decoded) = ready.poll() ?: break; decoded.bitmap?.recycle() }
@@ -485,10 +506,15 @@ internal class MakeupPass(private val assets: AssetManager?) {
         }
     }
 
-    private companion object {
+    internal companion object {
         /** uIrisTile.z = IRIS_GATE_LO + IRIS_GATE_SPAN × 门控，与 MAKEUP_IRIS_FRAGMENT 的 smoothstep(0.10, 0.22) 绑定：门控 0 时正好 discard。 */
         const val IRIS_GATE_LO = 0.10f
         const val IRIS_GATE_SPAN = 0.12f
+
+        internal fun calibrateIrisStrength(slider: Float, lowSlope: Float): Float {
+            val c = slider.coerceIn(0f, 1f)
+            return if (c <= 0.5f) lowSlope * c else 0.5f * lowSlope + (1f - 0.5f * lowSlope) * (c - 0.5f) / 0.5f
+        }
         /** 贴图解码顺序与下标：腮红、修容高光（兼唇纹理）、眉、眼妆、美瞳。 */
         val ATLAS_PATHS = arrayOf(
             "makeup/blush_atlas.png",

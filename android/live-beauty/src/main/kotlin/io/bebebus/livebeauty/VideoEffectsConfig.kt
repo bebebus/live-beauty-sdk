@@ -85,10 +85,27 @@ data class VideoEffectsConfig @JvmOverloads constructor(
     val blemishRemove: Float = 0f,
     /** P4: 芯片分级调度档位（auto/lite/standard/ultra）。 */
     val performanceTier: String = "auto",
-    /** v3.4: 实时沙龙染发强度（0..1）、发色（milk_tea_brown/haze_blue/ash_purple/rose_gold/cool_black/caramel_copper）与天使光圈柔亮（0..1）。 */
+    /** 虚拟背景预设（none/studio_warm/cyber_neon/cream_room/minimal_slate/custom）、相册图片路径与融合强度（0..1）。 */
+    val virtualBgPreset: String = "none",
+    val virtualBgImagePath: String = "",
+    val virtualBgStrength: Float = 1f,
+    /** 3D AR 挂件（none/sunglasses/bunny_ears/star_crown/angel_halo）与表情联动开关。 */
+    val arAccessory: String = "none",
+    val arExpressionTrigger: Boolean = true,
+    /** 多人同框美颜最大人脸数（1 单人高精度 / 2 双人同框）。 */
+    val maxFaces: Int = 1,
+    /** v3.4: 实时沙龙染发浓度（0..1）、色号（milk_tea_brown/haze_blue/ash_purple/rose_gold/cool_black/caramel_copper）与天使光圈亮泽（0..1）。 */
     val hairDye: Float = 0f,
     val hairDyeColor: String = "milk_tea_brown",
     val hairShine: Float = 0f,
+    /** v3.6: 动态视频虚拟背景路径、演播室绿幕/蓝幕色度抠像与交互手势粒子特效开关。 */
+    val virtualBgVideoPath: String = "",
+    val chromaKeyEnabled: Boolean = false,
+    val chromaKeyColor: String = "green",
+    val chromaKeySimilarity: Float = 0.38f,
+    val chromaKeySmoothness: Float = 0.12f,
+    val chromaKeyDespill: Float = 0.75f,
+    val gestureEffects: Boolean = false,
     /** v3.8/v3.9: 电影感氛围后处理（柔光泛光、非压暗胶片颗粒、CIE CAT02 色温/色调与环境光自动白平衡）。 */
     val bloom: Float = 0f,
     val filmGrain: Float = 0f,
@@ -121,6 +138,9 @@ data class VideoEffectsConfig @JvmOverloads constructor(
         val RELIGHT_STYLES = setOf("natural", "studio_softbox", "butterfly", "rembrandt")
         val PERFORMANCE_TIERS = setOf("auto", "lite", "standard", "ultra")
         val HAIR_DYE_COLORS = setOf("milk_tea_brown", "haze_blue", "ash_purple", "rose_gold", "cool_black", "caramel_copper")
+        val CHROMA_KEY_COLORS = setOf("green", "blue")
+        val VIRTUAL_BG_PRESETS = VirtualBackgroundManager.VALID_PRESETS
+        val AR_ACCESSORIES = ArAccessoryManager.VALID_ACCESSORIES
         val original = VideoEffectsConfig(false, 0f, 0f, "none")
 
         fun isValidLutUrl(url: String): Boolean {
@@ -129,6 +149,14 @@ data class VideoEffectsConfig @JvmOverloads constructor(
                 return LutLoader.isSafeRemoteUrl(url)
             }
             return ASSET_LUT_PATTERN.matches(url)
+        }
+
+        /** 校验本地图片/视频虚拟背景路径（与 iOS validConfiguration 严格对齐 #29）。 */
+        fun isValidLocalMediaPath(path: String): Boolean {
+            if (path.isEmpty()) return true
+            if (path.length > 1024) return false
+            if (!path.startsWith("/") || path.indexOf('\u0000') >= 0) return false
+            return path.split('/').none { it == ".." }
         }
 
         fun parse(values: Map<*, *>): VideoEffectsConfig {
@@ -198,14 +226,43 @@ data class VideoEffectsConfig @JvmOverloads constructor(
                 matteTemporal = unit("matteTemporal", 0.6f),
                 blemishRemove = unit("blemishRemove", 0f),
                 performanceTier = enumStr("performanceTier", "auto", PERFORMANCE_TIERS),
+                virtualBgPreset = enumStr("virtualBgPreset", "none", VIRTUAL_BG_PRESETS),
+                virtualBgImagePath = if (values.containsKey("virtualBgImagePath")) {
+                    val p = values["virtualBgImagePath"] as? String ?: error("invalid_effects")
+                    require(isValidLocalMediaPath(p))
+                    p
+                } else "",
+                virtualBgStrength = unit("virtualBgStrength", 1f),
+                arAccessory = enumStr("arAccessory", "none", AR_ACCESSORIES),
+                arExpressionTrigger = if (values.containsKey("arExpressionTrigger")) {
+                    values["arExpressionTrigger"] as? Boolean ?: error("invalid_effects")
+                } else true,
+                maxFaces = if (values.containsKey("maxFaces")) {
+                    val raw = values["maxFaces"] as? Number ?: error("invalid_effects")
+                    val d = raw.toDouble()
+                    require(d.isFinite() && kotlin.math.floor(d) == d && d >= 1.0 && d <= 2.0)
+                    d.toInt()
+                } else 1,
                 hairDye = unit("hairDye", 0f),
                 hairDyeColor = enumStr("hairDyeColor", "milk_tea_brown", HAIR_DYE_COLORS),
                 hairShine = unit("hairShine", 0f),
+                virtualBgVideoPath = if (values.containsKey("virtualBgVideoPath")) {
+                    val p = values["virtualBgVideoPath"] as? String ?: error("invalid_effects")
+                    require(isValidLocalMediaPath(p))
+                    p
+                } else "",
+                chromaKeyEnabled = flag("chromaKeyEnabled"),
+                chromaKeyColor = enumStr("chromaKeyColor", "green", CHROMA_KEY_COLORS),
+                chromaKeySimilarity = range("chromaKeySimilarity", 0.38f, 0.05, 0.95),
+                chromaKeySmoothness = range("chromaKeySmoothness", 0.12f, 0.01, 0.80),
+                chromaKeyDespill = unit("chromaKeyDespill", 0.75f),
+                gestureEffects = flag("gestureEffects"),
                 bloom = unit("bloom", 0f),
                 filmGrain = unit("filmGrain", 0f),
                 colorTemp = signed("colorTemp"),
                 colorTint = signed("colorTint"),
-                autoWhiteBalance = unit("autoWhiteBalance", 0f))
+                autoWhiteBalance = unit("autoWhiteBalance", 0f),
+            )
         }
     }
 }

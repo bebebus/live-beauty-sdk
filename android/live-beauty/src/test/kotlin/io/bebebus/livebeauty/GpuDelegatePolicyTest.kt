@@ -13,7 +13,8 @@ class GpuDelegatePolicyTest {
         var syncWrites = 0
         override fun getString(key: String): String? = values[key] as String?
         override fun getInt(key: String, default: Int): Int {
-            return (values[key] ?: return default) as Int
+            val v = values[key] ?: return default
+            return v as Int
         }
         override fun put(changes: Map<String, Any?>, sync: Boolean) {
             if (sync) syncWrites++

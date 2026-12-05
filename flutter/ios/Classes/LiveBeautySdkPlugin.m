@@ -24,7 +24,8 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
     return [mode isEqualToString:@"none"] ||
            [mode isEqualToString:@"blur"] ||
            [mode isEqualToString:@"virtual_image"] ||
-           [mode isEqualToString:@"virtual_blur"];
+           [mode isEqualToString:@"virtual_blur"] ||
+           [mode isEqualToString:@"chroma_key"];
 }
 
 @implementation LiveBeautySdkPlugin {
@@ -97,6 +98,9 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
         if (metal.isReady) {
             _sharedMetalEngine = metal;
         }
+    }
+    if (_sharedMetalEngine && !_sharedEffects.metalBackend) {
+        _sharedEffects.metalBackend = _sharedMetalEngine;
     }
     return _sharedEffects;
 }

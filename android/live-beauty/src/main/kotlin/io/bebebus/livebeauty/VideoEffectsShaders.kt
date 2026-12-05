@@ -223,6 +223,7 @@ varying vec2 vScreenUv;
 varying vec2 vMakeupUv;
 // Eyelid-clipped contact lens with blink gate and twin studio catchlights.
 void main() {
+    // v3.9.5 (makeup-c1): Match MakeupPass IRIS_GATE_LO=0.10 / IRIS_GATE_SPAN=0.12 so gate=0 cleanly discards.
     float blink = smoothstep(0.10, 0.22, uIrisTile.z);
     if (blink <= 0.001) { discard; }
     float aspect = max(uIris.w, 0.001);
@@ -236,22 +237,24 @@ void main() {
     vec2 localUv = clamp(d * 0.5 + 0.5, 0.005, 0.995);
     vec2 atlasUv = vec2(uIrisTile.x + localUv.x * 0.5, uIrisTile.y + (1.0 - localUv.y) * 0.5);
     vec4 lens = texture2D(uAtlas, atlasUv);
-    float lensA = lens.a * uIrisStrength.x * blink;
+    // v3.9.5 (makeup-n2): Match SDK GLES/Metal corneal specular preservation threshold (0.70..0.90).
+    float specGuard = 1.0 - smoothstep(0.70, 0.90, baseY);
+    float lensA = clamp(lens.a * uIrisStrength.x * blink * specGuard, 0.0, 0.88);
     // Preserve upper-eyelid shadow over the top of the iris so lenses blend realistically.
     float lidShadow = mix(1.0, 0.65, smoothstep(0.25, 0.95, d.y));
     vec3 lensRgb = clamp(lens.rgb * mix(0.45, 1.15, clamp(baseY * 2.4, 0.0, 1.0)) * lidShadow, 0.0, 1.0);
-    vec3 outRgb = mix(base, lensRgb, lensA);
     float clA = 0.0;
     if (uIrisStrength.y > 0.0) {
         vec2 p0 = d - vec2(-0.26, 0.28);
         vec2 p1 = d - vec2(0.22, -0.18);
         float spot = exp(-dot(p0, p0) * 32.0) + 0.45 * exp(-dot(p1, p1) * 58.0);
         clA = clamp(spot * uIrisStrength.y * blink, 0.0, 0.92);
-        outRgb = mix(outRgb, vec3(1.0, 0.99, 0.97), clA);
     }
-    float finalA = clamp(max(lensA, clA), 0.0, 1.0);
+    // Porter-Duff source-over decoupling: avoid multiplying alpha twice via GL_SRC_ALPHA blending.
+    float finalA = clamp(lensA + clA * (1.0 - lensA), 0.0, 1.0);
     if (finalA <= 0.001) { discard; }
-    gl_FragColor = vec4(outRgb, finalA);
+    vec3 outRgb = (lensRgb * lensA * (1.0 - clA) + vec3(1.0, 0.99, 0.97) * clA) / max(finalA, 0.001);
+    gl_FragColor = vec4(clamp(outRgb, 0.0, 1.0), finalA);
 }
 """
 

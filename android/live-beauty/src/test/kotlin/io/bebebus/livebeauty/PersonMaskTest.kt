@@ -243,4 +243,74 @@ class PersonMaskTest {
         // 最新帧 snapshot(now) 则返回 m2。
         assertSame(m2, state.snapshot(1095L).mask)
     }
+
+    @Test fun portraitMaskStabilizerEliminatesDetachedShadowIslandsAndPreservesConnectedHands() {
+        val w = 64
+        val h = 64
+        val px = ByteArray(w * h)
+        fun fillRect(x0: Int, y0: Int, x1: Int, y1: Int, v: Int) {
+            for (y in y0 until y1) {
+                for (x in x0 until x1) {
+                    px[y * w + x] = v.coerceIn(0, 255).toByte()
+                }
+            }
+        }
+        // 1) 主播主体（20..44 × 24..64，高置信 248）+ 通过细手腕桥接（0.36 ≈ 92）相连的举手区域（8..18 × 14..24，置信 220）
+        fillRect(20, 24, 44, 64, 248)
+        fillRect(16, 20, 22, 26, 92)
+        fillRect(8, 14, 18, 24, 220)
+        // 2) 右上角孤立的墙面/窗帘阴影伪影（48..62 × 2..16，置信 180 ≈ 0.706 < PEAK_MIN 194）：必须被彻底清零！
+        fillRect(48, 2, 62, 16, 180)
+        // 3) 左下角孤立的小面积高光挂件伪影（2..8 × 54..60，高置信 235 但核心块数远小于阈值）：必须被彻底清零！
+        fillRect(2, 54, 8, 60, 235)
+        // 4) 背景低置信度底噪涟漪（50..60 × 30..45，置信 55 ≈ 0.215）：必须被彻底清零！
+        fillRect(50, 30, 60, 45, 55)
+
+        val stab = PortraitMaskStabilizer()
+        val mask = PersonMask(px, w, h)
+        stab.stabilizeInPlace(mask)
+
+        // 主播躯干与相连举手保持高置信前景
+        assertTrue((mask.pixels[40 * w + 32].toInt() and 0xFF) >= 240)
+        assertTrue((mask.pixels[18 * w + 12].toInt() and 0xFF) >= 210)
+        // 所有孤立背景阴影块、小噪点与底噪涟漪精确归零（0/255）
+        assertEquals(0, mask.pixels[8 * w + 54].toInt() and 0xFF)
+        assertEquals(0, mask.pixels[56 * w + 4].toInt() and 0xFF)
+        assertEquals(0, mask.pixels[36 * w + 55].toInt() and 0xFF)
+    }
+
+    @Test fun portraitMaskStabilizerSupportsDualBroadcastersAndDampensEdgeJitter() {
+        val w = 64
+        val h = 64
+        val stab = PortraitMaskStabilizer()
+
+        // 双人同框连麦：左右两位主播均满足峰值与面积门限，同时右上角孤立阴影块被抹除
+        val dual = ByteArray(w * h)
+        for (y in 24 until 60) {
+            for (x in 4 until 22) dual[y * w + x] = 245.toByte()
+            for (x in 38 until 56) dual[y * w + x] = 242.toByte()
+        }
+        for (y in 2 until 10) {
+            for (x in 26 until 34) dual[y * w + x] = 175.toByte()
+        }
+        val m1 = PersonMask(dual, w, h)
+        stab.stabilizeInPlace(m1)
+        assertTrue((m1.pixels[40 * w + 12].toInt() and 0xFF) >= 240)
+        assertTrue((m1.pixels[40 * w + 46].toInt() and 0xFF) >= 238)
+        assertEquals(0, m1.pixels[5 * w + 30].toInt() and 0xFF)
+
+        // 下一帧：额头/脸轮廓 1px 陡梯度波动（245 -> 140，差值 105 < 136）仍被平滑抑制而不误触发快速跳变；
+        // 主体真实进出位移区域（0 -> 245，差值 245 >= 136）单帧快速跟进
+        val next = dual.copyOf()
+        next[24 * w + 12] = 140.toByte()
+        for (y in 12 until 24) {
+            for (x in 4 until 22) next[y * w + x] = 245.toByte()
+        }
+        val m2 = PersonMask(next, w, h)
+        stab.stabilizeInPlace(m2)
+        val smoothedEdge = m2.pixels[24 * w + 12].toInt() and 0xFF
+        assertTrue("额头/脸轮廓 1px 梯度波动被阻尼平滑 ($smoothedEdge)", smoothedEdge in 190..215)
+        val fastMovedHead = m2.pixels[16 * w + 12].toInt() and 0xFF
+        assertTrue("真实大幅运动单帧快速响应 ($fastMovedHead)", fastMovedHead >= 205)
+    }
 }

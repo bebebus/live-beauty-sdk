@@ -497,4 +497,66 @@ class FramePacingTest {
         pacing.noteEffects(2, 3, true)
         assertEquals("level=2 delay=3 readback=DEFERRED", pacing.effectsSummary())
     }
+
+    @Test fun repeatedBroadcastResetsStalePresentationClockAndAudioDelay() {
+        // v3.9.10 (#10): 同一 CameraNativeView 内连续两次开播，第 2 场 markStreamStart 必须清掉上一场残留的
+        // lastPts/lastContent/offsetNs，防止新场次首帧被误判跳变或音画偏移失准。
+        val pacing = FramePacing()
+        pacing.declareTimestampSource(true)
+        val s1Start = base + 50 * ms
+        pacing.markStreamStart(s1Start)
+        for (k in 0 until 20) {
+            val newest = base + k * period
+            pacing.publish(newest, newest - 2 * period)
+            pacing.beginDraw()
+            val d = pacing.decide(newest, newest + 40 * ms, 0L)
+            assertTrue("stream1 k=$k", d.encode)
+        }
+
+        // 停播等待 90s 后重新开播（期间未调 decide），且模拟新一轮相机帧时间戳略微回退/切换
+        val s2Base = base + 90_000 * ms
+        val s2Start = s2Base + 50 * ms
+        pacing.publish(s2Base, s2Base - 2 * period)
+        pacing.markStreamStart(s2Start)
+        pacing.beginDraw()
+        val first2 = pacing.decide(s2Base, s2Base + 40 * ms, 0L)
+        assertTrue("stream2 first frame must encode immediately", first2.encode)
+        assertEquals("stream2 first PTS must match fresh content timestamp", s2Base - 2 * period, first2.ptsNs)
+        assertEquals("stream2 audioDelayMs must lock cleanly to S2 - first2.pts", (s2Start - first2.ptsNs) / ms, pacing.audioDelayMs)
+    }
+
+    @Test fun markStreamStopUnlocksAudioDelayAcrossSessions() {
+        // v3.9.14 (#25): markStreamStop clears audioLocked & streamStartPending so subsequent
+        // unlocked preview/recording updates do not stay frozen at stale session delay.
+        val pacing = FramePacing()
+        pacing.declareTimestampSource(true)
+        val s1Start = base + 50 * ms
+        pacing.publish(base, base - 2 * period)
+        pacing.markStreamStart(s1Start)
+        pacing.beginDraw()
+        pacing.decide(base, base + 40 * ms, 0L)
+        val lockedDelay = pacing.audioDelayMs
+        assertTrue(lockedDelay > 0L)
+
+        pacing.markStreamStop()
+        val later = base + 500 * ms
+        pacing.publish(later, later)
+        pacing.beginDraw()
+        pacing.decide(later, later + 10 * ms, 0L)
+        assertTrue("audioDelayMs must update dynamically after markStreamStop()", pacing.audioDelayMs != lockedDelay)
+    }
+
+    @Test fun videoEffectsFilterClaimAttachDistinguishesGlInterfaces() {
+        // v3.9.14 (#10): Switching between preview OpenGlView and offscreen GlStreamInterface
+        // must re-claim attachment even if the old view's release() has not executed yet.
+        val filter = VideoEffectsFilter(onFailure = {}, onFaceFailure = {})
+        val glViewA = Any()
+        val glOffscreenB = Any()
+        assertTrue(filter.claimAttach(glViewA))
+        assertFalse("duplicate attach on same GlInterface must be ignored", filter.claimAttach(glViewA))
+        assertTrue("switching to offscreen GlStreamInterface must succeed without release()", filter.claimAttach(glOffscreenB))
+        assertTrue("switching back to preview OpenGlView must succeed", filter.claimAttach(glViewA))
+        filter.release()
+        assertTrue("re-attaching to same GlInterface after release() must succeed", filter.claimAttach(glViewA))
+    }
 }

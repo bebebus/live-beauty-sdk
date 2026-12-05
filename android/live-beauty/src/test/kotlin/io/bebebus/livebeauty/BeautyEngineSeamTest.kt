@@ -52,9 +52,9 @@ class BeautyEngineSeamTest {
         // 某帧没有发布：FramePacing 沿用同样的延后。
         assertEquals(base + 8 * period, pacing.contentFor(base + 10 * period))
         assertEquals(base + 9 * period, stamps.content(0))
-        // 超过上限按 4 帧计（只保留 5 个时间戳），负值按 0 计。
-        assertEquals(base + 5 * period, stamps.content(9))
-        assertEquals(base + 5 * period, stamps.content(EngineStamps.MAX_LATENCY_FRAMES))
+        // 超过上限按 MAX_LATENCY_FRAMES (6) 帧计（保留 CAPACITY=7 个时间戳），负值按 0 计。
+        assertEquals(base + (9 - EngineStamps.MAX_LATENCY_FRAMES) * period, stamps.content(9))
+        assertEquals(base + (9 - EngineStamps.MAX_LATENCY_FRAMES) * period, stamps.content(EngineStamps.MAX_LATENCY_FRAMES))
         assertEquals(base + 9 * period, stamps.content(-1))
         stamps.reset()
         assertEquals(0L, stamps.content(2))

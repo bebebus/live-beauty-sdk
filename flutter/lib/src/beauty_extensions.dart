@@ -3,7 +3,8 @@ enum LiveBeautyVirtualBackgroundMode {
   none('none'),
   blur('blur'),
   virtualImage('virtual_image'),
-  virtualBlur('virtual_blur');
+  virtualBlur('virtual_blur'),
+  chromaKey('chroma_key');
 
   const LiveBeautyVirtualBackgroundMode(this.wireName);
 

@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.10.0] - 2026-12-05
+
+### Added
+- **Bundled Offline Vision Models & ONNX Runtime (9 Apache-2.0 Models Total)**:
+  - Added Android `selfie_multiclass_256x256_int8.onnx` (6-class semantic parsing via `MulticlassFaceBodyParser`), `modnet_mobilenetv2_int8.onnx` (portrait matting fallback via `ModNetMattingEngine`), and `hand_landmarker.task` (21-point dual-hand gesture recognition via `HandGestureTracker` / `HandGestureClassifier`).
+  - Added iOS `selfie_multiclass_256x256.tflite` into `LiveBeautyModels` bundle and wired letterbox-aware `onMulticlassPlanes` -> `submitMulticlass6PlanarRegion` in `FLTVisionTracker.mm` / `FLTLiveBeautyMetalEngine.mm`.
+  - Updated `_tooling/verify-models.py` (all 9 SHA256 fingerprints), `NOTICE`, `android/live-beauty/build.gradle.kts`, `consumer-rules.pro`, `flutter/android/build.gradle`, and `ios/LiveBeautySDK.podspec`.
+- **Full Android Native Host & Extension Parity (`io.bebebus.livebeauty`)**:
+  - Added `ArAccessoryManager`, `VirtualBackgroundManager`, `VideoBackgroundPlayer`, `FaceExpressionTrigger`, `FaceOcclusionDetector`, `FaceRoiRetouchEngine`, `HandGestureTracker`, `HandGestureClassifier`, `ModNetMattingEngine`, and `MulticlassFaceBodyParser`.
+  - Upgraded `LiveBeautyCppEngine`, `VideoEffectsConfig` (all 87 fields + `isValidLocalMediaPath`), `VideoEffectsFilter` (direct FBO rendering, unified thermal/host load governor arbitration, `passthrough` / `onBypassFrame`, shader prewarm), `PersonSegmenter` (MediaPipe + MODNet fallback + `PortraitMaskStabilizer`), `FrameDelay`, `FramePacing` (`resetForNewStream`), `LutLoader` (`clearPending` / `release`), `FaceMeshDeformer` (`antiLong`), `FaceRoiSelector` (dead-zone anti-twitch), `FaceMakeupUv`, `MakeupPass`, `VideoEffectsShaders`, `FaceTextureSampler`, `HairMaskTexture`, and `LutPass` while keeping standalone `LiveBeautyProcessor` (`processOes`, `setCameraShaking`, explicit virtual background / AR3D / sticker APIs) backwards-compatible.
+  - Added 6 new JVM unit test suites (`LiveBeautyCppEngineTest`, `VirtualBgAndArTest`, `HandGestureClassifierTest`, `FaceOcclusionAndRetouchTest`, `ModNetMattingEngineTest`, `MulticlassFaceBodyParserTest`) and synced existing suites (41 JVM test suites total).
+- **Full iOS Native Parity (`LiveBeautySDK`)**:
+  - Added `FLTFaceAnchorSelector` (600ms grace primary-face anchoring, duplicate-face overlap guard, and frame-delay hysteresis) and synced `FLTLiveBeautyMetalEngine`, `FLTVisionTracker`, `FLTFaceLandmarkTracker`, and `FLTVideoEffects` (`FLTVideoEffectsMetalBackend`, `FLTAudioDelayQueue`, procedural & custom video virtual backgrounds, 3D AR accessory presets, thermal/bitrate load governor, IMU shake detection, idle worker reclamation, and `isSafeRemoteLutURL:` / `isSafeRemoteLutURLString:` SSRF checks) while preserving standalone `setStickerAtSlot:` / `clearStickers` / `initWithFailure:faceFailure:` / `resetFaceTracking`.
+- **Full Flutter Dart Config Parity (`live_beauty_sdk`)**:
+  - Expanded `LiveBeautyConfig` from 61 to all **87** cross-platform parameters (`relight`, `relightStyle`, `oilControl`, `neckTone`, `ambientMakeupBlend`, `matteTemporal`, `blemishRemove`, `performanceTier`, `virtualBgPreset`, `virtualBgImagePath`, `virtualBgVideoPath`, `virtualBgStrength`, `chromaKeyEnabled`, `chromaKeyColor`, `chromaKeySimilarity`, `chromaKeySmoothness`, `chromaKeyDespill`, `gestureEffects`, `arAccessory`, `arExpressionTrigger`, `maxFaces`, `bloom`, `filmGrain`, `colorTemp`, `colorTint`, `autoWhiteBalance`) with strict validation and `LiveBeautyVirtualBackgroundMode.chromaKey`.
+  - Wired `LiveBeautySdkPlugin.m` to attach `FLTLiveBeautyMetalEngine` onto `FLTVideoEffects.metalBackend` and accept `chroma_key`.
+- **Documentation**:
+  - Updated `README.md` and `README.en.md` from `v3.9.4` to `v3.10.0`.
+
 ## [3.9.15] - 2026-12-05
 
 ### Fixed

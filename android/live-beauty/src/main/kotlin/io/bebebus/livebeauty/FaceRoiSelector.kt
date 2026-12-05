@@ -81,9 +81,26 @@ internal class FaceRoiSelector {
             smoothCy = mpCy
             smoothFaceWidth = faceWidth
         } else {
-            smoothCx += (mpCx - smoothCx) * EMA_ALPHA
-            smoothCy += (mpCy - smoothCy) * EMA_ALPHA
-            smoothFaceWidth += (faceWidth - smoothFaceWidth) * EMA_ALPHA
+            val dx = mpCx - smoothCx
+            val dy = mpCy - smoothCy
+            val dw = faceWidth - smoothFaceWidth
+            val shift = kotlin.math.hypot(dx, dy)
+            // 激活态引入宽死区（裁剪框已覆盖 2.8 倍脸宽），轻微手持晃动时保持 256x256 ROI 框完全静止，
+            // 避免 MediaPipe VIDEO 模式逐帧微漂导致人脸关键点抽动。
+            val fwRef = maxOf(smoothFaceWidth, 0.12f)
+            val alphaPos = if (active) {
+                0.28f * smoothstep(0.18f * fwRef, 0.34f * fwRef, shift)
+            } else {
+                EMA_ALPHA
+            }
+            val alphaW = if (active) {
+                0.28f * smoothstep(0.12f * fwRef, 0.24f * fwRef, kotlin.math.abs(dw))
+            } else {
+                EMA_ALPHA
+            }
+            smoothCx += dx * alphaPos
+            smoothCy += dy * alphaPos
+            smoothFaceWidth += dw * alphaW
         }
         lastSampleMs = sampleMs
         lastReceivedMs = receivedMs
@@ -144,6 +161,11 @@ internal class FaceRoiSelector {
         const val STALE_MS = 350L
         const val MAX_SAMPLE_AGE_MS = 650L
         private const val EMA_ALPHA = 0.45f
+
+        private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+            val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+            return t * t * (3f - 2f * t)
+        }
     }
 }
 

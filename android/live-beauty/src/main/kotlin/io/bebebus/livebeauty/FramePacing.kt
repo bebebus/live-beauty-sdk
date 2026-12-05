@@ -53,6 +53,23 @@ internal class PresentationClock {
     }
 
     /**
+     * 开始新一轮推流时重置旧场次的 PTS、内容与时基历史，保留已声明的时间戳来源并重新判定时基，
+     * 防止上一场直播遗留的 lastPts / lastContent / offsetNs 污染新场次首帧 PTS 与音画同步偏移。
+     */
+    fun resetForNewStream() {
+        domain = Domain.UNSET
+        offsetNs = 0L
+        captureLatencyNs = 0L
+        lastPts = UNSET
+        reanchorRequested = true
+        staleFrames = 0
+        staleNewest = 0L
+        lastContent = 0L
+        lastContentAt = 0L
+        lastEmitNow = 0L
+    }
+
+    /**
      * [content] 为本次绘制实际显示的相机帧时间戳（≤ 0 表示未知），[newest] 为最新相机帧时间戳，
      * [nowBoot] / [nowMono] 为 elapsedRealtimeNanos / System.nanoTime。
      */
@@ -197,6 +214,7 @@ class FramePacing internal constructor(private val clock: PresentationClock) {
     @Volatile private var declared: Boolean? = null
     @Volatile private var streamStartNs = 0L
     @Volatile private var streamStartPending = false
+    @Volatile private var clockResetPending = false
     @Volatile private var audioLocked = false
     @Volatile private var swapNs = 0L
     @Volatile private var effects = 0 // 见 noteEffects
@@ -229,6 +247,11 @@ class FramePacing internal constructor(private val clock: PresentationClock) {
     /** GL 线程：同一次绘制里编码与录制两路共用同一个决策。 */
     internal fun decide(newest: Long, nowBoot: Long, nowMono: Long): PresentationClock.Decision {
         cached?.let { return it }
+        if (clockResetPending) {
+            clockResetPending = false
+            clock.resetForNewStream()
+            lastNewest = 0L
+        }
         // 时间戳来源的声明只在出现新相机帧的绘制上消费：ForceRenderer 保活重绘、同一帧重画仍是旧相机的帧，
         // 在它上面判定时基会把旧帧的解释（或年龄）带给新相机。
         if (declarePending && newest != lastNewest) { declarePending = false; clock.declare(declared) }
@@ -274,12 +297,14 @@ class FramePacing internal constructor(private val clock: PresentationClock) {
         audioDelayMs = (lag + PresentationClock.NOMINAL_LATENCY_NS).coerceIn(0L, MAX_AUDIO_DELAY_NS) / 1_000_000L
         streamStartNs = sBootNs
         streamStartPending = true
+        clockResetPending = true
         audioLocked = false
     }
 
     /** v3.9.14 (#25): 主线程，推流与录制均停止后解除音频锁定与待锁定标志，避免旧会话状态跨场残留。 */
     fun markStreamStop() {
         streamStartPending = false
+        clockResetPending = false
         audioLocked = false
     }
 

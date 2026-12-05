@@ -13,7 +13,6 @@ import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import java.util.LinkedHashMap
-import java.util.Locale
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -36,6 +35,7 @@ internal class LutLoader(
 
     private val worker = ThreadPoolExecutor(0, 1, 5, TimeUnit.SECONDS, LinkedBlockingQueue())
     @Volatile private var requested = ""
+    @Volatile private var released = false
     private val ready = AtomicReference<Result?>(null)
     // 仅 worker 线程访问：缓存最近使用过的内置 LUT PNG 原始字节（每张 ~60-110 KB），每次产出全新 Bitmap 防 recycle 冲突。
     private val assetBytesCache = object : LinkedHashMap<String, ByteArray>(ASSET_CACHE_LIMIT + 1, 0.75f, true) {
@@ -45,6 +45,7 @@ internal class LutLoader(
 
     /** 任何线程：请求准备 [url]；与上次请求相同则忽略。空串只清除请求。 */
     @Synchronized fun request(url: String) {
+        if (released) return
         if (url == requested) return
         requested = url
         if (url.isEmpty()) return
@@ -55,7 +56,27 @@ internal class LutLoader(
      * 新的 GL 上下文或失败重试：重新准备（文件已缓存则只解码）。[current] 在锁内读取当前配置，
      * 与配置线程的 [request] 交错时不会把请求改回旧地址。
      */
-    @Synchronized fun restart(current: () -> String) { requested = ""; request(current()) }
+    @Synchronized fun restart(current: () -> String) {
+        if (released) return
+        requested = ""
+        request(current())
+    }
+
+    /** 清空待消费位图与当前请求，不关闭线程池（供可能被重挂的滤镜在 release 时调用）。 */
+    @Synchronized fun clearPending() {
+        requested = ""
+        ready.getAndSet(null)?.bitmap?.recycle()
+    }
+
+    /** 终态销毁：回收未消费位图并关闭后台下载线程池，杜绝线程与位图泄漏。 */
+    @Synchronized fun release() {
+        released = true
+        requested = ""
+        ready.getAndSet(null)?.bitmap?.recycle()
+        worker.shutdownNow()
+    }
+
+    internal val isReleased: Boolean get() = released
 
     private fun load(url: String) {
         if (url != requested) return
@@ -70,6 +91,7 @@ internal class LutLoader(
         if (!VideoEffectsConfig.ASSET_LUT_PATTERN.matches(url)) return null
         val path = url.removePrefix(ASSET_PREFIX)
         val bytes = assetBytesCache[path] ?: readAssetBytes(path)?.also { assetBytesCache[path] = it } ?: return null
+        // v3.9.15 (#5): Pre-check image dimensions before allocating bitmap pixels to block image bombs.
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth != LutPass.SIZE || bounds.outHeight != LutPass.SIZE) return null
@@ -100,29 +122,33 @@ internal class LutLoader(
         val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray()).joinToString("") { "%02x".format(it) }
         val file = File(dir, "$digest.png")
         if (file.isFile && file.length() in 1..MAX_BYTES) return file
-        // v3.9.15 (#5): 禁用自动跟随重定向，逐跳校验 HTTPS、域名与 DNS 解析公网地址，防御 SSRF。
+        if (file.isFile) file.delete()
         var currentUrl = url
-        for (hop in 0..MAX_REDIRECTS) {
-            if (!isSafeRemoteUrl(currentUrl) || !resolvesOnlyPublicAddresses(currentUrl)) return null
+        var redirects = 0
+        var temp: File? = null
+        while (true) {
+            if (!isSafeRemoteUrl(currentUrl) || !resolvesToPublicAddresses(currentUrl)) return null
             val connection = URL(currentUrl).openConnection() as HttpURLConnection
             try {
                 connection.connectTimeout = TIMEOUT_MS
                 connection.readTimeout = TIMEOUT_MS
+                // v3.9.15 (#5): Disable automatic redirects and validate every hop against SSRF & HTTPS policy.
                 connection.instanceFollowRedirects = false
                 val code = connection.responseCode
-                if (code in 301..303 || code == 307 || code == 308) {
-                    if (hop == MAX_REDIRECTS) return null
+                if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                    code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                    code == HttpURLConnection.HTTP_SEE_OTHER ||
+                    code == 307 || code == 308
+                ) {
                     val location = connection.getHeaderField("Location") ?: return null
-                    currentUrl = try {
-                        URI(currentUrl).resolve(location).toString()
-                    } catch (_: Exception) {
-                        return null
-                    }
+                    if (++redirects > MAX_REDIRECTS) return null
+                    val nextUri = try { URI(currentUrl).resolve(location) } catch (_: Exception) { return null }
+                    currentUrl = nextUri.toString()
                     continue
                 }
                 if (code != HttpURLConnection.HTTP_OK || connection.url.protocol != "https") return null
                 if (connection.contentLengthLong > MAX_BYTES) return null
-                val temp = File(dir, "$digest.part")
+                temp = createTempDownloadFile(dir, digest)
                 connection.inputStream.use { input ->
                     temp.outputStream().use { output ->
                         val buffer = ByteArray(16 * 1024)
@@ -131,17 +157,22 @@ internal class LutLoader(
                             val read = input.read(buffer)
                             if (read < 0) break
                             total += read
-                            if (total > MAX_BYTES) { output.close(); temp.delete(); return null }
+                            if (total > MAX_BYTES) return null
                             output.write(buffer, 0, read)
                         }
                     }
                 }
-                return if (temp.renameTo(file)) file else { temp.delete(); null }
+                if (temp.renameTo(file)) {
+                    temp = null
+                    return file
+                }
+                // 若另一并发下载刚刚完成落盘，复用已就绪文件
+                return if (file.isFile && file.length() in 1..MAX_BYTES) file else null
             } finally {
+                temp?.delete()
                 connection.disconnect()
             }
         }
-        return null
     }
 
     private fun decodeFile(file: File): Bitmap? {
@@ -149,7 +180,7 @@ internal class LutLoader(
             file.delete()
             return null
         }
-        // v3.9.15 (#5): 解码前先通过 inJustDecodeBounds 核验严格 512×512 尺寸，防图像炸弹 OOM。
+        // v3.9.15 (#5): Pre-check dimensions before allocating full Bitmap to prevent OOM image bombs.
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, bounds)
         if (bounds.outWidth != LutPass.SIZE || bounds.outHeight != LutPass.SIZE) {
@@ -172,7 +203,14 @@ internal class LutLoader(
         return valid
     }
 
+    // v3.9.11 (#44): Synchronize publish() with release()/clearPending() so a racing worker never leaves
+    // an unrecycled 1 MiB Bitmap stranded in `ready` after release or URL supersession.
+    @Synchronized
     private fun publish(result: Result) {
+        if (released || result.url != requested) {
+            result.bitmap?.recycle()
+            return
+        }
         ready.getAndSet(result)?.bitmap?.let { if (it !== result.bitmap) it.recycle() }
     }
 
@@ -190,72 +228,67 @@ internal class LutLoader(
         const val TIMEOUT_MS = 10_000
         const val MAX_REDIRECTS = 3
 
-        fun isSafeRemoteUrl(raw: String): Boolean {
-            if (raw.isEmpty() || raw.length > 2048 || raw.any { it.isWhitespace() || it.isISOControl() }) {
-                return false
-            }
-            val uri = try { URI(raw) } catch (_: Exception) { return false }
-            if (!"https".equals(uri.scheme, ignoreCase = true)) return false
-            if (!uri.rawUserInfo.isNullOrEmpty()) return false
-            val host = uri.host?.trim()?.trimEnd('.')?.lowercase(Locale.ROOT) ?: return false
-            if (host.isEmpty()) return false
-            if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
-                return false
-            }
-            val stripped = host.removePrefix("[").removeSuffix("]")
-            if (isIpLiteral(stripped)) {
-                return try {
-                    isPublicAddress(InetAddress.getByName(stripped))
-                } catch (_: Exception) {
-                    false
-                }
+        /** 校验远程 LUT 地址：仅允许无凭据、非内网/回环域名的标准 HTTPS URL (#5/#29)。 */
+        internal fun isSafeRemoteUrl(url: String): Boolean {
+            if (url.length > 2048 || !url.startsWith("https://")) return false
+            if (url.any { it.isWhitespace() || it.isISOControl() }) return false
+            val uri = try { URI(url) } catch (_: Exception) { return false }
+            if (!uri.scheme.equals("https", ignoreCase = true)) return false
+            if (uri.userInfo != null) return false
+            val rawHost = uri.host ?: return false
+            val host = rawHost.trim().lowercase().removePrefix("[").removeSuffix("]")
+            if (host.isEmpty() || host.length > 255) return false
+            if (host == "localhost" || host.endsWith(".localhost") ||
+                host.endsWith(".local") || host.endsWith(".internal") ||
+                host == "metadata.google.internal"
+            ) return false
+            // Literal IP check without DNS lookup so offline config validation also blocks private IPs.
+            if (isIpLiteral(host)) {
+                val parsed = try { InetAddress.getByName(host) } catch (_: Exception) { return false }
+                if (!isPublicAddress(parsed)) return false
             }
             return true
-        }
-
-        private fun resolvesOnlyPublicAddresses(raw: String): Boolean {
-            val host = try { URI(raw).host } catch (_: Exception) { null } ?: return false
-            val addrs = try { InetAddress.getAllByName(host) } catch (_: Exception) { return false }
-            return addrs.isNotEmpty() && addrs.all { isPublicAddress(it) }
         }
 
         private fun isIpLiteral(host: String): Boolean {
             if (host.contains(':')) return true
-            val parts = host.split('.')
-            if (parts.size != 4) return false
-            return parts.all { p -> p.isNotEmpty() && p.length <= 3 && p.all { it.isDigit() } && (p.toIntOrNull() ?: -1) in 0..255 }
+            return host.all { it in '0'..'9' || it == '.' }
         }
 
         internal fun isPublicAddress(addr: InetAddress): Boolean {
-            if (addr.isAnyLocalAddress || addr.isLoopbackAddress || addr.isLinkLocalAddress ||
-                addr.isSiteLocalAddress || addr.isMulticastAddress) {
-                return false
-            }
-            when (addr) {
-                is Inet4Address -> {
-                    val b = addr.address
-                    val b0 = b[0].toInt() and 0xFF
-                    val b1 = b[1].toInt() and 0xFF
-                    if (b0 == 0 || b0 == 10 || b0 == 127) return false
-                    if (b0 == 100 && b1 in 64..127) return false // CGNAT 100.64.0.0/10
-                    if (b0 == 169 && b1 == 254) return false     // Link-local
-                    if (b0 == 172 && b1 in 16..31) return false  // Private
-                    if (b0 == 192 && b1 == 168) return false     // Private
-                    if (b0 >= 224) return false                  // Multicast / reserved
-                }
-                is Inet6Address -> {
-                    val b = addr.address
-                    val b0 = b[0].toInt() and 0xFF
-                    if ((b0 and 0xFE) == 0xFC) return false // ULA fc00::/7
-                    // IPv4-mapped IPv6 ::ffff:0:0/96
-                    val isV4Mapped = (0 until 10).all { b[it].toInt() == 0 } &&
-                        (b[10].toInt() and 0xFF) == 0xFF && (b[11].toInt() and 0xFF) == 0xFF
-                    if (isV4Mapped) {
-                        return isPublicAddress(InetAddress.getByAddress(b.copyOfRange(12, 16)))
-                    }
-                }
+            if (addr.isAnyLocalAddress || addr.isLoopbackAddress ||
+                addr.isLinkLocalAddress || addr.isSiteLocalAddress || addr.isMulticastAddress
+            ) return false
+            val bytes = addr.address
+            if (addr is Inet4Address && bytes.size == 4) {
+                val a = bytes[0].toInt() and 0xFF
+                val b = bytes[1].toInt() and 0xFF
+                if (a == 0 || a == 10 || a == 127) return false
+                if (a == 100 && b in 64..127) return false // CGNAT 100.64/10
+                if (a == 169 && b == 254) return false     // Link-local
+                if (a == 172 && b in 16..31) return false  // Private 172.16/12
+                if (a == 192 && b == 168) return false     // Private 192.168/16
+                if (a >= 224) return false                 // Multicast / reserved
+            } else if (addr is Inet6Address && bytes.size == 16) {
+                val b0 = bytes[0].toInt() and 0xFF
+                val b1 = bytes[1].toInt() and 0xFF
+                if ((b0 and 0xFE) == 0xFC) return false    // fc00::/7 ULA
+                if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return false
+                if (b0 == 0xFF) return false
             }
             return true
         }
+
+        private fun resolvesToPublicAddresses(url: String): Boolean = try {
+            val host = URI(url).host?.removePrefix("[")?.removeSuffix("]") ?: return false
+            val addrs = InetAddress.getAllByName(host)
+            addrs.isNotEmpty() && addrs.all { isPublicAddress(it) }
+        } catch (_: Exception) {
+            false
+        }
+
+        /** 生成唯一临时文件名，避免多实例或重入下载竞争写同一 `.part` 文件导致截断损坏。 */
+        internal fun createTempDownloadFile(dir: File, digest: String): File =
+            File.createTempFile("$digest.", ".part", dir)
     }
 }

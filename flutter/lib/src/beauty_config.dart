@@ -23,10 +23,10 @@ enum LiveBeautyColorFilter {
   }
 }
 
-/// Immutable cross-platform snapshot of all 40+ Live Beauty parameters.
+/// Immutable cross-platform snapshot of all 87 Live Beauty parameters.
 ///
 /// Matches Android `io.bebebus.livebeauty.VideoEffectsConfig` and iOS
-/// `FLTVideoEffects` dictionary keys 1-to-1.
+/// `FLTVideoEffects` / `FLTLiveBeautyMetalEngine` dictionary keys 1-to-1.
 @immutable
 class LiveBeautyConfig {
   const LiveBeautyConfig({
@@ -88,9 +88,35 @@ class LiveBeautyConfig {
     this.contactLens = 0.0,
     this.contactLensStyle = 'hazel',
     this.catchlight = 0.0,
+    this.relight = 0.0,
+    this.relightStyle = 'natural',
+    this.oilControl = 0.0,
+    this.neckTone = 0.0,
+    this.ambientMakeupBlend = 0.5,
+    this.matteTemporal = 0.6,
+    this.blemishRemove = 0.0,
+    this.performanceTier = 'auto',
+    this.virtualBgPreset = 'none',
+    this.virtualBgImagePath = '',
+    this.virtualBgVideoPath = '',
+    this.virtualBgStrength = 1.0,
+    this.chromaKeyEnabled = false,
+    this.chromaKeyColor = 'green',
+    this.chromaKeySimilarity = 0.38,
+    this.chromaKeySmoothness = 0.12,
+    this.chromaKeyDespill = 0.75,
+    this.gestureEffects = false,
+    this.arAccessory = 'none',
+    this.arExpressionTrigger = true,
+    this.maxFaces = 1,
     this.hairDye = 0.0,
     this.hairDyeColor = 'milk_tea_brown',
     this.hairShine = 0.0,
+    this.bloom = 0.0,
+    this.filmGrain = 0.0,
+    this.colorTemp = 0.0,
+    this.colorTint = 0.0,
+    this.autoWhiteBalance = 0.0,
   });
 
   final bool enabled;
@@ -163,9 +189,43 @@ class LiveBeautyConfig {
   final double contactLens;
   final String contactLensStyle;
   final double catchlight;
+
+  // v3.0-v3.9 studio relight, skin/neck pro retouch & performance tier
+  final double relight;
+  final String relightStyle;
+  final double oilControl;
+  final double neckTone;
+  final double ambientMakeupBlend;
+  final double matteTemporal;
+  final double blemishRemove;
+  final String performanceTier;
+
+  // Virtual background, chroma key, 3D AR accessories, gestures & co-streaming
+  final String virtualBgPreset;
+  final String virtualBgImagePath;
+  final String virtualBgVideoPath;
+  final double virtualBgStrength;
+  final bool chromaKeyEnabled;
+  final String chromaKeyColor;
+  final double chromaKeySimilarity;
+  final double chromaKeySmoothness;
+  final double chromaKeyDespill;
+  final bool gestureEffects;
+  final String arAccessory;
+  final bool arExpressionTrigger;
+  final int maxFaces;
+
+  // Real-time salon hair dye & shine
   final double hairDye;
   final String hairDyeColor;
   final double hairShine;
+
+  // Cinematic atmosphere & CIE CAT02 white balance
+  final double bloom;
+  final double filmGrain;
+  final double colorTemp;
+  final double colorTint;
+  final double autoWhiteBalance;
 
   /// Official live demo & on-device experience testbed powered by this SDK.
   static const String demoSiteUrl = 'https://dh.video';
@@ -241,6 +301,55 @@ class LiveBeautyConfig {
     'cool_black',
     'caramel_copper',
   };
+
+  static const Set<String> relightStyles = <String>{
+    'natural',
+    'studio_softbox',
+    'butterfly',
+    'rembrandt',
+  };
+
+  static const Set<String> performanceTiers = <String>{
+    'auto',
+    'lite',
+    'standard',
+    'ultra',
+  };
+
+  static const Set<String> virtualBgPresets = <String>{
+    'none',
+    'studio_warm',
+    'cyber_neon',
+    'cream_room',
+    'minimal_slate',
+    'aurora_motion',
+    'custom',
+    'custom_video',
+  };
+
+  static const Set<String> chromaKeyColors = <String>{
+    'green',
+    'blue',
+  };
+
+  static const Set<String> arAccessories = <String>{
+    'none',
+    'sunglasses',
+    'bunny_ears',
+    'star_crown',
+    'angel_halo',
+  };
+
+  /// Validates an empty string or an absolute local sandbox media path without NUL or `..`.
+  static bool isValidLocalMediaPath(String path) {
+    if (path.isEmpty) {
+      return true;
+    }
+    if (path.length > 1024 || !path.startsWith('/') || path.contains('\x00')) {
+      return false;
+    }
+    return !path.split('/').contains('..');
+  }
 
   /// Builds an `asset://luts/<id>.png` URI for a bundled 3D LUT.
   static String assetLutUrl(String id) {
@@ -440,6 +549,12 @@ class LiveBeautyConfig {
       }
     }
 
+    void range(String name, double v, double min, double max) {
+      if (!v.isFinite || v < min || v > max) {
+        throw RangeError.value(v, name, 'Must be finite and in [$min, $max]');
+      }
+    }
+
     unit('smoothing', smoothing);
     unit('brightness', brightness);
     unit('sharpness', sharpness);
@@ -485,11 +600,43 @@ class LiveBeautyConfig {
     unit('highlight', highlight);
     unit('contactLens', contactLens);
     unit('catchlight', catchlight);
+    unit('relight', relight);
+    unit('oilControl', oilControl);
+    unit('neckTone', neckTone);
+    unit('ambientMakeupBlend', ambientMakeupBlend);
+    unit('matteTemporal', matteTemporal);
+    unit('blemishRemove', blemishRemove);
+    unit('virtualBgStrength', virtualBgStrength);
+    range('chromaKeySimilarity', chromaKeySimilarity, 0.05, 0.95);
+    range('chromaKeySmoothness', chromaKeySmoothness, 0.01, 0.80);
+    unit('chromaKeyDespill', chromaKeyDespill);
+    if (maxFaces < 1 || maxFaces > 2) {
+      throw RangeError.value(maxFaces, 'maxFaces', 'Must be 1 or 2');
+    }
     unit('hairDye', hairDye);
     unit('hairShine', hairShine);
+    unit('bloom', bloom);
+    unit('filmGrain', filmGrain);
+    signed('colorTemp', colorTemp);
+    signed('colorTint', colorTint);
+    unit('autoWhiteBalance', autoWhiteBalance);
 
     if (!isValidLutUrl(lutUrl)) {
       throw ArgumentError.value(lutUrl, 'lutUrl', 'Invalid LUT URL');
+    }
+    if (!isValidLocalMediaPath(virtualBgImagePath)) {
+      throw ArgumentError.value(
+        virtualBgImagePath,
+        'virtualBgImagePath',
+        'Invalid local media path',
+      );
+    }
+    if (!isValidLocalMediaPath(virtualBgVideoPath)) {
+      throw ArgumentError.value(
+        virtualBgVideoPath,
+        'virtualBgVideoPath',
+        'Invalid local media path',
+      );
     }
     allow('lipstickColor', lipstickColor, lipstickColors);
     allow('lipstickFinish', lipstickFinish, lipstickFinishes);
@@ -499,6 +646,11 @@ class LiveBeautyConfig {
     allow('eyebrowColor', eyebrowColor, eyebrowColors);
     allow('eyeshadowColor', eyeshadowColor, eyeshadowColors);
     allow('contactLensStyle', contactLensStyle, contactLensStyles);
+    allow('relightStyle', relightStyle, relightStyles);
+    allow('performanceTier', performanceTier, performanceTiers);
+    allow('virtualBgPreset', virtualBgPreset, virtualBgPresets);
+    allow('chromaKeyColor', chromaKeyColor, chromaKeyColors);
+    allow('arAccessory', arAccessory, arAccessories);
     allow('hairDyeColor', hairDyeColor, hairDyeColors);
   }
 
@@ -562,9 +714,35 @@ class LiveBeautyConfig {
       'contactLens': contactLens,
       'contactLensStyle': contactLensStyle,
       'catchlight': catchlight,
+      'relight': relight,
+      'relightStyle': relightStyle,
+      'oilControl': oilControl,
+      'neckTone': neckTone,
+      'ambientMakeupBlend': ambientMakeupBlend,
+      'matteTemporal': matteTemporal,
+      'blemishRemove': blemishRemove,
+      'performanceTier': performanceTier,
+      'virtualBgPreset': virtualBgPreset,
+      'virtualBgImagePath': virtualBgImagePath,
+      'virtualBgVideoPath': virtualBgVideoPath,
+      'virtualBgStrength': virtualBgStrength,
+      'chromaKeyEnabled': chromaKeyEnabled,
+      'chromaKeyColor': chromaKeyColor,
+      'chromaKeySimilarity': chromaKeySimilarity,
+      'chromaKeySmoothness': chromaKeySmoothness,
+      'chromaKeyDespill': chromaKeyDespill,
+      'gestureEffects': gestureEffects,
+      'arAccessory': arAccessory,
+      'arExpressionTrigger': arExpressionTrigger,
+      'maxFaces': maxFaces,
       'hairDye': hairDye,
       'hairDyeColor': hairDyeColor,
       'hairShine': hairShine,
+      'bloom': bloom,
+      'filmGrain': filmGrain,
+      'colorTemp': colorTemp,
+      'colorTint': colorTint,
+      'autoWhiteBalance': autoWhiteBalance,
     };
   }
 
@@ -600,6 +778,20 @@ class LiveBeautyConfig {
         return v;
       }
       throw ArgumentError.value(v, key, 'Expected string value');
+    }
+
+    int intOr(String key, [int? fallback]) {
+      if (!map.containsKey(key) && fallback != null) {
+        return fallback;
+      }
+      final Object? v = map[key];
+      if (v is int) {
+        return v;
+      }
+      if (v is num && v.isFinite && v.truncateToDouble() == v.toDouble()) {
+        return v.toInt();
+      }
+      throw ArgumentError.value(v, key, 'Expected integer value');
     }
 
     final LiveBeautyConfig parsed = LiveBeautyConfig(
@@ -661,9 +853,35 @@ class LiveBeautyConfig {
       contactLens: numOr('contactLens', 0.0),
       contactLensStyle: strOr('contactLensStyle', 'hazel'),
       catchlight: numOr('catchlight', 0.0),
+      relight: numOr('relight', 0.0),
+      relightStyle: strOr('relightStyle', 'natural'),
+      oilControl: numOr('oilControl', 0.0),
+      neckTone: numOr('neckTone', 0.0),
+      ambientMakeupBlend: numOr('ambientMakeupBlend', 0.5),
+      matteTemporal: numOr('matteTemporal', 0.6),
+      blemishRemove: numOr('blemishRemove', 0.0),
+      performanceTier: strOr('performanceTier', 'auto'),
+      virtualBgPreset: strOr('virtualBgPreset', 'none'),
+      virtualBgImagePath: strOr('virtualBgImagePath', ''),
+      virtualBgVideoPath: strOr('virtualBgVideoPath', ''),
+      virtualBgStrength: numOr('virtualBgStrength', 1.0),
+      chromaKeyEnabled: boolOr('chromaKeyEnabled', false),
+      chromaKeyColor: strOr('chromaKeyColor', 'green'),
+      chromaKeySimilarity: numOr('chromaKeySimilarity', 0.38),
+      chromaKeySmoothness: numOr('chromaKeySmoothness', 0.12),
+      chromaKeyDespill: numOr('chromaKeyDespill', 0.75),
+      gestureEffects: boolOr('gestureEffects', false),
+      arAccessory: strOr('arAccessory', 'none'),
+      arExpressionTrigger: boolOr('arExpressionTrigger', true),
+      maxFaces: intOr('maxFaces', 1),
       hairDye: numOr('hairDye', 0.0),
       hairDyeColor: strOr('hairDyeColor', 'milk_tea_brown'),
       hairShine: numOr('hairShine', 0.0),
+      bloom: numOr('bloom', 0.0),
+      filmGrain: numOr('filmGrain', 0.0),
+      colorTemp: numOr('colorTemp', 0.0),
+      colorTint: numOr('colorTint', 0.0),
+      autoWhiteBalance: numOr('autoWhiteBalance', 0.0),
     );
     parsed.validate();
     return parsed;
@@ -728,9 +946,35 @@ class LiveBeautyConfig {
     double? contactLens,
     String? contactLensStyle,
     double? catchlight,
+    double? relight,
+    String? relightStyle,
+    double? oilControl,
+    double? neckTone,
+    double? ambientMakeupBlend,
+    double? matteTemporal,
+    double? blemishRemove,
+    String? performanceTier,
+    String? virtualBgPreset,
+    String? virtualBgImagePath,
+    String? virtualBgVideoPath,
+    double? virtualBgStrength,
+    bool? chromaKeyEnabled,
+    String? chromaKeyColor,
+    double? chromaKeySimilarity,
+    double? chromaKeySmoothness,
+    double? chromaKeyDespill,
+    bool? gestureEffects,
+    String? arAccessory,
+    bool? arExpressionTrigger,
+    int? maxFaces,
     double? hairDye,
     String? hairDyeColor,
     double? hairShine,
+    double? bloom,
+    double? filmGrain,
+    double? colorTemp,
+    double? colorTint,
+    double? autoWhiteBalance,
   }) {
     return LiveBeautyConfig(
       enabled: enabled ?? this.enabled,
@@ -791,9 +1035,35 @@ class LiveBeautyConfig {
       contactLens: contactLens ?? this.contactLens,
       contactLensStyle: contactLensStyle ?? this.contactLensStyle,
       catchlight: catchlight ?? this.catchlight,
+      relight: relight ?? this.relight,
+      relightStyle: relightStyle ?? this.relightStyle,
+      oilControl: oilControl ?? this.oilControl,
+      neckTone: neckTone ?? this.neckTone,
+      ambientMakeupBlend: ambientMakeupBlend ?? this.ambientMakeupBlend,
+      matteTemporal: matteTemporal ?? this.matteTemporal,
+      blemishRemove: blemishRemove ?? this.blemishRemove,
+      performanceTier: performanceTier ?? this.performanceTier,
+      virtualBgPreset: virtualBgPreset ?? this.virtualBgPreset,
+      virtualBgImagePath: virtualBgImagePath ?? this.virtualBgImagePath,
+      virtualBgVideoPath: virtualBgVideoPath ?? this.virtualBgVideoPath,
+      virtualBgStrength: virtualBgStrength ?? this.virtualBgStrength,
+      chromaKeyEnabled: chromaKeyEnabled ?? this.chromaKeyEnabled,
+      chromaKeyColor: chromaKeyColor ?? this.chromaKeyColor,
+      chromaKeySimilarity: chromaKeySimilarity ?? this.chromaKeySimilarity,
+      chromaKeySmoothness: chromaKeySmoothness ?? this.chromaKeySmoothness,
+      chromaKeyDespill: chromaKeyDespill ?? this.chromaKeyDespill,
+      gestureEffects: gestureEffects ?? this.gestureEffects,
+      arAccessory: arAccessory ?? this.arAccessory,
+      arExpressionTrigger: arExpressionTrigger ?? this.arExpressionTrigger,
+      maxFaces: maxFaces ?? this.maxFaces,
       hairDye: hairDye ?? this.hairDye,
       hairDyeColor: hairDyeColor ?? this.hairDyeColor,
       hairShine: hairShine ?? this.hairShine,
+      bloom: bloom ?? this.bloom,
+      filmGrain: filmGrain ?? this.filmGrain,
+      colorTemp: colorTemp ?? this.colorTemp,
+      colorTint: colorTint ?? this.colorTint,
+      autoWhiteBalance: autoWhiteBalance ?? this.autoWhiteBalance,
     );
   }
 

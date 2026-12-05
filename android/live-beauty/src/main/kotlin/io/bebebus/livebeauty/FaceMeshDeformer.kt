@@ -258,6 +258,8 @@ internal class FaceMeshDeformer {
         val sFaceNarrow = params.faceNarrow.coerceIn(0f, 1f) * faceMod
         val sFaceSmall = params.faceSmall.coerceIn(0f, 1f) * symFaceMod
         val sCheekbone = params.cheekboneSlim.coerceIn(0f, 1f) * faceMod
+        // 纵向防拉长比例补偿：纯横向瘦脸/窄脸会拉高脸长宽比、显头长；温和微收上下轮廓且不压扁五官。
+        val antiLong = (sFaceSlim * 0.85f + sFaceNarrow * 0.55f).coerceIn(0f, 1f) * yawWeight
         val sChin = params.chinShape.coerceIn(-1f, 1f) * symFaceMod
         val sForehead = params.foreheadShape.coerceIn(-1f, 1f) * symFaceMod
         val sCranial = params.cranialTop.coerceIn(0f, 1f) * symFaceMod
@@ -325,30 +327,37 @@ internal class FaceMeshDeformer {
             val outerGate = 1f - smoothstep(1.35f, 2.10f, xi)
             val vertGuard = 1f - smoothstep(0.95f, 1.32f, -dv)
             val eta = innerGate * outerGate
-            if (eta <= 1e-5f) return 0f to 0f
 
             var frac = 0f
             var liftV = 0f
-            if (sFaceSlim > 0f) {
-                val slimVert = smoothstep(-1.18f, -0.76f, dv) * (1f - smoothstep(0.15f, 0.42f, dv))
-                frac += sFaceSlim * 0.068f * slimVert
+            if (eta > 1e-5f) {
+                if (sFaceSlim > 0f) {
+                    val slimVert = smoothstep(-1.18f, -0.76f, dv) * (1f - smoothstep(0.15f, 0.42f, dv))
+                    frac += sFaceSlim * 0.068f * slimVert
+                }
+                if (sVFace > 0f) {
+                    val vVert = gaussian(dv, -0.58f, 0.48f) * vertGuard
+                    frac += sVFace * 0.068f * vVert
+                    liftV += sVFace * 0.012f * fh * sideW * eta * vVert
+                }
+                if (sFaceNarrow > 0f) {
+                    frac += sFaceNarrow * 0.065f * gaussian(dv, -0.05f, 0.68f)
+                }
+                if (sCheekbone > 0f) {
+                    frac += sCheekbone * 0.070f * gaussian(dv, 0.06f, 0.36f) * smoothstep(-0.55f, -0.20f, dv) * vertGuard
+                }
+                frac *= symW * sideW * eta
+                val maxFrac = 0.115f * symW
+                if (frac > 0f && maxFrac > 1e-5f) {
+                    frac = (frac * maxFrac) / hypot(frac, maxFrac)
+                }
             }
-            if (sVFace > 0f) {
-                val vVert = gaussian(dv, -0.58f, 0.48f) * vertGuard
-                frac += sVFace * 0.068f * vVert
-                liftV += sVFace * 0.012f * fh * sideW * eta * vVert
+            if (antiLong > 1e-4f && outerGate > 1e-5f) {
+                val lowerW = smoothstep(-0.25f, -0.95f, dv) * vertGuard
+                val upperW = smoothstep(0.35f, 1.05f, dv) * (1f - smoothstep(1.25f, 1.85f, dv))
+                liftV += antiLong * outerGate * fh * (0.036f * lowerW - 0.038f * upperW)
             }
-            if (sFaceNarrow > 0f) {
-                frac += sFaceNarrow * 0.065f * gaussian(dv, -0.05f, 0.68f)
-            }
-            if (sCheekbone > 0f) {
-                frac += sCheekbone * 0.070f * gaussian(dv, 0.06f, 0.36f) * smoothstep(-0.55f, -0.20f, dv) * vertGuard
-            }
-            frac *= symW * sideW * eta
-            val maxFrac = 0.115f * symW
-            if (frac > 0f && maxFrac > 1e-5f) {
-                frac = (frac * maxFrac) / hypot(frac, maxFrac)
-            }
+            if (frac <= 1e-6f && abs(liftV) <= 1e-6f) return 0f to 0f
             val sgn = 2f * sideBlend - 1f
             val cDu = -sgn * wSide * frac
             return (cDu * ux + liftV * vx) to (cDu * uy + liftV * vy)

@@ -28,6 +28,9 @@ internal class LutPass {
     /** 上传 LUT（调用方保证 512×512 ARGB_8888），之后 [loadedUrl] = [url]。不回收位图。 */
     fun upload(url: String, bitmap: Bitmap) {
         check(bitmap.width == SIZE && bitmap.height == SIZE)
+        // v3.9.6 (gpuperf-d1 P1): 先清掉上游可能残留的 GL 错误，避免非 LUT 引起的错误永久污染 lutHealthy。
+        var drained = 0
+        while (glGetError() != GL_NO_ERROR && drained++ < 16) Unit
         if (lutTexture == 0) {
             val ids = IntArray(1); glGenTextures(1, ids, 0); lutTexture = ids[0]
         }

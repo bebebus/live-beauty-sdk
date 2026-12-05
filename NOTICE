@@ -7,16 +7,30 @@ This product includes software developed at Bebebus (https://github.com/bebebus/
 Third-Party Attributions (Apache License 2.0)
 ================================================================================
 
-1. Google MediaPipe Tasks Vision & Bundled TFLite/Task Models
+1. Google MediaPipe Tasks Vision & Bundled TFLite/Task/ONNX Models
    - Website: https://developers.google.com/mediapipe
    - Repository: https://github.com/google-ai-edge/mediapipe
    - License: Apache License 2.0 (see flutter/licenses/MediaPipe-LICENSE.txt)
    - Bundled models:
-     * face_landmarker.task
-     * pose_landmarker_lite.task
-     * selfie_segmenter.tflite
-     * hair_segmenter.tflite
+     * face_landmarker.task (Android & iOS)
+     * pose_landmarker_lite.task (Android)
+     * selfie_segmenter.tflite (Android)
+     * hair_segmenter.tflite (Android)
+     * hand_landmarker.task (Android)
+     * selfie_multiclass_256x256_int8.onnx (Android, quantized from MediaPipe selfie_multiclass_256x256)
+     * selfie_multiclass_256x256.tflite (iOS)
 
 2. PixPark GPUPixel (Canonical Face UV Topology Reference)
    - Repository: https://github.com/pixpark/gpupixel
    - License: Apache License 2.0 (see flutter/licenses/GPUPixel-LICENSE.txt)
+
+3. MODNet MobileNetV2 (Portrait Matting Fallback Model)
+   - Repository: https://github.com/ZHKKKe/MODNet
+   - Quantized ONNX source: https://huggingface.co/Xenova/modnet
+   - License: Apache License 2.0
+   - Bundled model:
+     * modnet_mobilenetv2_int8.onnx (Android)
+
+4. Microsoft ONNX Runtime (Android CPU Inference Runtime)
+   - Repository: https://github.com/microsoft/onnxruntime
+   - License: MIT License
