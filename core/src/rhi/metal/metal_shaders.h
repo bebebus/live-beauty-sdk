@@ -62,11 +62,14 @@ inline float3 softLightBlend(float3 b, float3 s) {
 }
 
 inline float3 fitGamut(float3 c, float y) {
+    // v3.9.16 (#13): Clamp target luminance and chroma scale to [0, 1] so rounding or sculpt peaks never invert chroma.
+    y = clamp(y, 0.0f, 1.0f);
     float hi = max(max(c.r, c.g), c.b);
     float lo = min(min(c.r, c.g), c.b);
     float s = 1.0f;
     if (hi > 1.0f) s = min(s, (1.0f - y) / max(hi - y, 0.0001f));
     if (lo < 0.0f) s = min(s, y / max(y - lo, 0.0001f));
+    s = clamp(s, 0.0f, 1.0f);
     return float3(y) + (c - float3(y)) * s;
 }
 
@@ -1011,8 +1014,9 @@ fragment float4 fs_composite_pro(QuadOut in [[stage_in]],
         float a = liftA * shadowGate * hiRoll;
         float y2 = y0 * (1.0f + a) / (1.0f + a * y0);
         if (sculpt != 0.0f) {
-            float s = 0.5f + sculpt;
-            y2 = (1.0f - 2.0f * s) * y2 * y2 + 2.0f * s * y2;
+            // v3.9.16 (#13): Keep s in [0, 1] so quadratic tone curve stays monotone and y2 <= 1.0.
+            float s = clamp(0.5f + sculpt, 0.0f, 1.0f);
+            y2 = clamp((1.0f - 2.0f * s) * y2 * y2 + 2.0f * s * y2, 0.0f, 1.0f);
         }
         color *= y2 / y1;
         if (uTone.x > 0.0f) {

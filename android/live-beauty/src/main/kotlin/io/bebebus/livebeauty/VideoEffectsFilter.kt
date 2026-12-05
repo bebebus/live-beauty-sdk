@@ -119,7 +119,7 @@ class VideoEffectsFilter(
         synchronized(loadReportLock) { lastReportedEngineLoad = level }
     }
     internal fun reportLoadLevelForTest(level: Int) { reportLoadLevel(level) }
-    private var engineHealthy = true // 外部引擎故障只回退自研管线。
+    @Volatile private var engineHealthy = true // 外部引擎故障只回退自研管线。
     private val engineSync = EngineConfigSync() // 仅 GL 线程：外部引擎参数按快照引用对账。
     private val engineStamps = EngineStamps() // 仅 GL 线程：最近几个相机帧时间戳，按引擎输出延迟取内容时间。
     private var lastWorkNs = Long.MAX_VALUE // 仅 GL 线程：上一帧 draw 的耗时，预热调度用。
@@ -366,15 +366,19 @@ class VideoEffectsFilter(
         originalRetried = false
         use(if (healthy) composite else original)
         engineFactory?.let { factory ->
+            var created: BeautyEngine? = null
             try {
                 // 只建引擎并发布引用；参数由第一帧 drawEngine 按快照对账配置（configure 只在 GL 线程调用）。
-                val created = factory()
+                created = factory()
                 created.onGlCreated(context)
                 if (savedEnginePacing != null) {
                     try { created.restorePacingState(savedEnginePacing) } catch (_: Exception) {}
                 }
                 engine = created
-            } catch (_: Exception) { engineHealthy = false; engine = null }
+            } catch (_: Exception) {
+                created?.let { try { it.onGlReleased(true) } catch (_: Exception) {} }
+                failExternalEngine(config)
+            }
         }
         if (engine != null && engineHealthy) {
             lutLoader.clearPending()
@@ -1386,6 +1390,12 @@ class VideoEffectsFilter(
         engine?.let { try { it.onHostDetached() } catch (_: Exception) {} }
     }
 
+    /** v3.10.1 (#35): Terminal teardown when host permanently disposes this filter. */
+    fun destroy() {
+        release()
+        lutLoader.release()
+    }
+
     /** 本帧取到的票交给各自的 worker（共享小图已读回暂存区）；提交失败的票作废并按各自的故障停用。 */
     private fun submit(
         faceTicket: FaceTrackingState.Ticket?, bodyTicket: BodyTrackingState.Ticket?, segTicket: MaskTrackingState.Ticket?,
@@ -1492,7 +1502,7 @@ class VideoEffectsFilter(
         setDeferred(false); clearStaged()
         makeupPending = false
         lastProcessing = true
-        val configured = try { engineSync.sync(external, value); true } catch (_: Exception) { engineHealthy = false; false }
+        val configured = try { engineSync.sync(external, value); true } catch (_: Exception) { failExternalEngine(value); false }
         if (!configured) {
             // v3.9.13 (#33): Roll back lastFrameStamp/Time so fallback drawFilter() still sees newFrame=true.
             lastFrameStamp = prevFrameStamp
@@ -1503,7 +1513,7 @@ class VideoEffectsFilter(
         val rendered = try {
             external.processToFbo(previousTexId, width, height, stamp, dstFbo)
         } catch (_: Exception) {
-            engineHealthy = false
+            failExternalEngine(value)
             false
         }
         if (rendered) {
@@ -1531,7 +1541,7 @@ class VideoEffectsFilter(
         setDeferred(false); clearStaged()
         makeupPending = false
         lastProcessing = active
-        val configured = try { engineSync.sync(external, value); true } catch (_: Exception) { engineHealthy = false; false }
+        val configured = try { engineSync.sync(external, value); true } catch (_: Exception) { failExternalEngine(value); false }
         try { external.setHostLoadLevel(tier) } catch (_: Exception) {}
         if (newFrame && stamp != 0L) engineStamps.push(stamp)
         var input = previousTexId
@@ -1540,7 +1550,7 @@ class VideoEffectsFilter(
             try {
                 input = external.process(previousTexId, width, height, stamp)
                 latency = external.latencyFrames.coerceIn(0, EngineStamps.MAX_LATENCY_FRAMES)
-            } catch (_: Exception) { engineHealthy = false; input = previousTexId; latency = 0 }
+            } catch (_: Exception) { failExternalEngine(value); input = previousTexId; latency = 0 }
         } else if (configured && value.enabled && value.compareOriginal) {
             try {
                 input = external.passthrough(previousTexId, width, height, stamp)
@@ -1575,6 +1585,23 @@ class VideoEffectsFilter(
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D, input)
         glUniform1i(sampler, 0)
+    }
+
+    /**
+     * v3.10.1 (#34): Permanently fall back from external C++ beauty engine to legacy pipeline
+     * on the GL thread, releasing external GPU/worker resources and re-triggering outer LUT loading.
+     */
+    private fun failExternalEngine(value: VideoEffectsConfig) {
+        engineHealthy = false
+        val failed = engine
+        engine = null
+        engineSync.reset()
+        engineStamps.reset()
+        engineDirectRendered = false
+        failed?.let { try { it.onGlReleased(true) } catch (_: Exception) {} }
+        if (value.enabled && value.lutUrl.isNotBlank()) {
+            lutLoader.request(value.lutUrl)
+        }
     }
 
     /**

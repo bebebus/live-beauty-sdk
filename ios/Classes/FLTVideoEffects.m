@@ -422,6 +422,7 @@ static CMSampleBufferRef FLTCreateAudioSampleWithShiftedPts(CMSampleBufferRef sa
     NSUInteger _lastMetalGeneration;
     int64_t _lastMetalReclaimMs;
     _Atomic(BOOL) _inBackground;
+    _Atomic(BOOL) _backgroundStateExplicit;
     id<NSObject> _resignObserver;
     id<NSObject> _bgObserver;
     id<NSObject> _activeObserver;
@@ -436,28 +437,40 @@ static CMSampleBufferRef FLTCreateAudioSampleWithShiftedPts(CMSampleBufferRef sa
         }
 #endif
         atomic_init(&_inBackground, initBg);
+        atomic_init(&_backgroundStateExplicit, NO);
 #if TARGET_OS_IPHONE
         __weak FLTVideoEffects *weakSelf = self;
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         _resignObserver = [nc addObserverForName:UIApplicationWillResignActiveNotification
                                           object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
             FLTVideoEffects *s = weakSelf;
-            if (s) atomic_store_explicit(&s->_inBackground, YES, memory_order_release);
+            if (s) {
+                atomic_store_explicit(&s->_backgroundStateExplicit, YES, memory_order_release);
+                atomic_store_explicit(&s->_inBackground, YES, memory_order_release);
+            }
         }];
         _bgObserver = [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
                                       object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
             FLTVideoEffects *s = weakSelf;
-            if (s) atomic_store_explicit(&s->_inBackground, YES, memory_order_release);
+            if (!s) return;
+            atomic_store_explicit(&s->_backgroundStateExplicit, YES, memory_order_release);
+            atomic_store_explicit(&s->_inBackground, YES, memory_order_release);
+            // v3.10.1 (#5): Drain any in-flight CoreImage/Metal render before DidEnterBackground returns.
+            @synchronized(s) {
+            }
         }];
         _activeObserver = [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                                           object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
             FLTVideoEffects *s = weakSelf;
-            if (s) atomic_store_explicit(&s->_inBackground, NO, memory_order_release);
+            if (s) {
+                atomic_store_explicit(&s->_backgroundStateExplicit, YES, memory_order_release);
+                atomic_store_explicit(&s->_inBackground, NO, memory_order_release);
+            }
         }];
         if (![NSThread isMainThread]) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 FLTVideoEffects *s = weakSelf;
-                if (!s) return;
+                if (!s || atomic_load_explicit(&s->_backgroundStateExplicit, memory_order_acquire)) return;
                 BOOL bg = ([UIApplication sharedApplication].applicationState != UIApplicationStateActive);
                 atomic_store_explicit(&s->_inBackground, bg, memory_order_release);
             });
@@ -494,6 +507,7 @@ static CMSampleBufferRef FLTCreateAudioSampleWithShiftedPts(CMSampleBufferRef sa
     return atomic_load_explicit(&_inBackground, memory_order_acquire);
 }
 - (void)setBackgrounded:(BOOL)backgrounded {
+    atomic_store_explicit(&_backgroundStateExplicit, YES, memory_order_release);
     atomic_store_explicit(&_inBackground, backgrounded, memory_order_release);
 }
 - (BOOL)isEffectiveBackgrounded {
@@ -521,6 +535,10 @@ static BOOL FLTIsBlockedHost(NSString *host) {
     NSString *lower = [host lowercaseString];
     if ([lower hasPrefix:@"["] && [lower hasSuffix:@"]"] && lower.length > 2) {
         lower = [lower substringWithRange:NSMakeRange(1, lower.length - 2)];
+    }
+    // v3.10.1 (#31): Strip trailing FQDN dots so "localhost." / "foo.local." / "metadata.google.internal." cannot bypass SSRF checks.
+    while ([lower hasSuffix:@"."]) {
+        lower = [lower substringToIndex:lower.length - 1];
     }
     if (lower.length == 0) return YES;
     if ([lower isEqualToString:@"localhost"] ||
@@ -624,6 +642,14 @@ static BOOL FLTIsBlockedHost(NSString *host) {
             !isfinite([maxFacesVal doubleValue])) return NO;
         double mf = [maxFacesVal doubleValue];
         if (mf != floor(mf) || mf < 1 || mf > 2) return NO;
+    }
+    id frameDelayVal = values[@"frameDelayFrames"];
+    if (frameDelayVal) {
+        if (![frameDelayVal isKindOfClass:NSNumber.class] ||
+            CFGetTypeID((__bridge CFTypeRef)frameDelayVal) == CFBooleanGetTypeID() ||
+            !isfinite([frameDelayVal doubleValue])) return NO;
+        double fd = [frameDelayVal doubleValue];
+        if (fd != floor(fd) || fd < 0 || fd > 4) return NO;
     }
     id lutVal = values[@"lutUrl"];
     if (lutVal) {
@@ -894,9 +920,9 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
 
         // 优先走统一 C++17 Metal 后端（v3.0 全特性）；仅未注入或未就绪时才走 Core Image 基线。
         if (metalReady && input) {
-            // v3.9.14 (#4): While backgrounded/resigning active, drop frame cleanly (return NULL) instead of
-            // returning raw camera sample so real-room / unretouched frames NEVER leak to RTMP or App Switcher.
-            if ([metal respondsToSelector:@selector(isBackgrounded)] && metal.isBackgrounded) {
+            // v3.9.14 (#4) + v3.10.1 (#5): While backgrounded/resigning active, drop frame cleanly (return NULL)
+            // instead of returning raw camera sample so real-room / unretouched frames NEVER leak.
+            if ([self isEffectiveBackgrounded]) {
                 _activeFrameDelayFrames = 0;
                 return NULL;
             }
@@ -1014,9 +1040,9 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
                 if (mFormat) CFRelease(mFormat);
                 CVPixelBufferRelease(metalOut);
             }
-            // v3.9.14 (#4): If Metal returned NULL because the app entered background concurrently,
+            // v3.9.14 (#4) + v3.10.1 (#5): If Metal returned NULL because the app entered background concurrently,
             // drop the frame cleanly without incrementing _consecutiveFailures or leaking raw video.
-            if ([metal respondsToSelector:@selector(isBackgrounded)] && metal.isBackgrounded) {
+            if ([self isEffectiveBackgrounded]) {
                 _activeFrameDelayFrames = 0;
                 return NULL;
             }
@@ -1038,13 +1064,19 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
         CMVideoFormatDescriptionRef format = NULL;
         CMSampleBufferRef processed = NULL;
         BOOL permanent = NO;
+        BOOL abortedForBg = NO;
         // 预期内的失败（池超阈值、格式/样本创建失败等）一律 break 出 do/while，不用 @throw 做控制流：
         // 插件未开 -fobjc-arc-exceptions，异常离开作用域时 ARC 不释放强引用局部变量（limits、image 及其持有的相机缓冲），
         // 而池超阈值是会连续重复的常规丢帧路径。@try 只兜底 Core Image 意外抛出的异常（按瞬时故障计）。
         @try {
             do {
                 if (!input) break;
-                if (![self prepareRenderer]) { permanent = YES; break; }
+                if ([self isEffectiveBackgrounded]) { abortedForBg = YES; break; }
+                if (![self prepareRenderer]) {
+                    if ([self isEffectiveBackgrounded]) { abortedForBg = YES; }
+                    else { permanent = YES; }
+                    break;
+                }
                 size_t width = CVPixelBufferGetWidth(input), height = CVPixelBufferGetHeight(input);
                 if (!_pool || width != _width || height != _height) {
                     if (_pool) { CVPixelBufferPoolRelease(_pool); _pool = NULL; }
@@ -1068,6 +1100,7 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
                 CGRect extent = image.extent;
                 image = [FLTVideoEffects beautyImage:image configuration:config geometry:tracked ? state : NULL presence:presence];
                 if (!image) break;
+                if ([self isEffectiveBackgrounded]) { abortedForBg = YES; break; }
                 CVBufferPropagateAttachments(input, output);
                 [_context render:image toCVPixelBuffer:output bounds:extent colorSpace:NULL];
                 if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, output, &format) != noErr) break;
@@ -1087,6 +1120,11 @@ static CVPixelBufferRef FLTSolidBuffer(int side, uint8_t blue, uint8_t green, ui
         if (processed) {
             _consecutiveFailures = 0;
             return processed;
+        }
+        // v3.10.1 (#5): Background-induced abort must drop the frame cleanly rather than latching
+        // permanent failure or leaking an unretouched camera frame.
+        if (abortedForBg || [self isEffectiveBackgrounded]) {
+            return NULL;
         }
         // 永久故障或连续 30 帧瞬时故障：回原画并报告一次效果故障（不映射为断流）。
         if (permanent || ++_consecutiveFailures >= FLTMaxConsecutiveFailures) {

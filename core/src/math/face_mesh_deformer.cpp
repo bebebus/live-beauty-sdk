@@ -153,22 +153,36 @@ bool FaceMeshDeformer::deform(
     float presence, float steadyFace, float steadyEye,
     const Params& params,
     int64_t nowMs) {
-    if (!landmarks478x2 || !(aspect > 0.0f) || faceWidth < 0.03f || faceHeight < 0.03f) return false;
+    // v3.9.16 (#16): Use negated >= checks & std::isfinite so NaN/Inf inputs never poison temporal deformer state.
+    if (!landmarks478x2 || !std::isfinite(aspect) || !(aspect > 0.0f) ||
+        !std::isfinite(faceWidth) || !(faceWidth >= 0.03f) ||
+        !std::isfinite(faceHeight) || !(faceHeight >= 0.03f)) {
+        return false;
+    }
+    const float axisNorm = std::hypot(axisX, axisY);
+    if (!std::isfinite(axisNorm) || !(axisNorm >= 1e-4f)) return false;
+
+    leftWeight = detail::clampf(leftWeight, 0.0f, 1.0f);
+    rightWeight = detail::clampf(rightWeight, 0.0f, 1.0f);
+    yawWeight = detail::clampf(yawWeight, 0.0f, 1.0f);
+    presence = detail::clampf(presence, 0.0f, 1.0f);
+    steadyFace = detail::clampf(steadyFace, 0.0f, 1.0f);
+    steadyEye = detail::clampf(steadyEye, 0.0f, 1.0f);
 
     const bool temporal = (nowMs != kTimeInvalid);
     float dtMs = 0.0f;
     bool temporalFresh = true;
     if (temporal) {
-        if (temporalValid_ && lastNowMs_ != kTimeInvalid && nowMs >= lastNowMs_ &&
-            nowMs - lastNowMs_ <= kTemporalResetMs) {
-            dtMs = static_cast<float>(nowMs - lastNowMs_);
-            temporalFresh = false;
+        if (temporalValid_ && lastNowMs_ != kTimeInvalid && nowMs >= lastNowMs_) {
+            const uint64_t deltaMs = static_cast<uint64_t>(nowMs) - static_cast<uint64_t>(lastNowMs_);
+            if (deltaMs <= static_cast<uint64_t>(kTemporalResetMs)) {
+                dtMs = static_cast<float>(deltaMs);
+                temporalFresh = false;
+            }
         }
         lastNowMs_ = nowMs;
     }
 
-    const float axisNorm = std::hypot(axisX, axisY);
-    if (axisNorm < 1e-4f) return false;
     const float ux = axisX / axisNorm;
     const float uy = axisY / axisNorm;
     const float vx = -uy;

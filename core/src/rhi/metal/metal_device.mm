@@ -462,6 +462,9 @@ TextureId MetalDevice::createTexture2D(int width, int height, TextureFormat form
 void MetalDevice::updateTexture2D(TextureId tex, int width, int height, TextureFormat format, const uint8_t* pixels) {
     id<MTLTexture> mtlTex = unwrapMetalTexture(tex);
     if (!mtlTex || !pixels || width <= 0 || height <= 0) return;
+    // v3.9.16 (#21): Guard against Metal validation abort on private storage or out-of-bounds upload region.
+    if (mtlTex.storageMode == MTLStorageModePrivate) return;
+    if (static_cast<NSUInteger>(width) > mtlTex.width || static_cast<NSUInteger>(height) > mtlTex.height) return;
     const NSUInteger bpp = (format == TextureFormat::kR8) ? 1 : (format == TextureFormat::kRgba16f ? 8 : 4);
     [mtlTex replaceRegion:MTLRegionMake2D(0, 0, static_cast<NSUInteger>(width), static_cast<NSUInteger>(height))
               mipmapLevel:0
@@ -496,6 +499,10 @@ void MetalDevice::updateVertexBuffer(BufferId buf, const void* data, size_t byte
             std::memcpy(static_cast<uint8_t*>([slab contents]) + offset, data, byteSize);
             it->second.buf = slab;
             it->second.offset = offset;
+        } else {
+            // v3.9.16 (#21): Clear stale previous-frame slab slice on allocation failure so drawIndexed skips safely.
+            it->second.buf = nil;
+            it->second.offset = 0;
         }
         return;
     }
@@ -524,14 +531,21 @@ void MetalDevice::destroyBuffer(BufferId buf) {
 }
 
 void MetalDevice::beginPass(RenderTargetId rt, int viewportW, int viewportH, LoadOp loadOp, const Vec4& clearColor) {
-    if (!isReady()) return;
+    // v3.9.16 (#21): Validate viewport dimensions, close any nested encoder, and keep activeMtlFormat synced.
+    if (!isReady() || viewportW <= 0 || viewportH <= 0) return;
+    if (impl_->encoder) {
+        endPass();
+    }
     auto it = impl_->rts.find(rt);
     if (it == impl_->rts.end()) return;
     id<MTLTexture> targetTex = unwrapMetalTexture(it->second.texId);
     if (!targetTex) return;
-    impl_->activeMtlFormat = Impl::mtlFormatFor(it->second.format);
 
     id<MTLCommandBuffer> cb = impl_->ensureCmdBuf();
+    if (!cb) {
+        impl_->activeMtlFormat = MTLPixelFormatRGBA8Unorm;
+        return;
+    }
     MTLRenderPassDescriptor* passDesc = [MTLRenderPassDescriptor renderPassDescriptor];
     passDesc.colorAttachments[0].texture = targetTex;
     switch (loadOp) {
@@ -549,7 +563,12 @@ void MetalDevice::beginPass(RenderTargetId rt, int viewportW, int viewportH, Loa
     }
     passDesc.colorAttachments[0].storeAction = MTLStoreActionStore;
     impl_->encoder = [cb renderCommandEncoderWithDescriptor:passDesc];
-    if (impl_->encoder && impl_->gpuTimerArmed) {
+    if (!impl_->encoder) {
+        impl_->activeMtlFormat = MTLPixelFormatRGBA8Unorm;
+        return;
+    }
+    impl_->activeMtlFormat = Impl::mtlFormatFor(it->second.format);
+    if (impl_->gpuTimerArmed) {
         impl_->frameGpuWorkEncoded = true;
     }
     MTLViewport vp{0.0, 0.0, static_cast<double>(viewportW), static_cast<double>(viewportH), 0.0, 1.0};

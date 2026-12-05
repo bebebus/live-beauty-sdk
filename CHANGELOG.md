@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.10.1] - 2026-12-05
+
+### Fixed
+- **C++ Core, Shaders, RHI & JNI (`RenderPipeline`, `LiveBeautyEngine`, `FaceMeshDeformer`, `FaceMeshFilter`, `FaceGeometry`, `GlesDevice`, `WebGl2Device`, `MetalDevice`, `metal_shaders.h`, `glsl_shaders.h`, `live_beauty_jni.cpp`)**:
+  - Normalized `uU0.z` (`aspect = w / h`) in the guided hair refinement shader across both Metal and GLSL so vertical Sobel gradient steps are isotropic (`1/h`), eliminating elliptical halo distortion (`#13`).
+  - Added finite-input sanitization to `FaceMeshDeformer`, `BodyGeometry`, `BeautyTuning`, `HairMaskTuning`, `Config`, `LiveBeautyEngine::processFrame`, and `live_beauty_jni.cpp`, cleared `activeLut_` on `clearLut()`, and hardened JNI dimension / buffer size / stale-handle checks (`#14`–`#18`, `#21`, `#22`, `#49`).
+  - Saved/restored `GL_ARRAY_BUFFER_BINDING` / `GL_ELEMENT_ARRAY_BUFFER_BINDING` in GLES/WebGL2 mesh uploads and returned `false` from `MetalDevice::endFrame` / `lastFlushSucceeded()` when command buffer submission is skipped or fails (`#19`, `#20`).
+- **CocoaPods, iOS Metal/Vision/CoreImage, Android Host & Flutter Plugin**:
+  - Moved `LiveBeautySDK.podspec` to repository root (eliminating `../` parent-traversal paths rejected by CocoaPods) and added `flutter/ios/LICENSE` (`#1`, `#2`).
+  - Published `FLTLiveBeautyMetalEngine` internal state atomically under `_mutex` with `_ready` & `copyVisionTracker` (`#4`), added `_trackingEpoch` stale-callback rejection (`#27`), drained `_vbgQueue` / `AVAssetReader` synchronously on `DidEnterBackground` and reset transient video VBG failures before clearing `_inBackground` (`#28`), gated `processTexture:` on `_inBackground` and `lastFlushSucceeded()` (`#30`), stripped trailing FQDN dots in SSRF host checks (`#31`), guarded off-main background alignment with `_backgroundStateExplicit` (`#32`), drained `@synchronized(self)` on `DidEnterBackground` and prevented background-aborted frames from latching permanent failure in `FLTVideoEffects` (`#5`), rejected non-finite/boolean `frameDelayFrames` (`#52`), and hardened custom video background sample decoding with a 3-failure circuit breaker (`#53`).
+  - Added `VideoEffectsFilter.failExternalEngine` & `destroy()` (`#34`, `#35`), guarded `VideoBackgroundPlayer` `setOnFrameAvailableListener(null)` under `stLock` + `!stReleased` (`#54`), routed Flutter Android/iOS singleton callbacks through active event emitters (`#23`), and hardened iOS `setVirtualBackgroundTexture` / `setSticker` argument validation (`#50`).
+
 ## [3.10.0] - 2026-12-05
 
 ### Added

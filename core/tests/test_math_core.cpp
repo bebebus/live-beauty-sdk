@@ -3738,6 +3738,77 @@ void testV3915AuditMathFixes() {
     }
 }
 
+void testV3916AuditMathFixes() {
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+
+    // 1. #16: FaceMeshDeformer rejects NaN faceWidth/faceHeight/axisNorm without poisoning temporal state.
+    {
+        FaceMeshDeformer def;
+        FaceMeshDeformer::Params dp{};
+        dp.faceSlim = 0.5f;
+        std::array<float, FaceMeshFrame::kCoordCount> lm{};
+        const auto& xyz = FaceMeshTopology::kCanonicalXyz;
+        const float aspect = 720.0f / 1280.0f;
+        const float scale = 0.40f / FaceMeshFilter::canonicalFaceWidth();
+        for (int i = 0; i < FaceMeshTopology::kFaceVertexCount; ++i) {
+            lm[i * 2] = 0.50f + xyz[i * 3] * scale;
+            lm[i * 2 + 1] = 0.50f + xyz[i * 3 + 1] * scale * aspect;
+        }
+        EXPECT_TRUE(!def.deform(lm.data(), aspect, 1.0f, 0.0f, kNan, 0.35f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, dp, 1000));
+        EXPECT_TRUE(!def.deform(lm.data(), aspect, kNan, 0.0f, 0.35f, 0.35f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, dp, 1033));
+        // Subsequent valid call must produce strictly finite warped landmarks.
+        EXPECT_TRUE(def.deform(lm.data(), aspect, 1.0f, 0.0f, 0.35f, 0.35f, kNan, 1.0f, 1.0f, kNan, kNan, 1.0f, dp, 1066));
+        const float* wl = def.warpedLandmarks();
+        for (int i = 0; i < FaceMeshFrame::kCoordCount; ++i) {
+            EXPECT_TRUE(std::isfinite(wl[i]));
+        }
+    }
+
+    // 2. #17: BeautyConfig & BitrateEffectsTuning reject NaN/Inf.
+    {
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.brightness = kNan;
+        cfg.chinShape = kNan;
+        cfg.saturation = kNan;
+        cfg.colorTemp = kNan;
+        EXPECT_TRUE(!cfg.hasFaceReshape());
+        EXPECT_TRUE(!cfg.isProcessing());
+        EXPECT_TRUE(std::isfinite(BitrateEffectsTuning::sharpness(kNan, 0.5f)));
+        EXPECT_TRUE(std::isfinite(BitrateEffectsTuning::texture(kInf, 0.5f)));
+    }
+
+    // 3. #18: EffectsLoadGovernor recovers cleanly on clock rewind & HairMaskGate/BodyGeometrySmoother/LoadFades guard kTimeInvalid.
+    {
+        EffectsLoadGovernor gov;
+        for (int i = 0; i < 20; ++i) {
+            (void)gov.onFrame(1000000000LL + i * 33333333LL, 30000000LL, true, 10000 + i * 33);
+        }
+        // Clock rewind to 1000ms must reset window so subsequent frames still evaluate.
+        bool evaluated = false;
+        for (int i = 0; i < 150; ++i) {
+            auto r = gov.onFrame(2000000000LL + i * 33333333LL, 40000000LL, true, 1000 + i * 34);
+            if (r.has_value()) evaluated = true;
+        }
+        EXPECT_TRUE(evaluated);
+
+        HairMaskGate gate;
+        EXPECT_TRUE(std::isfinite(gate.update(true, 1000, 1000, 1.0f, 1000, kTimeInvalid, 1000)));
+        EXPECT_TRUE(std::isfinite(gate.update(false, kTimeInvalid, kTimeInvalid, 1.0f, 1000, kTimeInvalid, kTimeInvalid)));
+
+        BodyGeometrySmoother bsm;
+        float st[BodyGeometry::kStateSize] = {0.5f, 0.5f, 0.3f, 0.4f, 0.1f, 0.1f, 0.0f};
+        EXPECT_TRUE(bsm.update(st, 1000, 1000, 1.0f, 1.0f, 1000) != nullptr);
+        EXPECT_TRUE(bsm.update(st, kTimeInvalid, kTimeInvalid, 1.0f, 1.0f, kTimeInvalid) != nullptr);
+
+        LoadFades fades;
+        fades.update(1, 1000);
+        fades.update(1, kTimeInvalid);
+        EXPECT_TRUE(std::isfinite(fades.body()));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3776,6 +3847,7 @@ int main() {
     testV399CodeReviewMathFixes();
     testV3910DeepAuditMathFixes();
     testV3915AuditMathFixes();
+    testV3916AuditMathFixes();
 
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty C++17 math core tests passed!\n";

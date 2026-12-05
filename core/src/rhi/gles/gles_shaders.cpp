@@ -734,11 +734,14 @@ vec3 gradePro(vec3 color, float style) {
     return graded;
 }
 vec3 fitGamut(vec3 c, float y) {
+    // v3.9.16 (#13): Clamp target luminance and chroma scale to [0, 1] so rounding or sculpt peaks never invert chroma.
+    y = clamp(y, 0.0, 1.0);
     float hi = max(max(c.r, c.g), c.b);
     float lo = min(min(c.r, c.g), c.b);
     float s = 1.0;
     if (hi > 1.0) s = min(s, (1.0 - y) / max(hi - y, 0.0001));
     if (lo < 0.0) s = min(s, y / max(y - lo, 0.0001));
+    s = clamp(s, 0.0, 1.0);
     return vec3(y) + (c - vec3(y)) * s;
 }
 vec2 lutCell(float level, vec2 rg) {
@@ -990,8 +993,9 @@ void main() {
         float a = liftA * shadowGate * hiRoll;
         float y2 = y0 * (1.0 + a) / (1.0 + a * y0);
         if (sculpt != 0.0) {
-            float s = 0.5 + sculpt;
-            y2 = (1.0 - 2.0 * s) * y2 * y2 + 2.0 * s * y2;
+            // v3.9.16 (#13): Keep s in [0, 1] so quadratic tone curve stays monotone and y2 <= 1.0.
+            float s = clamp(0.5 + sculpt, 0.0, 1.0);
+            y2 = clamp((1.0 - 2.0 * s) * y2 * y2 + 2.0 * s * y2, 0.0, 1.0);
         }
         color *= y2 / y1;
         if (uU3.x > 0.0) {

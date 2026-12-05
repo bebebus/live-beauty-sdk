@@ -108,8 +108,12 @@ const float* BodyGeometrySmoother::update(
     float torsoVis,
     float kneeVis,
     int64_t displayTsMs) {
-    const float dt = (last_ == kTimeInvalid) ? 0.0f : static_cast<float>(std::clamp<int64_t>(nowMs - last_, 0, 100));
-    last_ = nowMs;
+    float dt = 0.0f;
+    if (nowMs != kTimeInvalid && last_ != kTimeInvalid && nowMs >= last_) {
+        const uint64_t delta = static_cast<uint64_t>(nowMs) - static_cast<uint64_t>(last_);
+        dt = static_cast<float>(std::min<uint64_t>(delta, 100ULL));
+    }
+    if (nowMs != kTimeInvalid) last_ = nowMs;
     bool targetFinite = (targetState != nullptr) && std::isfinite(torsoVis);
     if (targetFinite) {
         for (int i = 0; i < BodyGeometry::kStateSize; ++i) {

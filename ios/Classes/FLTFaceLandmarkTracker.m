@@ -40,6 +40,7 @@
     int64_t _idleSinceMs;
     BOOL _hasDetector;
     _Atomic(BOOL) _inBackground;
+    _Atomic(BOOL) _backgroundStateExplicit;
     id<NSObject> _resignObserver;
     id<NSObject> _bgObserver;
     id<NSObject> _activeObserver;
@@ -62,29 +63,39 @@
         }
 #endif
         atomic_init(&_inBackground, initBg);
+        atomic_init(&_backgroundStateExplicit, NO);
 #if TARGET_OS_IPHONE
         __weak FLTFaceLandmarkTracker *weakSelf = self;
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         _resignObserver = [nc addObserverForName:UIApplicationWillResignActiveNotification
                                           object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
             FLTFaceLandmarkTracker *s = weakSelf;
-            if (s) atomic_store_explicit(&s->_inBackground, YES, memory_order_release);
+            if (s) {
+                atomic_store_explicit(&s->_backgroundStateExplicit, YES, memory_order_release);
+                atomic_store_explicit(&s->_inBackground, YES, memory_order_release);
+            }
         }];
         _bgObserver = [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
                                       object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
             FLTFaceLandmarkTracker *s = weakSelf;
-            if (s) atomic_store_explicit(&s->_inBackground, YES, memory_order_release);
+            if (s) {
+                atomic_store_explicit(&s->_backgroundStateExplicit, YES, memory_order_release);
+                atomic_store_explicit(&s->_inBackground, YES, memory_order_release);
+            }
         }];
         _activeObserver = [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                                           object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
             FLTFaceLandmarkTracker *s = weakSelf;
-            if (s) atomic_store_explicit(&s->_inBackground, NO, memory_order_release);
+            if (s) {
+                atomic_store_explicit(&s->_backgroundStateExplicit, YES, memory_order_release);
+                atomic_store_explicit(&s->_inBackground, NO, memory_order_release);
+            }
         }];
-        // v3.9.15 (#2): Align real foreground/background state on main queue when initialized off-main.
+        // v3.9.15 (#2) + v3.10.1 (#32): Align real foreground/background state on main queue only if no explicit state was set.
         if (![NSThread isMainThread]) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 FLTFaceLandmarkTracker *s = weakSelf;
-                if (!s) return;
+                if (!s || atomic_load_explicit(&s->_backgroundStateExplicit, memory_order_acquire)) return;
                 BOOL bg = ([UIApplication sharedApplication].applicationState != UIApplicationStateActive);
                 atomic_store_explicit(&s->_inBackground, bg, memory_order_release);
             });
@@ -100,6 +111,7 @@
     if (_activeObserver) [nc removeObserver:_activeObserver];
 }
 - (void)setBackgrounded:(BOOL)backgrounded {
+    atomic_store_explicit(&_backgroundStateExplicit, YES, memory_order_release);
     atomic_store_explicit(&_inBackground, backgrounded, memory_order_release);
 }
 - (int)recommendedFrameDelayFrames {

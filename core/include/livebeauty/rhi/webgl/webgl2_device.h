@@ -155,6 +155,7 @@ private:
 
     uint32_t compileShader(uint32_t type, const char* src);
     uint32_t linkProgram(const char* vSrc, const char* fSrc);
+    void eraseStaleExternalTexture(uint32_t glTex);
     const ProgramCache& ensureProgram(ShaderId id);
     bool ensureQuadVbo();
     void applyStateAndUniforms(const ProgramCache& pc, const RenderState& state,

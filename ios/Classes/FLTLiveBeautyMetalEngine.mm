@@ -166,7 +166,11 @@ livebeauty::math::BlendshapeInput distillBlendshapesFromLandmarks(const float* m
 
 float dictFloat(NSDictionary* d, NSString* key, float fallback) {
     id val = d[key];
-    if ([val isKindOfClass:[NSNumber class]]) return [(NSNumber*)val floatValue];
+    if ([val isKindOfClass:[NSNumber class]] &&
+        CFGetTypeID((__bridge CFTypeRef)val) != CFBooleanGetTypeID()) {
+        const float f = [(NSNumber*)val floatValue];
+        if (std::isfinite(f)) return f;
+    }
     return fallback;
 }
 
@@ -262,8 +266,8 @@ livebeauty::BeautyConfig parseObjcConfig(NSDictionary<NSString*, id>* d) {
     c.colorTint = dictFloat(d, @"colorTint", 0.0f);
     c.autoWhiteBalance = dictFloat(d, @"autoWhiteBalance", 0.0f);
     c.preferHalfFloat = dictBool(d, @"preferHalfFloat", true);
-    c.maxFaces = static_cast<int>(dictFloat(d, @"maxFaces", 1.0f));
-    c.frameDelayFrames = static_cast<int>(dictFloat(d, @"frameDelayFrames", 0.0f));
+    c.maxFaces = static_cast<int>(livebeauty::detail::clampf(std::round(dictFloat(d, @"maxFaces", 1.0f)), 1.0f, 2.0f));
+    c.frameDelayFrames = static_cast<int>(livebeauty::detail::clampf(std::round(dictFloat(d, @"frameDelayFrames", 0.0f)), 0.0f, 4.0f));
     c.chromaKeyColor = livebeauty::parseChromaKeyColor(dictString(d, @"chromaKeyColor", "green"));
     c.chromaKeySimilarity = livebeauty::detail::clampf(dictFloat(d, @"chromaKeySimilarity", 0.38f), 0.0f, 1.0f);
     c.chromaKeySmoothness = livebeauty::detail::clampf(dictFloat(d, @"chromaKeySmoothness", 0.12f), 0.0f, 1.0f);
@@ -509,6 +513,10 @@ static bool isSafeRemoteLutUrl(NSURL* url) {
     NSString* lower = [comp.host lowercaseString];
     if ([lower hasPrefix:@"["] && [lower hasSuffix:@"]"] && lower.length > 2) {
         lower = [lower substringWithRange:NSMakeRange(1, lower.length - 2)];
+    }
+    // v3.10.1 (#31): Strip trailing FQDN dots so "localhost." / "foo.local." cannot bypass SSRF checks.
+    while ([lower hasSuffix:@"."]) {
+        lower = [lower substringToIndex:lower.length - 1];
     }
     if (lower.length == 0) return false;
     if ([lower isEqualToString:@"localhost"] ||
@@ -787,6 +795,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     std::string _activeVbgPreset;
     std::string _activeVbgVideoPath;
     std::string _vbgFailedKey;
+    int _vbgConsecutiveFailures;
     int _vbgTexW;
     int _vbgTexH;
     uint64_t _vbgAnimGeneration;
@@ -805,6 +814,9 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     std::atomic<float> _bitrateRatio;
     std::atomic<int> _thermalLoadLevel;
     std::atomic<bool> _inBackground;
+    std::atomic<bool> _backgroundStateExplicit;
+    std::atomic<bool> _ready;
+    uint64_t _trackingEpoch;
     id<NSObject> _thermalObserver;
     id<NSObject> _resignObserver;
     id<NSObject> _bgObserver;
@@ -861,6 +873,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         _chromaKeyEnabled = false;
         _desiredVbgActive = false;
         _desiredVbgStrength = 1.0f;
+        _vbgConsecutiveFailures = 0;
         _vbgTexW = 0;
         _vbgTexH = 0;
         _vbgAnimGeneration = 0;
@@ -884,6 +897,9 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         }
 #endif
         _inBackground.store(initBg == YES, std::memory_order_relaxed);
+        _backgroundStateExplicit.store(false, std::memory_order_relaxed);
+        _ready.store(false, std::memory_order_relaxed);
+        _trackingEpoch = 1;
         _lastAmbientSampleMs = INT64_MIN;
         _lightLuma = 0.30f;
         _lowLightDark = false;
@@ -896,20 +912,22 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         _explicitBlendshapes = false;
         _lastFailedLutMs = INT64_MIN;
         FLTLiveBeautyMetalEngine* __weak weakSelf = self;
-        // v3.9.15 (#2): Register lifecycle observers BEFORE Metal shader compilation so a background
-        // transition occurring during off-main-thread MetalDevice init is never missed.
+        // v3.9.15 (#2) + v3.10.1 (#4/#27/#28/#32): Register lifecycle observers BEFORE Metal shader compilation
+        // and publish _device/_engine/_textureCache/_visionTracker atomically under _mutex so observers never race.
 #if TARGET_OS_IPHONE
         NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
         _resignObserver = [nc addObserverForName:UIApplicationWillResignActiveNotification
                                           object:nil queue:nil usingBlock:^(__unused NSNotification* note) {
             FLTLiveBeautyMetalEngine* s = weakSelf;
             if (!s) return;
+            s->_backgroundStateExplicit.store(true, std::memory_order_release);
             s->_inBackground.store(true, std::memory_order_release);
-            [s->_visionTracker setBackgrounded:YES];
-            // v3.9.13 (#24): Reset FrameDelayRing & temporal history on WillResignActive too so returning
-            // from Control Center / Notification Center / FaceID never flashes stale frames.
+            FLTVisionTracker* vt = nil;
+            // v3.9.13 (#24) + v3.10.1 (#27): Bump _trackingEpoch and reset FrameDelayRing & temporal history.
             {
                 std::lock_guard<std::mutex> guard(s->_mutex);
+                ++s->_trackingEpoch;
+                vt = s->_visionTracker;
                 if (s->_device) s->_device->flush();
                 if (s->_engine) s->_engine->resetTracking();
                 s->_hasSemanticMulticlass = false;
@@ -918,18 +936,21 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                 s->_synthHairStampMs = livebeauty::kTimeInvalid;
                 s->_lastBodyPoseMs = INT64_MIN;
             }
-            [s->_visionTracker reset];
+            [vt setBackgrounded:YES];
+            [vt reset];
         }];
         _bgObserver = [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
                                       object:nil queue:nil usingBlock:^(__unused NSNotification* note) {
             FLTLiveBeautyMetalEngine* s = weakSelf;
             if (!s) return;
+            s->_backgroundStateExplicit.store(true, std::memory_order_release);
             s->_inBackground.store(true, std::memory_order_release);
-            [s->_visionTracker setBackgrounded:YES];
-            // v3.9.11 (#19): Reset temporal/delay-ring/Vision history on background so foreground resume
-            // never flashes stale pre-background frames or temporal ghosting.
+            FLTVisionTracker* vt = nil;
+            // v3.9.11 (#19) + v3.10.1 (#27): Bump _trackingEpoch and reset temporal/delay-ring/Vision history.
             {
                 std::lock_guard<std::mutex> guard(s->_mutex);
+                ++s->_trackingEpoch;
+                vt = s->_visionTracker;
                 if (s->_device) s->_device->flush();
                 if (s->_engine) s->_engine->resetTracking();
                 s->_hasSemanticMulticlass = false;
@@ -939,10 +960,22 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                 s->_lastBodyPoseMs = INT64_MIN;
                 if (s->_textureCache) CVMetalTextureCacheFlush(s->_textureCache, 0);
             }
-            [s->_visionTracker reset];
+            [vt setBackgrounded:YES];
+            [vt reset];
             // v3.9.14 (#20): Wait outside _mutex for any in-flight Vision ANE/Metal work to finish
             // before DidEnterBackground returns so iOS never SIGKILLs the app for background GPU work.
-            [s->_visionTracker waitUntilIdle];
+            [vt waitUntilIdle];
+            // v3.10.1 (#28): Synchronously drain _vbgQueue and cancel any in-flight AVAssetReader before
+            // DidEnterBackground returns so hardware video decode never runs in background.
+            if (s->_vbgQueue) {
+                dispatch_sync(s->_vbgQueue, ^{
+                    if (s->_vbgVideoReader) {
+                        [s->_vbgVideoReader cancelReading];
+                        s->_vbgVideoReader = nil;
+                        s->_vbgVideoOutput = nil;
+                    }
+                });
+            }
             // v3.9.15 (#11): Final mutex barrier guarantees any in-flight render exited before background return.
             {
                 std::lock_guard<std::mutex> drain(s->_mutex);
@@ -952,49 +985,48 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                                           object:nil queue:nil usingBlock:^(__unused NSNotification* note) {
             FLTLiveBeautyMetalEngine* s = weakSelf;
             if (s) {
-                // v3.9.14 (#21): Clear transient video VBG failure latch and reset any interrupted reader on resume.
-                {
-                    std::lock_guard<std::mutex> guard(s->_mutex);
-                    s->_vbgFailedKey.clear();
-                    s->_lastVbgTickMs = INT64_MIN;
-                }
-                dispatch_async(s->_vbgQueue, ^{
-                    FLTLiveBeautyMetalEngine* strong = weakSelf;
-                    if (strong && strong->_vbgVideoReader &&
-                        strong->_vbgVideoReader.status != AVAssetReaderStatusReading) {
-                        [strong->_vbgVideoReader cancelReading];
-                        strong->_vbgVideoReader = nil;
-                        strong->_vbgVideoOutput = nil;
-                    }
-                });
-                [s->_visionTracker setBackgrounded:NO];
-                s->_inBackground.store(false, std::memory_order_release);
+                [s setBackgrounded:NO];
             }
         }];
         if (![NSThread isMainThread]) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 FLTLiveBeautyMetalEngine* s = weakSelf;
-                if (!s) return;
+                if (!s || s->_backgroundStateExplicit.load(std::memory_order_acquire)) return;
                 BOOL bg = ([UIApplication sharedApplication].applicationState != UIApplicationStateActive);
                 s->_inBackground.store(bg == YES, std::memory_order_release);
-                [s->_visionTracker setBackgrounded:bg];
+                FLTVisionTracker* vt = [s copyVisionTracker];
+                [vt setBackgrounded:bg];
             });
         }
 #endif
-        _device = std::make_unique<livebeauty::rhi::metal::MetalDevice>();
-        if (_device->isReady()) {
-            _engine = std::make_unique<livebeauty::LiveBeautyEngine>(*_device);
+        auto localDevice = std::make_unique<livebeauty::rhi::metal::MetalDevice>();
+        std::unique_ptr<livebeauty::LiveBeautyEngine> localEngine;
+        CVMetalTextureCacheRef localCache = nullptr;
+        FLTVisionTracker* localTracker = nil;
+        if (localDevice->isReady()) {
+            localEngine = std::make_unique<livebeauty::LiveBeautyEngine>(*localDevice);
             NSProcessInfo* pi = [NSProcessInfo processInfo];
-            const char* gpuName = _device->nativeDevice().name.UTF8String;
+            const char* gpuName = localDevice->nativeDevice().name.UTF8String;
             const int cores = static_cast<int>(pi.processorCount);
             const int ramMb = static_cast<int>(pi.physicalMemory / (1024ULL * 1024ULL));
-            _engine->setHardwareProfile(gpuName ? std::string(gpuName) : std::string("Apple GPU"), cores, ramMb);
-            _engine->setHostLoadLevel(_thermalLoadLevel.load(std::memory_order_relaxed));
-            CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, _device->nativeDevice(), nullptr, &_textureCache);
-            _visionTracker = [[FLTVisionTracker alloc] init];
-            if (_inBackground.load(std::memory_order_acquire)) {
-                [_visionTracker setBackgrounded:YES];
-            }
+            localEngine->setHardwareProfile(gpuName ? std::string(gpuName) : std::string("Apple GPU"), cores, ramMb);
+            localEngine->setHostLoadLevel(_thermalLoadLevel.load(std::memory_order_relaxed));
+            CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, localDevice->nativeDevice(), nullptr, &localCache);
+            localTracker = [[FLTVisionTracker alloc] init];
+        }
+        bool bgAfterInit = false;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            _device = std::move(localDevice);
+            _engine = std::move(localEngine);
+            _textureCache = localCache;
+            _visionTracker = localTracker;
+            const bool isReadyNow = (_device && _device->isReady() && _engine != nullptr);
+            _ready.store(isReadyNow, std::memory_order_release);
+            bgAfterInit = _inBackground.load(std::memory_order_acquire);
+        }
+        if (localTracker && bgAfterInit) {
+            [localTracker setBackgrounded:YES];
         }
         _thermalObserver = [[NSNotificationCenter defaultCenter]
             addObserverForName:NSProcessInfoThermalStateDidChangeNotification
@@ -1012,6 +1044,11 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     return self;
 }
 
+- (nullable FLTVisionTracker*)copyVisionTracker {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _visionTracker;
+}
+
 - (BOOL)isBackgrounded {
     return _inBackground.load(std::memory_order_acquire) ? YES : NO;
 }
@@ -1021,16 +1058,45 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
 }
 
 - (void)setBackgrounded:(BOOL)backgrounded {
-    _inBackground.store(backgrounded == YES, std::memory_order_release);
-    [_visionTracker setBackgrounded:backgrounded];
+    _backgroundStateExplicit.store(true, std::memory_order_release);
+    FLTVisionTracker* vt = [self copyVisionTracker];
+    if (backgrounded) {
+        _inBackground.store(true, std::memory_order_release);
+        [vt setBackgrounded:YES];
+        return;
+    }
+    // v3.10.1 (#28): Always clear transient VBG video failure latch & interrupted reader BEFORE
+    // clearing _inBackground so host active observers and _activeObserver never race.
+    {
+        std::lock_guard<std::mutex> guard(_mutex);
+        _vbgFailedKey.clear();
+        _vbgConsecutiveFailures = 0;
+        _lastVbgTickMs = INT64_MIN;
+    }
+    if (_vbgQueue) {
+        FLTLiveBeautyMetalEngine* __weak weakSelf = self;
+        dispatch_async(_vbgQueue, ^{
+            FLTLiveBeautyMetalEngine* strong = weakSelf;
+            if (strong && strong->_vbgVideoReader &&
+                strong->_vbgVideoReader.status != AVAssetReaderStatusReading) {
+                [strong->_vbgVideoReader cancelReading];
+                strong->_vbgVideoReader = nil;
+                strong->_vbgVideoOutput = nil;
+            }
+        });
+    }
+    [vt setBackgrounded:NO];
+    _inBackground.store(false, std::memory_order_release);
 }
 
 - (void)waitUntilVisionIdle {
-    [_visionTracker waitUntilIdle];
+    FLTVisionTracker* vt = [self copyVisionTracker];
+    [vt waitUntilIdle];
 }
 
 - (void)reclaimIdleIfNeededAtMs:(int64_t)nowMs {
-    [_visionTracker reclaimIdleIfNeededAtMs:nowMs];
+    FLTVisionTracker* vt = [self copyVisionTracker];
+    [vt reclaimIdleIfNeededAtMs:nowMs];
 }
 
 - (void)setCameraShaking:(BOOL)shaking {
@@ -1059,7 +1125,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     }
     if (bypassed) {
         const int64_t nowMs = static_cast<int64_t>(CACurrentMediaTime() * 1000.0);
-        [_visionTracker reclaimIdleIfNeededAtMs:nowMs];
+        [[self copyVisionTracker] reclaimIdleIfNeededAtMs:nowMs];
     }
     if (clearDark && self.onLowLightChanged) self.onLowLightChanged(NO);
     if (clearLegs && self.onBodyLegsHiddenChanged) self.onBodyLegsHiddenChanged(NO);
@@ -1143,7 +1209,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
 }
 
 - (BOOL)isReady {
-    return _device && _device->isReady() && _engine != nullptr;
+    return _ready.load(std::memory_order_acquire) ? YES : NO;
 }
 
 - (nullable NSBundle*)resourceBundle {
@@ -1398,14 +1464,27 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     if (!_vbgVideoReader || !_vbgVideoOutput || ![resolvedPath isEqualToString:(_vbgVideoLoadedPath ?: @"")]) {
         if (!openReader()) return NO;
     }
-    CMSampleBufferRef sample = [_vbgVideoOutput copyNextSampleBuffer];
-    if (!sample) {
-        // Loop video seamlessly from start
-        if (!openReader()) return NO;
+    // v3.10.1 (#53): Skip up to 4 non-image samples (e.g. metadata/empty leading samples) and allow one EOF loop.
+    CMSampleBufferRef sample = NULL;
+    CVPixelBufferRef pb = NULL;
+    bool loopedOnce = false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
         sample = [_vbgVideoOutput copyNextSampleBuffer];
-        if (!sample) return NO;
+        if (!sample) {
+            if (loopedOnce || !openReader()) return NO;
+            loopedOnce = true;
+            sample = [_vbgVideoOutput copyNextSampleBuffer];
+            if (!sample) return NO;
+        }
+        pb = CMSampleBufferGetImageBuffer(sample);
+        if (pb) break;
+        CFRelease(sample);
+        sample = NULL;
     }
-    CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sample);
+    if (!sample || !pb) {
+        if (sample) CFRelease(sample);
+        return NO;
+    }
     BOOL ok = NO;
     if (pb && CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
         const size_t srcW = CVPixelBufferGetWidth(pb);
@@ -1502,13 +1581,16 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                 std::lock_guard<std::mutex> lock(strongSelf->_mutex);
                 if (strongSelf->_vbgAnimGeneration == gen) {
                     if (decoded && w > 0 && h > 0) {
+                        strongSelf->_vbgConsecutiveFailures = 0;
                         strongSelf->_stagedVbgRgba = std::move(rgba);
                         strongSelf->_stagedVbgW = w;
                         strongSelf->_stagedVbgH = h;
                         strongSelf->_stagedVbgDirty = true;
                     } else if (preset == "custom_video" && !strongSelf->_inBackground.load(std::memory_order_acquire)) {
-                        // Circuit breaker: stop 25Hz retry storm on corrupt/missing file until path changes.
-                        strongSelf->_vbgFailedKey = vbgKey;
+                        // v3.10.1 (#53): Tolerate transient single-sample glitches; latch circuit breaker after 3 consecutive failures.
+                        if (++strongSelf->_vbgConsecutiveFailures >= 3) {
+                            strongSelf->_vbgFailedKey = vbgKey;
+                        }
                     }
                 }
             }
@@ -1583,6 +1665,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
             _activeVbgPreset = vbgActive ? vbgPreset : "none";
             _activeVbgVideoPath = (vbgActive && vbgPreset == "custom_video") ? vbgVideoPath : "";
             _vbgFailedKey.clear();
+            _vbgConsecutiveFailures = 0;
             ++_vbgAnimGeneration;
             _lastVbgTickMs = INT64_MIN;
             _stagedVbgDirty = false;
@@ -1759,7 +1842,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     }
     if (!parsed.enabled && !parsed.compareOriginal) {
         // v3.9.14 (#22): Immediately release cached person segmentation mask when effects are disabled.
-        [_visionTracker reset];
+        [[self copyVisionTracker] reset];
     }
     if (clearDark && self.onLowLightChanged) self.onLowLightChanged(NO);
     if (clearLegs && self.onBodyLegsHiddenChanged) self.onBodyLegsHiddenChanged(NO);
@@ -1861,12 +1944,38 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                          validW:(int)validW
                          validH:(int)validH
                      sampleTsMs:(int64_t)sampleTsMs {
+    return [self submitMulticlass6Planar:planes
+                                   width:width
+                                  height:height
+                                    padX:padX
+                                    padY:padY
+                                  validW:validW
+                                  validH:validH
+                              sampleTsMs:sampleTsMs
+                           expectedEpoch:UINT64_MAX];
+}
+
+- (BOOL)submitMulticlass6Planar:(const float * const _Nonnull * _Nonnull)planes
+                          width:(int)width
+                         height:(int)height
+                           padX:(int)padX
+                           padY:(int)padY
+                         validW:(int)validW
+                         validH:(int)validH
+                     sampleTsMs:(int64_t)sampleTsMs
+                  expectedEpoch:(uint64_t)expectedEpoch {
     if (!self.isReady || !planes || width <= 0 || height <= 0 || validW <= 0 || validH <= 0) return NO;
-    // LiveBeautyEngine::submitMulticlass6PlanarRegion acquires its own internal auxMutex_ (safe on background queue)
+    // v3.10.1 (#27): Validate tracking epoch & foreground state under _mutex so late Vision
+    // multiclass callbacks cannot re-poison _hasSemanticMulticlass after resetTracking or backgrounding.
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (!_engine) return NO;
+    if (expectedEpoch != UINT64_MAX &&
+        (_trackingEpoch != expectedEpoch || _inBackground.load(std::memory_order_acquire))) {
+        return NO;
+    }
     const bool ok = _engine->submitMulticlass6PlanarRegion(
         planes, width, height, padX, padY, validW, validH, sampleTsMs);
     if (ok) {
-        std::lock_guard<std::mutex> lock(_mutex);
         _hasSemanticMulticlass = true;
         _lastMulticlassSubmitMs = sampleTsMs;
     }
@@ -1960,7 +2069,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
 // leaves a frozen silhouette clipping body skin beauty or overriding fresh 6-class person masks.
 - (nullable CVPixelBufferRef)copyFreshPersonMaskBufferAtMs:(int64_t)frameTsMs CF_RETURNS_RETAINED {
     int64_t maskTsMs = -1;
-    CVPixelBufferRef maskPb = [_visionTracker copyLatestPersonMaskBuffer:&maskTsMs];
+    CVPixelBufferRef maskPb = [[self copyVisionTracker] copyLatestPersonMaskBuffer:&maskTsMs];
     if (!maskPb) return nullptr;
     if (maskTsMs < 0 || std::llabs(frameTsMs - maskTsMs) > 800) {
         CFRelease(maskPb);
@@ -1972,8 +2081,10 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
 - (void)updateAneGuidedHairMaskFromRgba:(const uint8_t*)rgba
                                   width:(int)w
                                  height:(int)h
-                             frameTsMs:(int64_t)frameTsMs {
+                              frameTsMs:(int64_t)frameTsMs
+                          expectedEpoch:(uint64_t)expectedEpoch {
     if (!rgba || w <= 0 || h <= 0) return;
+    if (expectedEpoch != UINT64_MAX && _inBackground.load(std::memory_order_acquire)) return;
     CVPixelBufferRef maskPb = [self copyFreshPersonMaskBufferAtMs:frameTsMs];
     if (!maskPb) return;
     if (CVPixelBufferLockBaseAddress(maskPb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
@@ -2076,8 +2187,12 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         }
     }
 
-    // Stage CPU R8 bytes under mutex; Metal texture upload happens strictly on render path before processFrame.
+    // Stage CPU R8 bytes under mutex; discard if tracking epoch changed or app backgrounded (#27).
     std::lock_guard<std::mutex> lock(_mutex);
+    if (expectedEpoch != UINT64_MAX &&
+        (_trackingEpoch != expectedEpoch || _inBackground.load(std::memory_order_acquire))) {
+        return;
+    }
     _stagedSynthHairR8 = std::move(hairR8);
     _stagedSynthHairW = w;
     _stagedSynthHairH = h;
@@ -2112,7 +2227,8 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
 
 - (void)submitVisionPixelBuffer:(CVPixelBufferRef)pixelBuffer
                frameTimestampMs:(int64_t)frameTsMs {
-    if (!self.isReady || !pixelBuffer || !_visionTracker) return;
+    FLTVisionTracker* vt = [self copyVisionTracker];
+    if (!self.isReady || !pixelBuffer || !vt) return;
     BOOL wantSeg = NO;
     BOOL wantPose = NO;
     BOOL wantAux = NO;
@@ -2122,12 +2238,15 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
     float retouchStr = 0.0f;
     int quality = 1;
     int curLoad = 0;
+    uint64_t submitEpoch = 0;
     const int pbW = static_cast<int>(CVPixelBufferGetWidth(pixelBuffer));
     const int pbH = static_cast<int>(CVPixelBufferGetHeight(pixelBuffer));
     {
         std::lock_guard<std::mutex> lock(_mutex);
+        if (!_engine) return;
         const auto& cfg = _engine->config();
         if (!cfg.enabled || cfg.compareOriginal) return;
+        submitEpoch = _trackingEpoch;
         curLoad = _engine->loadLevel();
         const bool wantVbg = (_assets.virtualBgTex != livebeauty::rhi::kInvalidTexture &&
                               (cfg.backgroundMode == livebeauty::BackgroundMode::kVirtualImage ||
@@ -2161,36 +2280,40 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         quality = [FLTLiveBeautyMetalEngine resolveVisionQualityForTier:_engine->stats().resolvedTier
                                                               loadLevel:curLoad];
     }
-    _visionTracker.qualityLevel = quality;
-    _visionTracker.loadLevel = curLoad;
+    vt.qualityLevel = quality;
+    vt.loadLevel = curLoad;
 
     FLTLiveBeautyMetalEngine* __weak weakSelf = self;
-    [_visionTracker submitPixelBuffer:pixelBuffer
-                      sampleTimestamp:frameTsMs
-                     wantSegmentation:wantSeg
-                         wantBodyPose:wantPose
-                          wantFaceAux:wantAux
-                       wantMulticlass:wantMulticlass
-                      onAuxRgbaSample:^(const uint8_t* rgba, int w, int h) {
+    [vt submitPixelBuffer:pixelBuffer
+                       sampleTimestamp:frameTsMs
+                      wantSegmentation:wantSeg
+                          wantBodyPose:wantPose
+                           wantFaceAux:wantAux
+                        wantMulticlass:wantMulticlass
+                       onAuxRgbaSample:^(const uint8_t* rgba, int w, int h) {
         FLTLiveBeautyMetalEngine* strongSelf = weakSelf;
-        if (!strongSelf) return;
+        if (!strongSelf || strongSelf->_inBackground.load(std::memory_order_acquire)) return;
         if (needAuxCore) {
             [strongSelf submitAuxRgbaSample:rgba width:w height:h retouchStrength:retouchStr];
         }
         if (wantHair) {
-            bool mcFreshNow = false;
+            bool staleOrMcFresh = false;
             {
                 std::lock_guard<std::mutex> lock(strongSelf->_mutex);
-                mcFreshNow = strongSelf->_hasSemanticMulticlass &&
-                    [FLTLiveBeautyMetalEngine isSemanticMulticlassFreshAtMs:frameTsMs
-                                                               lastSubmitMs:strongSelf->_lastMulticlassSubmitMs
-                                                                  loadLevel:strongSelf->_engine ? strongSelf->_engine->loadLevel() : 0];
-                if (!mcFreshNow && frameTsMs >= strongSelf->_lastMulticlassSubmitMs) {
-                    strongSelf->_hasSemanticMulticlass = false;
+                if (strongSelf->_trackingEpoch != submitEpoch) {
+                    staleOrMcFresh = true;
+                } else {
+                    staleOrMcFresh = strongSelf->_hasSemanticMulticlass &&
+                        [FLTLiveBeautyMetalEngine isSemanticMulticlassFreshAtMs:frameTsMs
+                                                                   lastSubmitMs:strongSelf->_lastMulticlassSubmitMs
+                                                                      loadLevel:strongSelf->_engine ? strongSelf->_engine->loadLevel() : 0];
+                    if (!staleOrMcFresh && frameTsMs >= strongSelf->_lastMulticlassSubmitMs) {
+                        strongSelf->_hasSemanticMulticlass = false;
+                    }
                 }
             }
-            if (!mcFreshNow) {
-                [strongSelf updateAneGuidedHairMaskFromRgba:rgba width:w height:h frameTsMs:frameTsMs];
+            if (!staleOrMcFresh) {
+                [strongSelf updateAneGuidedHairMaskFromRgba:rgba width:w height:h frameTsMs:frameTsMs expectedEpoch:submitEpoch];
             }
         }
     }
@@ -2204,12 +2327,13 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
                                        padY:padY
                                      validW:validW
                                      validH:validH
-                                 sampleTsMs:tsMs];
+                                 sampleTsMs:tsMs
+                              expectedEpoch:submitEpoch];
     }];
 
     float poseXyv[33 * 3];
     int64_t poseTs = -1;
-    const int poseRes = [_visionTracker pollBodyPoseResult:poseXyv sampleTimestamp:&poseTs];
+    const int poseRes = [vt pollBodyPoseResult:poseXyv sampleTimestamp:&poseTs];
     if (!wantPose) {
         // v3.9.13 (#60): Clear stale handShieldCoords when body tracking is disabled/throttled
         // and discard any late in-flight pose result.
@@ -2295,8 +2419,11 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
 - (void)resetTracking {
     bool clearLegs = false;
     bool clearLoad = false;
+    FLTVisionTracker* vt = nil;
     {
         std::lock_guard<std::mutex> lock(_mutex);
+        ++_trackingEpoch;
+        vt = _visionTracker;
         _latestLandmarkCount = 0;
         _explicitBlendshapes = false;
         _synthHairStampMs = livebeauty::kTimeInvalid;
@@ -2309,8 +2436,8 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         if (_reportedLoadLevel > 0) { _reportedLoadLevel = 0; clearLoad = true; }
         if (_engine) _engine->resetTracking();
         if (_textureCache) CVMetalTextureCacheFlush(_textureCache, 0);
-        [_visionTracker reset];
     }
+    [vt reset];
     if (clearLegs && self.onBodyLegsHiddenChanged) self.onBodyLegsHiddenChanged(NO);
     if (clearLoad && self.onEffectsReducedChanged) self.onEffectsReducedChanged(0);
 }
@@ -2513,7 +2640,7 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
 - (nullable id<MTLTexture>)processTexture:(id<MTLTexture>)inputTexture
                          frameTimestampMs:(int64_t)frameTsMs
                                     nowMs:(int64_t)nowMs {
-    if (!self.isReady || !inputTexture) return inputTexture;
+    if (!self.isReady || !inputTexture || _inBackground.load(std::memory_order_acquire)) return inputTexture;
     CVPixelBufferRef maskPb = [self copyFreshPersonMaskBufferAtMs:frameTsMs];
     CVMetalTextureRef maskCvTex = nullptr;
     id<MTLTexture> autoMaskTex = nil;
@@ -2589,10 +2716,11 @@ static NSString* lutCachePathForUrl(NSString* urlString) {
         frameTsMs, nowMs, maskId, lightLuma, bitrateRatio, hairId, hairMaskStampMs);
     id<MTLTexture> outMtl = (outId == inId) ? inputTexture : _device->unwrapMetalTexture(outId);
     _device->flush();
+    const bool flushOk = _device->lastFlushSucceeded();
     if (_textureCache && (++_frameCounter % 120ULL) == 0ULL) {
         CVMetalTextureCacheFlush(_textureCache, 0);
     }
-    return outMtl ? outMtl : inputTexture;
+    return (flushOk && outMtl) ? outMtl : inputTexture;
 }
 
 - (void)sampleLightAndAmbientFromPixelBuffer:(CVPixelBufferRef)pixelBuffer nowMs:(int64_t)nowMs {

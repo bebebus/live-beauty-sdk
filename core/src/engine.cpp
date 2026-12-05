@@ -68,13 +68,98 @@ LiveBeautyEngine::~LiveBeautyEngine() {
     releaseGpuResources();
 }
 
+namespace {
+
+// v3.9.16 (#17): Sanitize all float/int fields at entry so NaN/Inf/out-of-range inputs
+// never leak into shader uniforms or defeat passthrough checks.
+inline float sanitizeUnit(float v, float fallback = 0.0f) {
+    return std::isfinite(v) ? detail::clampf(v, 0.0f, 1.0f) : fallback;
+}
+inline float sanitizeBi(float v) {
+    return std::isfinite(v) ? detail::clampf(v, -1.0f, 1.0f) : 0.0f;
+}
+inline float sanitizeRange(float v, float lo, float hi, float fallback) {
+    return std::isfinite(v) ? detail::clampf(v, lo, hi) : fallback;
+}
+
+BeautyConfig sanitizeConfig(BeautyConfig c) {
+    c.smoothing = sanitizeUnit(c.smoothing);
+    c.brightness = sanitizeBi(c.brightness);
+    c.sharpness = sanitizeUnit(c.sharpness);
+    c.saturation = sanitizeRange(c.saturation, 0.0f, 2.0f, 1.0f);
+    c.filterIntensity = sanitizeUnit(c.filterIntensity, 1.0f);
+    c.faceSlim = sanitizeUnit(c.faceSlim);
+    c.eyeEnlarge = sanitizeUnit(c.eyeEnlarge);
+    c.whiten = sanitizeUnit(c.whiten);
+    c.rosy = sanitizeUnit(c.rosy);
+    c.waistSlim = sanitizeUnit(c.waistSlim);
+    c.bustEnhance = sanitizeUnit(c.bustEnhance);
+    c.legLengthen = sanitizeUnit(c.legLengthen);
+    c.shoulderSlim = sanitizeUnit(c.shoulderSlim);
+    c.neckLengthen = sanitizeUnit(c.neckLengthen);
+    c.chinShape = sanitizeBi(c.chinShape);
+    c.foreheadShape = sanitizeBi(c.foreheadShape);
+    c.noseSlim = sanitizeUnit(c.noseSlim);
+    c.vFace = sanitizeUnit(c.vFace);
+    c.faceNarrow = sanitizeUnit(c.faceNarrow);
+    c.faceSmall = sanitizeUnit(c.faceSmall);
+    c.cheekboneSlim = sanitizeUnit(c.cheekboneSlim);
+    c.eyeDistance = sanitizeBi(c.eyeDistance);
+    c.eyeCorner = sanitizeBi(c.eyeCorner);
+    c.noseLength = sanitizeBi(c.noseLength);
+    c.mouthSize = sanitizeBi(c.mouthSize);
+    c.mouthSmile = sanitizeUnit(c.mouthSmile);
+    c.cranialTop = sanitizeUnit(c.cranialTop);
+    c.darkCircles = sanitizeUnit(c.darkCircles);
+    c.brightEyes = sanitizeUnit(c.brightEyes);
+    c.teethWhiten = sanitizeUnit(c.teethWhiten);
+    c.nasolabial = sanitizeUnit(c.nasolabial);
+    c.backgroundBlur = sanitizeUnit(c.backgroundBlur);
+    c.virtualBgStrength = sanitizeUnit(c.virtualBgStrength, 1.0f);
+    c.chromaKeySimilarity = sanitizeRange(c.chromaKeySimilarity, 0.05f, 0.90f, 0.38f);
+    c.chromaKeySmoothness = sanitizeRange(c.chromaKeySmoothness, 0.01f, 0.50f, 0.12f);
+    c.chromaKeyDespill = sanitizeUnit(c.chromaKeyDespill, 0.75f);
+    c.maxFaces = std::clamp(c.maxFaces, 1, 2);
+    c.frameDelayFrames = std::clamp(c.frameDelayFrames, 0, 4);
+    c.lutIntensity = sanitizeUnit(c.lutIntensity, 1.0f);
+    c.skinTexture = sanitizeUnit(c.skinTexture);
+    c.radiance = sanitizeUnit(c.radiance);
+    c.relight = sanitizeUnit(c.relight);
+    c.oilControl = sanitizeUnit(c.oilControl);
+    c.neckTone = sanitizeUnit(c.neckTone);
+    c.ambientMakeupBlend = sanitizeUnit(c.ambientMakeupBlend, 0.55f);
+    c.matteTemporal = sanitizeUnit(c.matteTemporal, 0.65f);
+    c.blemishRemove = sanitizeUnit(c.blemishRemove);
+    c.lipstick = sanitizeUnit(c.lipstick);
+    c.blush = sanitizeUnit(c.blush);
+    c.eyebrow = sanitizeUnit(c.eyebrow);
+    c.eyeshadow = sanitizeUnit(c.eyeshadow);
+    c.eyeliner = sanitizeUnit(c.eyeliner);
+    c.aegyoSal = sanitizeUnit(c.aegyoSal);
+    c.contour = sanitizeUnit(c.contour);
+    c.highlight = sanitizeUnit(c.highlight);
+    c.contactLens = sanitizeUnit(c.contactLens);
+    c.catchlight = sanitizeUnit(c.catchlight);
+    c.hairDye = sanitizeUnit(c.hairDye);
+    c.hairShine = sanitizeUnit(c.hairShine);
+    c.bloom = sanitizeUnit(c.bloom);
+    c.filmGrain = sanitizeUnit(c.filmGrain);
+    c.colorTemp = sanitizeBi(c.colorTemp);
+    c.colorTint = sanitizeBi(c.colorTint);
+    c.autoWhiteBalance = sanitizeUnit(c.autoWhiteBalance);
+    return c;
+}
+
+}  // namespace
+
 void LiveBeautyEngine::setConfig(const BeautyConfig& config) {
-    if (config.hasBodyReshape() && !config_.hasBodyReshape()) {
+    BeautyConfig clean = sanitizeConfig(config);
+    if (clean.hasBodyReshape() && !config_.hasBodyReshape()) {
         bodySmoother_.reset();
         hasPendingBody_ = false;
         pendingBodyTs_ = kTimeInvalid;
     }
-    config_ = config;
+    config_ = std::move(clean);
     blemishActive_.store(config_.blemishRemove > 0.05f, std::memory_order_relaxed);
 }
 
@@ -191,10 +276,20 @@ void LiveBeautyEngine::releaseGpuResources() {
     autoResidualStrength_ = 0.0f;
     autoResidualIsExternal_ = false;
     {
-        // v3.9.13 (#15): Clear staged residual flags on GPU resource release so EGL context
-        // recreation does not leave both external and built-in CPU residuals permanently stuck.
+        // v3.9.13 (#15) + v3.9.16 (#49): Clear all staged GPU upload flags and semantic occlusion state
+        // on GPU resource release so EGL context recreation never uploads stale masks or blocks fallback.
         std::lock_guard<std::mutex> lock(auxMutex_);
         ++auxEpoch_;
+        semanticOccActive_ = false;
+        lastSemanticSubmitMs_ = kTimeInvalid;
+        stagedOccDirty_ = false;
+        stagedOccTsMs_ = kTimeInvalid;
+        stagedLowerFaceOcc_ = 0.0f;
+        stagedSecLowerFaceOcc_ = 0.0f;
+        stagedParseHairDirty_ = false;
+        stagedParseHairTsMs_ = kTimeInvalid;
+        stagedParsePersonDirty_ = false;
+        stagedParsePersonTsMs_ = kTimeInvalid;
         stagedResidualActive_ = false;
         stagedResidualIsExternal_ = false;
         stagedResidualStrength_ = 0.0f;

@@ -4,6 +4,16 @@
 
 static FLTVideoEffects *_sharedEffects = nil;
 static FLTLiveBeautyMetalEngine *_sharedMetalEngine = nil;
+static FlutterEventSink _activeEventSink = nil;
+
+static void emitActiveEvent(NSDictionary *payload) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        FlutterEventSink sink = _activeEventSink;
+        if (sink) {
+            sink(payload);
+        }
+    });
+}
 
 static BOOL isStrictNumber(id val) {
     return [val isKindOfClass:[NSNumber class]] &&
@@ -66,31 +76,35 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
     [eventChannel setStreamHandler:instance];
 }
 
+- (void)detachFromEngineForRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
+    if (_eventSink && _activeEventSink == _eventSink) {
+        _activeEventSink = nil;
+    }
+    _eventSink = nil;
+}
+
 - (FlutterError *)onListenWithArguments:(id)arguments eventSink:(FlutterEventSink)events {
     _eventSink = events;
+    _activeEventSink = events;
     return nil;
 }
 
 - (FlutterError *)onCancelWithArguments:(id)arguments {
+    if (_eventSink && _activeEventSink == _eventSink) {
+        _activeEventSink = nil;
+    }
     _eventSink = nil;
     return nil;
 }
 
-- (void)emitEvent:(NSDictionary *)payload {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (self->_eventSink) {
-            self->_eventSink(payload);
-        }
-    });
-}
-
 - (FLTVideoEffects *)ensureEffects {
     if (!_sharedEffects) {
-        __weak typeof(self) weakSelf = self;
+        // v3.10.1 (#23): Route singleton callbacks through active sink forwarder so Hot Restart /
+        // FlutterEngine re-attach never drops events or retains detached plugin instances.
         _sharedEffects = [[FLTVideoEffects alloc] initWithFailure:^{
-            [weakSelf emitEvent:@{@"type": @"engineFailed"}];
+            emitActiveEvent(@{@"type": @"engineFailed"});
         } faceFailure:^{
-            [weakSelf emitEvent:@{@"type": @"faceTrackingFailed"}];
+            emitActiveEvent(@{@"type": @"faceTrackingFailed"});
         }];
     }
     if (!_sharedMetalEngine) {
@@ -188,12 +202,35 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
             return;
         }
         NSDictionary *args = (NSDictionary *)call.arguments;
-        NSString *mode = [args[@"mode"] isKindOfClass:[NSString class]] ? args[@"mode"] : @"none";
+        id rawMode = args[@"mode"];
+        if (rawMode != nil && ![rawMode isKindOfClass:[NSString class]]) {
+            result([FlutterError errorWithCode:@"invalid_args"
+                                       message:@"mode must be a string."
+                                       details:nil]);
+            return;
+        }
+        NSString *mode = rawMode ? (NSString *)rawMode : @"none";
         if (!isValidVirtualBgMode(mode)) {
             result([FlutterError errorWithCode:@"invalid_args"
                                        message:@"Unsupported virtual background mode."
                                        details:nil]);
             return;
+        }
+        id rawGlTex = args[@"glTextureId"];
+        NSInteger glTexId = 0;
+        if (rawGlTex != nil && rawGlTex != [NSNull null]) {
+            if (!parseStrictInteger(rawGlTex, &glTexId) || glTexId < 0) {
+                result([FlutterError errorWithCode:@"invalid_args"
+                                           message:@"glTextureId must be a non-negative integer."
+                                           details:nil]);
+                return;
+            }
+            if (glTexId > 0) {
+                result([FlutterError errorWithCode:@"unsupported_texture_handle"
+                                           message:@"iOS Metal backend requires CGImage/MTLTexture via setVirtualBackgroundImage: instead of OpenGL glTextureId."
+                                           details:nil]);
+                return;
+            }
         }
         id rawStrength = args[@"strength"];
         if (rawStrength && !isStrictNumber(rawStrength)) {
@@ -243,24 +280,7 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
             return;
         }
         id stickerObj = args[@"sticker"];
-        if ([stickerObj isKindOfClass:[NSDictionary class]]) {
-            NSDictionary *stickerDict = [(NSDictionary *)stickerObj copy];
-            _stickers[@(slot)] = stickerDict;
-            id rawEnabled = stickerDict[@"enabled"];
-            if ([rawEnabled isKindOfClass:[NSNumber class]] && ![(NSNumber *)rawEnabled boolValue]) {
-                [_sharedMetalEngine setStickerAtSlot:(int)slot
-                                             enabled:NO
-                                              anchor:0
-                                             texture:nil
-                                               scale:1.0f
-                                             offsetX:0.0f
-                                             offsetY:0.0f
-                                         rotationRad:0.0f
-                                             opacity:0.0f
-                                       textureAspect:1.0f
-                                         triggerRule:0];
-            }
-        } else {
+        if (stickerObj == nil || stickerObj == [NSNull null]) {
             [_stickers removeObjectForKey:@(slot)];
             [_sharedMetalEngine setStickerAtSlot:(int)slot
                                          enabled:NO
@@ -273,6 +293,53 @@ static BOOL isValidVirtualBgMode(NSString *mode) {
                                          opacity:0.0f
                                    textureAspect:1.0f
                                      triggerRule:0];
+        } else if ([stickerObj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *stickerDict = [(NSDictionary *)stickerObj copy];
+            id rawEnabled = stickerDict[@"enabled"];
+            if (rawEnabled != nil &&
+                (![rawEnabled isKindOfClass:[NSNumber class]] ||
+                 CFGetTypeID((__bridge CFTypeRef)rawEnabled) != CFBooleanGetTypeID())) {
+                result([FlutterError errorWithCode:@"invalid_args"
+                                           message:@"sticker.enabled must be a boolean."
+                                           details:nil]);
+                return;
+            }
+            BOOL enabled = rawEnabled ? [(NSNumber *)rawEnabled boolValue] : YES;
+            if (!enabled) {
+                _stickers[@(slot)] = stickerDict;
+                [_sharedMetalEngine setStickerAtSlot:(int)slot
+                                             enabled:NO
+                                              anchor:0
+                                             texture:nil
+                                               scale:1.0f
+                                             offsetX:0.0f
+                                             offsetY:0.0f
+                                         rotationRad:0.0f
+                                             opacity:0.0f
+                                       textureAspect:1.0f
+                                         triggerRule:0];
+            } else {
+                id rawScale = stickerDict[@"scale"];
+                id rawOpacity = stickerDict[@"opacity"];
+                id rawAspect = stickerDict[@"textureAspect"];
+                if ((rawScale && (!isStrictNumber(rawScale) || [rawScale doubleValue] <= 0.0 || [rawScale doubleValue] > 4.0)) ||
+                    (rawOpacity && (!isStrictNumber(rawOpacity) || [rawOpacity doubleValue] < 0.0 || [rawOpacity doubleValue] > 1.0)) ||
+                    (rawAspect && (!isStrictNumber(rawAspect) || [rawAspect doubleValue] <= 0.0 || [rawAspect doubleValue] > 16.0))) {
+                    result([FlutterError errorWithCode:@"invalid_args"
+                                               message:@"Invalid sticker scale, opacity, or textureAspect."
+                                               details:nil]);
+                    return;
+                }
+                result([FlutterError errorWithCode:@"unsupported_texture_handle"
+                                           message:@"iOS Metal backend requires an MTLTexture via FLTLiveBeautyMetalEngine.setStickerAtSlot:."
+                                           details:nil]);
+                return;
+            }
+        } else {
+            result([FlutterError errorWithCode:@"invalid_args"
+                                       message:@"sticker must be a dictionary or null."
+                                       details:nil]);
+            return;
         }
         result(nil);
     } else if ([@"clearStickers" isEqualToString:call.method]) {

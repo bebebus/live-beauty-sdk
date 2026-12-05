@@ -25,7 +25,14 @@ constexpr uint32_t kGlCullFace             = 0x0B44;
 constexpr uint32_t kGlDepthTest            = 0x0B71;
 constexpr uint32_t kGlBlend                = 0x0BE2;
 constexpr uint32_t kGlScissorTest          = 0x0C11;
+constexpr uint32_t kGlUnpackRowLength      = 0x0CF2;
+constexpr uint32_t kGlUnpackSkipRows       = 0x0CF3;
+constexpr uint32_t kGlUnpackSkipPixels     = 0x0CF4;
 constexpr uint32_t kGlUnpackAlignment      = 0x0CF5;
+constexpr uint32_t kGlPixelUnpackBuffer    = 0x88EC;
+constexpr uint32_t kGlPixelUnpackBinding   = 0x88EF;
+constexpr uint32_t kGlUnpackFlipYWebgl     = 0x9240;
+constexpr uint32_t kGlUnpackPremulWebgl    = 0x9241;
 constexpr uint32_t kGlTexture2D            = 0x0DE1;
 constexpr uint32_t kGlUnsignedByte         = 0x1401;
 constexpr uint32_t kGlUnsignedShort        = 0x1403;
@@ -80,6 +87,57 @@ public:
 private:
     const WebGl2DispatchTable& gl_;
     uint32_t prevVao_ = 0;
+};
+
+class ScopedWebGlUnpackState {
+public:
+    ScopedWebGlUnpackState(const WebGl2DispatchTable& gl, int wantAlign)
+        : gl_(gl), wantAlign_(wantAlign) {
+        if (gl_.getIntegerv) {
+            gl_.getIntegerv(kGlUnpackAlignment, &prevAlign_);
+            gl_.getIntegerv(kGlUnpackRowLength, &prevRowLen_);
+            gl_.getIntegerv(kGlUnpackSkipRows, &prevSkipRows_);
+            gl_.getIntegerv(kGlUnpackSkipPixels, &prevSkipPixels_);
+            gl_.getIntegerv(kGlPixelUnpackBinding, &prevUnpackBuf_);
+            gl_.getIntegerv(kGlUnpackFlipYWebgl, &prevFlipY_);
+            gl_.getIntegerv(kGlUnpackPremulWebgl, &prevPremul_);
+            while (gl_.getError && gl_.getError() != kGlNoError) {}
+        }
+        if (gl_.pixelStorei) {
+            if (prevAlign_ != wantAlign_) gl_.pixelStorei(kGlUnpackAlignment, wantAlign_);
+            if (prevRowLen_ != 0) gl_.pixelStorei(kGlUnpackRowLength, 0);
+            if (prevSkipRows_ != 0) gl_.pixelStorei(kGlUnpackSkipRows, 0);
+            if (prevSkipPixels_ != 0) gl_.pixelStorei(kGlUnpackSkipPixels, 0);
+            if (prevFlipY_ != 0) gl_.pixelStorei(kGlUnpackFlipYWebgl, 0);
+            if (prevPremul_ != 0) gl_.pixelStorei(kGlUnpackPremulWebgl, 0);
+        }
+        if (prevUnpackBuf_ != 0 && gl_.bindBuffer) {
+            gl_.bindBuffer(kGlPixelUnpackBuffer, 0);
+        }
+    }
+    ~ScopedWebGlUnpackState() {
+        if (prevUnpackBuf_ != 0 && gl_.bindBuffer) {
+            gl_.bindBuffer(kGlPixelUnpackBuffer, static_cast<uint32_t>(prevUnpackBuf_));
+        }
+        if (gl_.pixelStorei) {
+            if (prevPremul_ != 0) gl_.pixelStorei(kGlUnpackPremulWebgl, prevPremul_);
+            if (prevFlipY_ != 0) gl_.pixelStorei(kGlUnpackFlipYWebgl, prevFlipY_);
+            if (prevSkipPixels_ != 0) gl_.pixelStorei(kGlUnpackSkipPixels, prevSkipPixels_);
+            if (prevSkipRows_ != 0) gl_.pixelStorei(kGlUnpackSkipRows, prevSkipRows_);
+            if (prevRowLen_ != 0) gl_.pixelStorei(kGlUnpackRowLength, prevRowLen_);
+            if (prevAlign_ != wantAlign_) gl_.pixelStorei(kGlUnpackAlignment, prevAlign_);
+        }
+    }
+private:
+    const WebGl2DispatchTable& gl_;
+    int wantAlign_ = 4;
+    int prevAlign_ = 4;
+    int prevRowLen_ = 0;
+    int prevSkipRows_ = 0;
+    int prevSkipPixels_ = 0;
+    int prevUnpackBuf_ = 0;
+    int prevFlipY_ = 0;
+    int prevPremul_ = 0;
 };
 
 }  // namespace
@@ -220,10 +278,34 @@ void WebGl2Device::releaseAll(bool contextAlive) {
     }
 }
 
+void WebGl2Device::eraseStaleExternalTexture(uint32_t glTex) {
+    if (glTex == 0) return;
+    for (auto it = textures_.begin(); it != textures_.end(); ) {
+        if (it->second.external && it->second.glTex == glTex) {
+            it = textures_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 TextureId WebGl2Device::wrapExternalTexture(uint32_t webglTexId) {
     if (webglTexId == 0) return kInvalidTexture;
+    // v3.9.16 (#19): Prefer active internal TextureId on handle reuse and bound external wrappers.
     for (const auto& [id, rec] : textures_) {
-        if (rec.glTex == webglTexId) return id;
+        if (!rec.external && rec.glTex == webglTexId) return id;
+    }
+    size_t extCount = 0;
+    TextureId oldestExt = kInvalidTexture;
+    for (const auto& [id, rec] : textures_) {
+        if (rec.external) {
+            if (rec.glTex == webglTexId) return id;
+            ++extCount;
+            if (oldestExt == kInvalidTexture || id < oldestExt) oldestExt = id;
+        }
+    }
+    if (extCount >= 128 && oldestExt != kInvalidTexture) {
+        textures_.erase(oldestExt);
     }
     const TextureId id = nextId_++;
     textures_[id] = TexRecord{webglTexId, true};
@@ -334,6 +416,7 @@ RenderTargetId WebGl2Device::createRenderTarget(int width, int height, TextureFo
             if (glTex && gl_.deleteTextures) gl_.deleteTextures(1, &glTex);
             return kInvalidRenderTarget;
         }
+        eraseStaleExternalTexture(glTex);
         const TextureId texId = nextId_++;
         textures_[texId] = TexRecord{glTex, false};
         const RenderTargetId rtId = nextId_++;
@@ -409,16 +492,18 @@ TextureId WebGl2Device::createTexture2D(int width, int height, TextureFormat for
         : (format == TextureFormat::kRgba16f ? static_cast<int>(kGlRgba16f) : static_cast<int>(kGlRgba8));
     const uint32_t baseFmt = (format == TextureFormat::kR8) ? kGlRed : kGlRgba;
     const uint32_t dataType = (format == TextureFormat::kRgba16f) ? kGlHalfFloat : kGlUnsignedByte;
-    int prevAlign = 4;
-    if (gl_.getIntegerv) gl_.getIntegerv(kGlUnpackAlignment, &prevAlign);
     const int wantAlign = (format == TextureFormat::kR8) ? 1 : 4;
-    if (prevAlign != wantAlign) gl_.pixelStorei(kGlUnpackAlignment, wantAlign);
-    gl_.texImage2D(kGlTexture2D, 0, internalFmt, width, height, 0, baseFmt, dataType, pixels);
-    if (prevAlign != wantAlign) gl_.pixelStorei(kGlUnpackAlignment, prevAlign);
+    if (pixels) {
+        ScopedWebGlUnpackState unpackGuard(gl_, wantAlign);
+        gl_.texImage2D(kGlTexture2D, 0, internalFmt, width, height, 0, baseFmt, dataType, pixels);
+    } else {
+        gl_.texImage2D(kGlTexture2D, 0, internalFmt, width, height, 0, baseFmt, dataType, nullptr);
+    }
     gl_.bindTexture(kGlTexture2D, static_cast<uint32_t>(prevTex2d));
     if (gl_.activeTexture && prevActiveTex >= static_cast<int>(kGlTexture0)) {
         gl_.activeTexture(static_cast<uint32_t>(prevActiveTex));
     }
+    eraseStaleExternalTexture(glTex);
     const TextureId id = nextId_++;
     textures_[id] = TexRecord{glTex, false};
     return id;
@@ -436,12 +521,11 @@ void WebGl2Device::updateTexture2D(TextureId tex, int width, int height, Texture
     gl_.bindTexture(kGlTexture2D, glTex);
     const uint32_t baseFmt = (format == TextureFormat::kR8) ? kGlRed : kGlRgba;
     const uint32_t dataType = (format == TextureFormat::kRgba16f) ? kGlHalfFloat : kGlUnsignedByte;
-    int prevAlign = 4;
-    if (gl_.getIntegerv) gl_.getIntegerv(kGlUnpackAlignment, &prevAlign);
     const int wantAlign = (format == TextureFormat::kR8) ? 1 : 4;
-    if (prevAlign != wantAlign) gl_.pixelStorei(kGlUnpackAlignment, wantAlign);
-    gl_.texSubImage2D(kGlTexture2D, 0, 0, 0, width, height, baseFmt, dataType, pixels);
-    if (prevAlign != wantAlign) gl_.pixelStorei(kGlUnpackAlignment, prevAlign);
+    {
+        ScopedWebGlUnpackState unpackGuard(gl_, wantAlign);
+        gl_.texSubImage2D(kGlTexture2D, 0, 0, 0, width, height, baseFmt, dataType, pixels);
+    }
     gl_.bindTexture(kGlTexture2D, static_cast<uint32_t>(prevTex2d));
     if (gl_.activeTexture && prevActiveTex >= static_cast<int>(kGlTexture0)) {
         gl_.activeTexture(static_cast<uint32_t>(prevActiveTex));

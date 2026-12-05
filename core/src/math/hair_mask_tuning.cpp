@@ -117,16 +117,19 @@ void HairMaskGate::reset() {
 float HairMaskGate::update(
     bool hasValidMask, int64_t maskStampMs, int64_t displayMs,
     float bodyFade, int64_t latestFaceMs, int64_t missSinceMs, int64_t nowMs) {
-    const int64_t dt = (lastUpdateMs_ == kTimeInvalid)
-        ? 0
-        : std::clamp<int64_t>(nowMs - lastUpdateMs_, 0, 100);
-    lastUpdateMs_ = nowMs;
+    int64_t dt = 0;
+    if (nowMs != kTimeInvalid && lastUpdateMs_ != kTimeInvalid && nowMs >= lastUpdateMs_) {
+        const uint64_t delta = static_cast<uint64_t>(nowMs) - static_cast<uint64_t>(lastUpdateMs_);
+        dt = static_cast<int64_t>(std::min<uint64_t>(delta, 100ULL));
+    }
+    if (nowMs != kTimeInvalid) lastUpdateMs_ = nowMs;
 
     if (hasValidMask) {
-        lastPresentMs_ = nowMs;
+        if (nowMs != kTimeInvalid) lastPresentMs_ = nowMs;
         presence_ = std::min(1.0f, presence_ + static_cast<float>(dt) / HairMaskTuning::kPresenceFadeInMs);
-    } else if (lastPresentMs_ != kTimeInvalid &&
-               (nowMs - lastPresentMs_) > static_cast<int64_t>(HairMaskTuning::kPresenceHoldMs)) {
+    } else if (lastPresentMs_ != kTimeInvalid && nowMs != kTimeInvalid && nowMs >= lastPresentMs_ &&
+               (static_cast<uint64_t>(nowMs) - static_cast<uint64_t>(lastPresentMs_)) >
+                   static_cast<uint64_t>(HairMaskTuning::kPresenceHoldMs)) {
         presence_ = std::max(0.0f, presence_ - static_cast<float>(dt) / HairMaskTuning::kPresenceFadeOutMs);
     } else if (lastPresentMs_ == kTimeInvalid) {
         presence_ = 0.0f;
@@ -134,8 +137,14 @@ float HairMaskGate::update(
 
     const int64_t faceClockMs = (displayMs != kTimeInvalid) ? displayMs : nowMs;
     faceKeep_ = HairMaskTuning::faceKeep(faceKeep_, latestFaceMs, missSinceMs, faceClockMs, dt, false);
+    float signedLagMs = 0.0f;
+    if (maskStampMs != kTimeInvalid && faceClockMs != kTimeInvalid) {
+        signedLagMs = (maskStampMs >= faceClockMs)
+            ? static_cast<float>(static_cast<uint64_t>(maskStampMs) - static_cast<uint64_t>(faceClockMs))
+            : -static_cast<float>(static_cast<uint64_t>(faceClockMs) - static_cast<uint64_t>(maskStampMs));
+    }
     const float freshness = (hasValidMask && maskStampMs != kTimeInvalid && faceClockMs != kTimeInvalid)
-        ? HairMaskTuning::fresh(static_cast<float>(maskStampMs - faceClockMs))
+        ? HairMaskTuning::fresh(signedLagMs)
         : 0.0f;
     level_ = HairMaskTuning::shown(presence_, freshness, bodyFade * faceKeep_, 0.0f);
     return level_;

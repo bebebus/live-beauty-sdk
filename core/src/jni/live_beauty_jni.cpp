@@ -56,6 +56,25 @@ std::string toStdString(JNIEnv* env, jstring js) {
     return std::string(chars);
 }
 
+bool toStdStringChecked(JNIEnv* env, jstring js, std::string& out) {
+    out.clear();
+    if (env->ExceptionCheck()) return false;
+    if (!js) return true;
+    const char* chars = env->GetStringUTFChars(js, nullptr);
+    if (!chars) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return false;
+    }
+    struct Guard {
+        JNIEnv* e;
+        jstring s;
+        const char* p;
+        ~Guard() { e->ReleaseStringUTFChars(s, p); }
+    } guard{env, js, chars};
+    out.assign(chars);
+    return true;
+}
+
 }  // namespace
 
 extern "C" {
@@ -653,31 +672,51 @@ static jboolean applyBundleInternal(
     JNIEnv* env, JniEngineHandle* handle, jstring manifestJsonStr,
     jobjectArray assetPathsArr, jintArray texGlIdsArr) {
     try {
-        const std::string json = toStdString(env, manifestJsonStr);
+        std::string json;
+        // v3.9.16 (#22): Abort cleanly without mutating engine state on JNI OOM / pending Java exception.
+        if (!toStdStringChecked(env, manifestJsonStr, json)) {
+            return JNI_FALSE;
+        }
         std::vector<std::pair<std::string, uint32_t>> texTable;
         if (assetPathsArr && texGlIdsArr) {
             const jsize nPaths = env->GetArrayLength(assetPathsArr);
             const jsize nIds = env->GetArrayLength(texGlIdsArr);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                return JNI_FALSE;
+            }
             const jsize n = std::min(nPaths, nIds);
             if (n > 0) {
                 jint* ids = env->GetIntArrayElements(texGlIdsArr, nullptr);
-                if (ids) {
-                    struct IntArrGuard {
-                        JNIEnv* e;
-                        jintArray a;
-                        jint* p;
-                        ~IntArrGuard() { e->ReleaseIntArrayElements(a, p, JNI_ABORT); }
-                    } idsGuard{env, texGlIdsArr, ids};
-                    texTable.reserve(static_cast<size_t>(n));
-                    for (jsize i = 0; i < n; ++i) {
-                        auto jPath = static_cast<jstring>(env->GetObjectArrayElement(assetPathsArr, i));
-                        if (jPath) {
-                            struct LocalRefGuard {
-                                JNIEnv* e;
-                                jobject o;
-                                ~LocalRefGuard() { e->DeleteLocalRef(o); }
-                            } refGuard{env, jPath};
-                            texTable.emplace_back(toStdString(env, jPath), static_cast<uint32_t>(ids[i]));
+                if (!ids) {
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                    return JNI_FALSE;
+                }
+                struct IntArrGuard {
+                    JNIEnv* e;
+                    jintArray a;
+                    jint* p;
+                    ~IntArrGuard() { e->ReleaseIntArrayElements(a, p, JNI_ABORT); }
+                } idsGuard{env, texGlIdsArr, ids};
+                texTable.reserve(static_cast<size_t>(n));
+                for (jsize i = 0; i < n; ++i) {
+                    jobject elem = env->GetObjectArrayElement(assetPathsArr, i);
+                    if (env->ExceptionCheck()) {
+                        env->ExceptionClear();
+                        return JNI_FALSE;
+                    }
+                    if (elem) {
+                        struct LocalRefGuard {
+                            JNIEnv* e;
+                            jobject o;
+                            ~LocalRefGuard() { e->DeleteLocalRef(o); }
+                        } refGuard{env, elem};
+                        std::string pathStr;
+                        if (!toStdStringChecked(env, static_cast<jstring>(elem), pathStr)) {
+                            return JNI_FALSE;
+                        }
+                        if (!pathStr.empty()) {
+                            texTable.emplace_back(std::move(pathStr), static_cast<uint32_t>(ids[i]));
                         }
                     }
                 }

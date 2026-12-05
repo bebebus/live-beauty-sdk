@@ -374,26 +374,61 @@ void RenderPipeline::pushFrameDelay(
         return;
     }
     if (delayW_ != width || delayH_ != height || rtDelay_[0] == kInvalidRenderTarget) {
+        bool allAllocated = true;
         for (int i = 0; i < kMaxDelaySlots; ++i) {
-            if (rtDelay_[i] != kInvalidRenderTarget) device_.destroyRenderTarget(rtDelay_[i]);
-            rtDelay_[i] = device_.createRenderTarget(width, height, TextureFormat::kRgba8);
+            if (rtDelay_[i] != kInvalidRenderTarget) {
+                device_.destroyRenderTarget(rtDelay_[i]);
+                rtDelay_[i] = kInvalidRenderTarget;
+            }
             delayStamps_[i] = kTimeInvalid;
+        }
+        for (int i = 0; i < kMaxDelaySlots; ++i) {
+            rtDelay_[i] = device_.createRenderTarget(width, height, TextureFormat::kRgba8);
+            if (rtDelay_[i] == kInvalidRenderTarget) {
+                allAllocated = false;
+                break;
+            }
+        }
+        // v3.9.16 (#14): If any delay-ring RT allocation fails (VRAM pressure), release partial
+        // slots and fall back cleanly to passthrough instead of emitting kInvalidTexture or thrashing.
+        if (!allAllocated) {
+            for (int i = 0; i < kMaxDelaySlots; ++i) {
+                if (rtDelay_[i] != kInvalidRenderTarget) {
+                    device_.destroyRenderTarget(rtDelay_[i]);
+                    rtDelay_[i] = kInvalidRenderTarget;
+                }
+                delayStamps_[i] = kTimeInvalid;
+            }
+            delayW_ = 0;
+            delayH_ = 0;
+            delayWriteIdx_ = 0;
+            delayCount_ = 0;
+            outTex = inputTex;
+            outTsMs = inputTsMs;
+            return;
         }
         delayW_ = width;
         delayH_ = height;
         delayWriteIdx_ = 0;
         delayCount_ = 0;
     } else if (delayCount_ > 0) {
-        // v3.9.11 (#10): Reset ring across timestamp reversals or >500ms pauses/gaps so stale pre-pause
-        // frames and outdated timestamps are never emitted on resume.
+        // v3.9.11 (#10) + v3.9.16 (#18): Reset ring across timestamp reversals or >500ms pauses/gaps
+        // using unsigned arithmetic to avoid signed-64 overflow UB with kTimeInvalid.
         const int prevSlot = (delayWriteIdx_ + kMaxDelaySlots - 1) % kMaxDelaySlots;
         const int64_t prevStamp = delayStamps_[prevSlot];
-        if (prevStamp != kTimeInvalid && (inputTsMs < prevStamp || (inputTsMs - prevStamp) > 500)) {
+        if (prevStamp != kTimeInvalid && inputTsMs != kTimeInvalid &&
+            (inputTsMs < prevStamp ||
+             (static_cast<uint64_t>(inputTsMs) - static_cast<uint64_t>(prevStamp)) > 500ULL)) {
             resetFrameDelay();
         }
     }
 
     const int writeSlot = delayWriteIdx_;
+    if (rtDelay_[writeSlot] == kInvalidRenderTarget) {
+        outTex = inputTex;
+        outTsMs = inputTsMs;
+        return;
+    }
     RenderState st{};
     TextureBindings tb{};
     UniformBlock ub{};
@@ -1347,34 +1382,40 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                         rtVbgBlur_ = device_.createRenderTarget(bgW_, bgH_, TextureFormat::kRgba8);
                     }
                     ensureRt(rtBg_[1], bgW_, bgH_, TextureFormat::kRgba8);
-                    RenderState st{};
-                    TextureBindings tb{};
-                    UniformBlock ub{};
-                    tb.bind(0, assets_.virtualBgTex);
-                    device_.beginPass(rtVbgBlur_, bgW_, bgH_, LoadOp::kDontCare);
-                    device_.drawFullScreenQuad(ShaderId::kPassThrough, st, tb, ub);
-                    device_.endPass();
-                    static constexpr float kVbgSteps[2] = {1.0f, 1.5f};
-                    for (int pass = 0; pass < 2; ++pass) {
-                        const float stepScale = kVbgSteps[pass];
-                        tb.clear(); ub.clear();
-                        tb.bind(0, device_.textureOf(rtVbgBlur_));
-                        ub.push(stepScale / static_cast<float>(bgW_), 0.0f, 0.0f, 0.0f);
-                        device_.beginPass(rtBg_[1], bgW_, bgH_, LoadOp::kDontCare);
-                        device_.drawFullScreenQuad(ShaderId::kBgBlur, st, tb, ub);
-                        device_.endPass();
-                        tb.clear(); ub.clear();
-                        tb.bind(0, device_.textureOf(rtBg_[1]));
-                        ub.push(0.0f, stepScale / static_cast<float>(bgH_), 0.0f, 0.0f);
+                    // v3.9.16 (#15): Only execute blur and cache as valid when both RTs allocated cleanly;
+                    // otherwise leave vbgBlurValid_ false so unblurred virtualBgTex is shown instead of black.
+                    if (rtVbgBlur_ != kInvalidRenderTarget && rtBg_[1] != kInvalidRenderTarget) {
+                        RenderState st{};
+                        TextureBindings tb{};
+                        UniformBlock ub{};
+                        tb.bind(0, assets_.virtualBgTex);
                         device_.beginPass(rtVbgBlur_, bgW_, bgH_, LoadOp::kDontCare);
-                        device_.drawFullScreenQuad(ShaderId::kBgBlur, st, tb, ub);
+                        device_.drawFullScreenQuad(ShaderId::kPassThrough, st, tb, ub);
                         device_.endPass();
+                        static constexpr float kVbgSteps[2] = {1.0f, 1.5f};
+                        for (int pass = 0; pass < 2; ++pass) {
+                            const float stepScale = kVbgSteps[pass];
+                            tb.clear(); ub.clear();
+                            tb.bind(0, device_.textureOf(rtVbgBlur_));
+                            ub.push(stepScale / static_cast<float>(bgW_), 0.0f, 0.0f, 0.0f);
+                            device_.beginPass(rtBg_[1], bgW_, bgH_, LoadOp::kDontCare);
+                            device_.drawFullScreenQuad(ShaderId::kBgBlur, st, tb, ub);
+                            device_.endPass();
+                            tb.clear(); ub.clear();
+                            tb.bind(0, device_.textureOf(rtBg_[1]));
+                            ub.push(0.0f, stepScale / static_cast<float>(bgH_), 0.0f, 0.0f);
+                            device_.beginPass(rtVbgBlur_, bgW_, bgH_, LoadOp::kDontCare);
+                            device_.drawFullScreenQuad(ShaderId::kBgBlur, st, tb, ub);
+                            device_.endPass();
+                        }
+                        cachedVbgTex_ = assets_.virtualBgTex;
+                        cachedVbgGen_ = assets_.virtualBgGeneration;
+                        cachedVbgW_ = bgW_;
+                        cachedVbgH_ = bgH_;
+                        vbgBlurValid_ = true;
+                    } else {
+                        vbgBlurValid_ = false;
                     }
-                    cachedVbgTex_ = assets_.virtualBgTex;
-                    cachedVbgGen_ = assets_.virtualBgGeneration;
-                    cachedVbgW_ = bgW_;
-                    cachedVbgH_ = bgH_;
-                    vbgBlurValid_ = true;
                 }
                 if (vbgBlurValid_ && rtVbgBlur_ != kInvalidRenderTarget) {
                     bgSource = device_.textureOf(rtVbgBlur_);
@@ -1545,8 +1586,9 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
             }
             if (!gotChin) {
                 // Hold last valid ratio & chinClearance during transient face loss (< 1000ms); ramp smoothly afterward.
-                if (neckBandValid_ && neckBandLastValidMs_ != kTimeInvalid &&
-                    in.nowMs - neckBandLastValidMs_ > 1000) {
+                if (neckBandValid_ && neckBandLastValidMs_ != kTimeInvalid && in.nowMs != kTimeInvalid &&
+                    in.nowMs >= neckBandLastValidMs_ &&
+                    (static_cast<uint64_t>(in.nowMs) - static_cast<uint64_t>(neckBandLastValidMs_)) > 1000ULL) {
                     const float alphaBack = 1.0f - std::exp(-dtNeckMs / 300.0f);
                     neckBandRatio_ += alphaBack * (0.30f - neckBandRatio_);
                     chinClearanceState_ += alphaBack * (1.0f - chinClearanceState_);

@@ -435,7 +435,12 @@ internal class VideoBackgroundPlayer {
         activePath = ""
 
         if (session != null) {
-            try { session.st.setOnFrameAvailableListener(null) } catch (_: Throwable) {}
+            // v3.10.1 (#54): Guard against concurrent SurfaceTexture.release() on the decoder thread.
+            synchronized(session.stLock) {
+                if (!session.stReleased) {
+                    try { session.st.setOnFrameAvailableListener(null) } catch (_: Throwable) {}
+                }
+            }
             // 仅在解码线程已彻底退出（MediaCodec 已 release）时由 GL 线程立即释放 Surface；
             // 若硬件解码线程仍在退出中，释放权留给 runDecodeLoop 的 finally。
             if (thread == null || !thread.isAlive) {

@@ -4,11 +4,18 @@
 
 namespace livebeauty {
 
+namespace {
+
+inline bool finiteNonZero(float v) { return std::isfinite(v) && v != 0.0f; }
+inline bool finiteAbsGt(float v, float threshold) { return std::isfinite(v) && std::fabs(v) > threshold; }
+
+}  // namespace
+
 bool BeautyConfig::hasFaceReshape() const {
     return faceSlim > 0.0f || eyeEnlarge > 0.0f || vFace > 0.0f || faceNarrow > 0.0f || faceSmall > 0.0f ||
-           cheekboneSlim > 0.0f || chinShape != 0.0f || foreheadShape != 0.0f || cranialTop > 0.0f ||
-           eyeDistance != 0.0f || eyeCorner != 0.0f || noseSlim > 0.0f ||
-           noseLength != 0.0f || mouthSize != 0.0f || mouthSmile > 0.0f;
+           cheekboneSlim > 0.0f || finiteNonZero(chinShape) || finiteNonZero(foreheadShape) || cranialTop > 0.0f ||
+           finiteNonZero(eyeDistance) || finiteNonZero(eyeCorner) || noseSlim > 0.0f ||
+           finiteNonZero(noseLength) || finiteNonZero(mouthSize) || mouthSmile > 0.0f;
 }
 
 bool BeautyConfig::hasBodyReshape() const {
@@ -36,12 +43,12 @@ bool BeautyConfig::needsFaceTracking() const {
 
 bool BeautyConfig::isProcessing() const {
     if (!enabled || compareOriginal) return false;
-    return smoothing > 0.0f || brightness != 0.0f || filter != ColorFilterStyle::kNone ||
-           sharpness > 0.0f || std::fabs(saturation - 1.0f) > 1e-4f || whiten > 0.0f ||
-           rosy > 0.0f || radiance > 0.0f || relight > 0.0f || oilControl > 0.0f ||
+    return smoothing > 0.0f || finiteNonZero(brightness) || filter != ColorFilterStyle::kNone ||
+           sharpness > 0.0f || (std::isfinite(saturation) && std::fabs(saturation - 1.0f) > 1e-4f) ||
+           whiten > 0.0f || rosy > 0.0f || radiance > 0.0f || relight > 0.0f || oilControl > 0.0f ||
            neckTone > 0.0f || blemishRemove > 0.0f || hairDye > 0.0f || hairShine > 0.0f ||
            bloom > 0.0f || filmGrain > 0.0f ||
-           std::fabs(colorTemp) > 1e-4f || std::fabs(colorTint) > 1e-4f ||
+           finiteAbsGt(colorTemp, 1e-4f) || finiteAbsGt(colorTint, 1e-4f) ||
            autoWhiteBalance > 0.0f ||
            backgroundBlur > 0.0f ||
            backgroundMode == BackgroundMode::kVirtualImage ||

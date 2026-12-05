@@ -84,6 +84,8 @@ private:
     const ProgramCache& ensureProgram(ShaderId id);
     bool ensureQuadVbo();
     void ensureExtensionsProbed();
+    void eraseStaleExternalTexture(uint32_t glTex);
+    void eraseStaleExternalFramebuffer(uint32_t fbo);
     void applyStateAndUniforms(const ProgramCache& pc, const RenderState& state,
                                const TextureBindings& textures, const UniformBlock& uniforms);
     void restoreSharedState();
@@ -101,6 +103,7 @@ private:
     // 0 = unprobed, 1 = GLES3 RGBA16F + HALF_FLOAT, 2 = GLES2 RGBA + HALF_FLOAT_OES + linear, 3 = RGBA8 fallback
     int halfFloatMode_ = 0;
     bool extProbed_ = false;
+    bool isEs3_ = false;
     using FnInvalidateFramebuffer = void (*)(uint32_t, int, const uint32_t*);
     FnInvalidateFramebuffer fnInvalidateFramebuffer_ = nullptr;
     FnInvalidateFramebuffer fnDiscardFramebuffer_ = nullptr;

@@ -53,8 +53,13 @@ public:
     RenderTargetId activeRt = kInvalidRenderTarget;
     int activeVpW = 0;
     int activeVpH = 0;
+    int failCreateRtAfter = -1;
+    int createRtAttempts = 0;
 
     RenderTargetId createRenderTarget(int /*w*/, int /*h*/, TextureFormat fmt) override {
+        if (failCreateRtAfter >= 0 && createRtAttempts++ >= failCreateRtAfter) {
+            return kInvalidRenderTarget;
+        }
         createdRtFormats.push_back(fmt);
         const RenderTargetId rt = nextId_++;
         const TextureId tex = nextId_++;
@@ -4807,6 +4812,156 @@ void testV3915AuditPipelineFixes() {
     }
 }
 
+void testV3916AuditPipelineFixes() {
+    // 1. #17: LiveBeautyEngine::setConfig sanitizes NaN/Inf/out-of-range fields cleanly.
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        BeautyConfig cfg{};
+        cfg.enabled = true;
+        cfg.smoothing = std::numeric_limits<float>::quiet_NaN();
+        cfg.sharpness = std::numeric_limits<float>::infinity();
+        cfg.skinTexture = std::numeric_limits<float>::quiet_NaN();
+        cfg.brightness = std::numeric_limits<float>::quiet_NaN();
+        cfg.maxFaces = 99;
+        cfg.frameDelayFrames = -5;
+        engine.setConfig(cfg);
+        EXPECT_TRUE(engine.config().smoothing == 0.0f);
+        EXPECT_TRUE(engine.config().sharpness == 0.0f);
+        EXPECT_TRUE(engine.config().skinTexture == 0.0f);
+        EXPECT_TRUE(engine.config().brightness == 0.0f);
+        EXPECT_TRUE(engine.config().maxFaces == 2);
+        EXPECT_TRUE(engine.config().frameDelayFrames == 0);
+        EXPECT_TRUE(!engine.config().isProcessing());
+    }
+
+    // 2. #14 & #15: Failing RT allocation falls back cleanly in pushFrameDelay & kVirtualBlur (no kInvalidTexture, no black cache).
+    {
+        MockRhiDevice dev;
+        dev.failCreateRtAfter = 2;  // Fails during 5-slot delay ring allocation
+        RenderPipeline pipe(dev);
+        const TextureId inTex = dev.createTexture2D(320, 568, TextureFormat::kRgba8, nullptr);
+        TextureId delayedTex = kInvalidTexture;
+        int64_t delayedTs = 0;
+        pipe.pushFrameDelay(inTex, 1000, 2, 320, 568, delayedTex, delayedTs);
+        EXPECT_TRUE(delayedTex == inTex);
+        EXPECT_TRUE(delayedTs == 1000);
+        pipe.releaseGpuResources();
+    }
+
+    // 3. #19 & #20: WebGl2Device clears stale external alias on handle reuse & saves/restores UNPACK state.
+    {
+        static int unpackRowLen = 128;
+        static int unpackFlipY = 1;
+        static int unpackPremul = 1;
+        static int unpackBuf = 7;
+        static int sawRowLenDuringUpload = -1;
+        static int sawFlipYDuringUpload = -1;
+        static int sawPremulDuringUpload = -1;
+        static int sawBufDuringUpload = -1;
+        static uint32_t nextGenTex = 10;
+
+        unpackRowLen = 128;
+        unpackFlipY = 1;
+        unpackPremul = 1;
+        unpackBuf = 7;
+        sawRowLenDuringUpload = -1;
+        sawFlipYDuringUpload = -1;
+        sawPremulDuringUpload = -1;
+        sawBufDuringUpload = -1;
+        nextGenTex = 10;
+
+        livebeauty::rhi::webgl::WebGl2DispatchTable gl{};
+        gl.genTextures = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = nextGenTex++; };
+        gl.deleteTextures = [](int, const uint32_t*) {};
+        gl.bindTexture = [](uint32_t, uint32_t) {};
+        gl.activeTexture = [](uint32_t) {};
+        gl.texParameteri = [](uint32_t, uint32_t, int) {};
+        gl.getIntegerv = [](uint32_t pname, int* out) {
+            if (!out) return;
+            if (pname == 0x0CF2) *out = unpackRowLen;
+            else if (pname == 0x9240) *out = unpackFlipY;
+            else if (pname == 0x9241) *out = unpackPremul;
+            else if (pname == 0x88EF) *out = unpackBuf;
+            else if (pname == 0x0CF5) *out = 4;
+            else *out = 0;
+        };
+        gl.pixelStorei = [](uint32_t pname, int param) {
+            if (pname == 0x0CF2) unpackRowLen = param;
+            else if (pname == 0x9240) unpackFlipY = param;
+            else if (pname == 0x9241) unpackPremul = param;
+        };
+        gl.bindBuffer = [](uint32_t target, uint32_t buf) {
+            if (target == 0x88EC) unpackBuf = static_cast<int>(buf);
+        };
+        gl.texImage2D = [](uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void* px) {
+            if (px) {
+                sawRowLenDuringUpload = unpackRowLen;
+                sawFlipYDuringUpload = unpackFlipY;
+                sawPremulDuringUpload = unpackPremul;
+                sawBufDuringUpload = unpackBuf;
+            }
+        };
+        gl.texSubImage2D = [](uint32_t, int, int, int, int, int, uint32_t, uint32_t, const void*) {};
+        gl.genFramebuffers = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = 1; };
+        gl.deleteFramebuffers = [](int, const uint32_t*) {};
+        gl.bindFramebuffer = [](uint32_t, uint32_t) {};
+        gl.framebufferTexture2D = [](uint32_t, uint32_t, uint32_t, uint32_t, int) {};
+        gl.checkFramebufferStatus = [](uint32_t) -> uint32_t { return 0x8CD5; };
+        gl.genBuffers = [](int n, uint32_t* ids) { for (int i = 0; i < n; ++i) ids[i] = 1; };
+        gl.deleteBuffers = [](int, const uint32_t*) {};
+        gl.bufferData = [](uint32_t, ptrdiff_t, const void*, uint32_t) {};
+        gl.createShader = [](uint32_t) -> uint32_t { return 1; };
+        gl.deleteShader = [](uint32_t) {};
+        gl.shaderSource = [](uint32_t, int, const char* const*, const int*) {};
+        gl.compileShader = [](uint32_t) {};
+        gl.getShaderiv = [](uint32_t, uint32_t, int* out) { if (out) *out = 1; };
+        gl.createProgram = []() -> uint32_t { return 1; };
+        gl.deleteProgram = [](uint32_t) {};
+        gl.attachShader = [](uint32_t, uint32_t) {};
+        gl.linkProgram = [](uint32_t) {};
+        gl.getProgramiv = [](uint32_t, uint32_t, int* out) { if (out) *out = 1; };
+        gl.useProgram = [](uint32_t) {};
+        gl.getAttribLocation = [](uint32_t, const char*) -> int { return 0; };
+        gl.getUniformLocation = [](uint32_t, const char*) -> int { return 0; };
+        gl.enableVertexAttribArray = [](uint32_t) {};
+        gl.disableVertexAttribArray = [](uint32_t) {};
+        gl.vertexAttribPointer = [](uint32_t, int, uint32_t, uint8_t, int, const void*) {};
+        gl.uniform1i = [](int, int) {};
+        gl.uniform4f = [](int, float, float, float, float) {};
+        gl.viewport = [](int, int, int, int) {};
+        gl.enable = [](uint32_t) {};
+        gl.disable = [](uint32_t) {};
+        gl.blendFuncSeparate = [](uint32_t, uint32_t, uint32_t, uint32_t) {};
+        gl.frontFace = [](uint32_t) {};
+        gl.cullFace = [](uint32_t) {};
+        gl.colorMask = [](uint8_t, uint8_t, uint8_t, uint8_t) {};
+        gl.clearColor = [](float, float, float, float) {};
+        gl.clear = [](uint32_t) {};
+        gl.drawArrays = [](uint32_t, int, int) {};
+        gl.drawElements = [](uint32_t, int, uint32_t, const void*) {};
+        gl.getError = []() -> uint32_t { return 0; };
+
+        livebeauty::rhi::webgl::WebGl2Device wgl(gl);
+        // Wrap external texture 10, then create an internal texture reusing GL handle 10.
+        const TextureId extId = wgl.wrapExternalTexture(10);
+        const uint8_t px[16] = {255};
+        const TextureId intId = wgl.createTexture2D(2, 2, TextureFormat::kRgba8, px);
+        EXPECT_TRUE(intId != kInvalidTexture && intId != extId);
+        // Wrapping handle 10 now MUST resolve to the active internal ID, not the stale external alias.
+        EXPECT_TRUE(wgl.wrapExternalTexture(10) == intId);
+        // UNPACK state was zeroed during upload and restored afterward.
+        EXPECT_TRUE(sawRowLenDuringUpload == 0);
+        EXPECT_TRUE(sawFlipYDuringUpload == 0);
+        EXPECT_TRUE(sawPremulDuringUpload == 0);
+        EXPECT_TRUE(sawBufDuringUpload == 0);
+        EXPECT_TRUE(unpackRowLen == 128);
+        EXPECT_TRUE(unpackFlipY == 1);
+        EXPECT_TRUE(unpackPremul == 1);
+        EXPECT_TRUE(unpackBuf == 7);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4840,6 +4995,7 @@ int main() {
     testV3913AuditPipelineFixes();
     testV3914AuditPipelineFixes();
     testV3915AuditPipelineFixes();
+    testV3916AuditPipelineFixes();
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty RHI & RenderPipeline tests passed!\n";
         return 0;

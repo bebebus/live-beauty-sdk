@@ -22,6 +22,13 @@ import io.flutter.plugin.common.MethodChannel.Result
 object LiveBeautyEngineRegistry {
     @Volatile
     var sharedProcessor: LiveBeautyProcessor? = null
+
+    @Volatile
+    internal var activeEventEmitter: ((Map<String, Any>) -> Unit)? = null
+
+    internal fun emitEvent(payload: Map<String, Any>) {
+        activeEventEmitter?.invoke(payload)
+    }
 }
 
 class LiveBeautySdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHandler {
@@ -33,43 +40,50 @@ class LiveBeautySdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.Strea
     @Volatile
     private var eventSink: EventChannel.EventSink? = null
 
+    private val emitterRef: (Map<String, Any>) -> Unit = { payload ->
+        mainHandler.post {
+            eventSink?.success(payload)
+        }
+    }
+
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
         methodChannel = MethodChannel(binding.binaryMessenger, "io.bebebus.livebeauty/controller")
         methodChannel.setMethodCallHandler(this)
         eventChannel = EventChannel(binding.binaryMessenger, "io.bebebus.livebeauty/events")
         eventChannel.setStreamHandler(this)
+        LiveBeautyEngineRegistry.activeEventEmitter = emitterRef
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         methodChannel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)
         eventSink = null
+        if (LiveBeautyEngineRegistry.activeEventEmitter === emitterRef) {
+            LiveBeautyEngineRegistry.activeEventEmitter = null
+        }
     }
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
         eventSink = events
+        LiveBeautyEngineRegistry.activeEventEmitter = emitterRef
     }
 
     override fun onCancel(arguments: Any?) {
         eventSink = null
     }
 
-    private fun emitEvent(payload: Map<String, Any>) {
-        mainHandler.post {
-            eventSink?.success(payload)
-        }
-    }
-
     private fun ensureProcessor(): LiveBeautyProcessor {
         LiveBeautyEngineRegistry.sharedProcessor?.let { return it }
+        // v3.10.1 (#23): Delegate callbacks through LiveBeautyEngineRegistry so detached plugin instances
+        // are not leaked and Hot Restart / FlutterEngine re-attach continues receiving native events.
         val created = LiveBeautyProcessor(
             appContext = appContext,
-            onFailure = { emitEvent(mapOf("type" to "engineFailed")) },
-            onFaceFailure = { emitEvent(mapOf("type" to "faceTrackingFailed")) },
-            onLoadReduced = { level -> emitEvent(mapOf("type" to "loadReduced", "level" to level)) },
-            onLegsHidden = { hidden -> emitEvent(mapOf("type" to "legsHiddenChanged", "hidden" to hidden)) },
-            onLowLight = { lowLight -> emitEvent(mapOf("type" to "lowLightChanged", "lowLight" to lowLight)) },
+            onFailure = { LiveBeautyEngineRegistry.emitEvent(mapOf("type" to "engineFailed")) },
+            onFaceFailure = { LiveBeautyEngineRegistry.emitEvent(mapOf("type" to "faceTrackingFailed")) },
+            onLoadReduced = { level -> LiveBeautyEngineRegistry.emitEvent(mapOf("type" to "loadReduced", "level" to level)) },
+            onLegsHidden = { hidden -> LiveBeautyEngineRegistry.emitEvent(mapOf("type" to "legsHiddenChanged", "hidden" to hidden)) },
+            onLowLight = { lowLight -> LiveBeautyEngineRegistry.emitEvent(mapOf("type" to "lowLightChanged", "lowLight" to lowLight)) },
         )
         LiveBeautyEngineRegistry.sharedProcessor = created
         return created

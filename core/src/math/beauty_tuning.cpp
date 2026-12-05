@@ -202,11 +202,11 @@ float BitrateEffectsTuning::pressure(float ratio) {
 }
 
 float BitrateEffectsTuning::sharpness(float base, float pressure) {
-    return base * (1.0f - 0.6f * detail::clampf(pressure, 0.0f, 1.0f));
+    return detail::clampf(base, 0.0f, 1.0f) * (1.0f - 0.6f * detail::clampf(pressure, 0.0f, 1.0f));
 }
 
 float BitrateEffectsTuning::texture(float base, float pressure) {
-    return base * (1.0f - 0.5f * detail::clampf(pressure, 0.0f, 1.0f));
+    return detail::clampf(base, 0.0f, 1.0f) * (1.0f - 0.5f * detail::clampf(pressure, 0.0f, 1.0f));
 }
 
 float BitrateEffectsTuning::denoise(float pressure) {
@@ -238,12 +238,14 @@ void EffectsLoadGovernor::restartWindow() {
 }
 
 std::optional<int> EffectsLoadGovernor::onFrame(int64_t stampNs, int64_t workNs, bool processing, int64_t nowMs) {
+    if (nowMs == kTimeInvalid) return std::nullopt;
     if (!processing || stampNs == 0) {
         overStreak_ = 0;
         calmStreak_ = 0;
         restartWindow();
-        if (idleSince_ == kTimeInvalid) idleSince_ = nowMs;
-        if (level_ > 0 && nowMs - idleSince_ >= kIdleResetMs) {
+        if (idleSince_ == kTimeInvalid || nowMs < idleSince_) idleSince_ = nowMs;
+        const uint64_t idleSpan = static_cast<uint64_t>(nowMs) - static_cast<uint64_t>(idleSince_);
+        if (level_ > 0 && idleSpan >= static_cast<uint64_t>(kIdleResetMs)) {
             reset();
             return 0;
         }
@@ -252,13 +254,14 @@ std::optional<int> EffectsLoadGovernor::onFrame(int64_t stampNs, int64_t workNs,
     idleSince_ = kTimeInvalid;
     if (stampNs == lastStamp_) return std::nullopt;
     if (lastStamp_ != 0) {
-        const int64_t delta = stampNs - lastStamp_;
-        if (delta <= 0 || delta > 500000000LL) {
+        if (stampNs < lastStamp_ ||
+            (static_cast<uint64_t>(stampNs) - static_cast<uint64_t>(lastStamp_)) > 500000000ULL) {
             restartWindow();
             lastStamp_ = stampNs;
             windowStart_ = nowMs;
             return std::nullopt;
         }
+        const int64_t delta = static_cast<int64_t>(static_cast<uint64_t>(stampNs) - static_cast<uint64_t>(lastStamp_));
         deltas_[deltaCount_ % kWorkSamples] = delta;
         ++deltaCount_;
     }
@@ -268,12 +271,19 @@ std::optional<int> EffectsLoadGovernor::onFrame(int64_t stampNs, int64_t workNs,
     ++workCount_;
     workSum_ += clampedWork;
     if (windowStart_ == kTimeInvalid) windowStart_ = nowMs;
-    const int64_t span = nowMs - windowStart_;
-    if (span < kWindowMs) return std::nullopt;
+    // v3.9.16 (#18): Clock rewind resets window instead of stalling governor indefinitely.
+    if (nowMs < windowStart_) {
+        restartWindow();
+        lastStamp_ = stampNs;
+        windowStart_ = nowMs;
+        return std::nullopt;
+    }
+    const uint64_t spanU = static_cast<uint64_t>(nowMs) - static_cast<uint64_t>(windowStart_);
+    if (spanU < static_cast<uint64_t>(kWindowMs)) return std::nullopt;
 
     const bool enough = (workCount_ >= kMinFrames);
     const int64_t p95 = percentile(works_.data(), std::min(workCount_, kWorkSamples), 0.95);
-    const double busy = static_cast<double>(workSum_) / (static_cast<double>(span) * 1e6);
+    const double busy = static_cast<double>(workSum_) / (static_cast<double>(spanU) * 1e6);
     const DropStats drop = computeDropStats();
     workCount_ = 0;
     workSum_ = 0;
@@ -304,9 +314,13 @@ std::optional<int> EffectsLoadGovernor::evaluateWindow(int64_t nowMs, int64_t p9
         overStreak_ = 0;
         overMinP95_ = std::numeric_limits<int64_t>::max();
     }
-    if (lastUpAt_ != kTimeInvalid && nowMs - lastUpAt_ > kBackoffResetMs) recover_ = kRecoverStart;
+    if (lastUpAt_ != kTimeInvalid && nowMs >= lastUpAt_ &&
+        (static_cast<uint64_t>(nowMs) - static_cast<uint64_t>(lastUpAt_)) > static_cast<uint64_t>(kBackoffResetMs)) {
+        recover_ = kRecoverStart;
+    }
     if (overStreak_ >= kUpStrikes && level_ < kMaxLevel) {
-        if (lastDownAt_ != kTimeInvalid && nowMs - lastDownAt_ < kProbeFailMs) {
+        if (lastDownAt_ != kTimeInvalid && nowMs >= lastDownAt_ &&
+            (static_cast<uint64_t>(nowMs) - static_cast<uint64_t>(lastDownAt_)) < static_cast<uint64_t>(kProbeFailMs)) {
             recover_ = std::min(recover_ * 2, kRecoverMax);
         }
         ++level_;
@@ -373,8 +387,12 @@ void LoadFades::reset() {
 }
 
 void LoadFades::update(int level, int64_t nowMs) {
-    const float dt = (last_ == kTimeInvalid) ? 0.0f : static_cast<float>(std::clamp<int64_t>(nowMs - last_, 0, kMaxStepMs));
-    last_ = nowMs;
+    float dt = 0.0f;
+    if (nowMs != kTimeInvalid && last_ != kTimeInvalid && nowMs >= last_) {
+        const uint64_t delta = static_cast<uint64_t>(nowMs) - static_cast<uint64_t>(last_);
+        dt = static_cast<float>(std::min<uint64_t>(delta, static_cast<uint64_t>(kMaxStepMs)));
+    }
+    if (nowMs != kTimeInvalid) last_ = nowMs;
     const float step = dt / kFadeMs;
     auto toward = [&](float v, float target) {
         return (v < target) ? std::min(v + step, target) : std::max(v - step, target);

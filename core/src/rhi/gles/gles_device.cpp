@@ -5,6 +5,7 @@
 #include <GLES2/gl2ext.h>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 
 #include "gles_shaders.h"
 
@@ -84,6 +85,50 @@ private:
     uint32_t prevVao_ = 0;
 };
 
+class ScopedGlesUnpackState {
+public:
+    ScopedGlesUnpackState(bool isEs3, int wantAlign) : isEs3_(isEs3), wantAlign_(wantAlign) {
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevAlign_);
+        if (prevAlign_ != wantAlign_) glPixelStorei(GL_UNPACK_ALIGNMENT, wantAlign_);
+        if (isEs3_) {
+            constexpr GLenum kGlUnpackRowLength = 0x0CF2;
+            constexpr GLenum kGlUnpackSkipRows = 0x0CF3;
+            constexpr GLenum kGlUnpackSkipPixels = 0x0CF4;
+            constexpr GLenum kGlPixelUnpackBuffer = 0x88EC;
+            constexpr GLenum kGlPixelUnpackBufferBinding = 0x88EF;
+            glGetIntegerv(kGlUnpackRowLength, &prevRowLen_);
+            glGetIntegerv(kGlUnpackSkipRows, &prevSkipRows_);
+            glGetIntegerv(kGlUnpackSkipPixels, &prevSkipPixels_);
+            glGetIntegerv(kGlPixelUnpackBufferBinding, &prevUnpackBuf_);
+            if (prevRowLen_ != 0) glPixelStorei(kGlUnpackRowLength, 0);
+            if (prevSkipRows_ != 0) glPixelStorei(kGlUnpackSkipRows, 0);
+            if (prevSkipPixels_ != 0) glPixelStorei(kGlUnpackSkipPixels, 0);
+            if (prevUnpackBuf_ != 0) glBindBuffer(kGlPixelUnpackBuffer, 0);
+        }
+    }
+    ~ScopedGlesUnpackState() {
+        if (isEs3_) {
+            constexpr GLenum kGlUnpackRowLength = 0x0CF2;
+            constexpr GLenum kGlUnpackSkipRows = 0x0CF3;
+            constexpr GLenum kGlUnpackSkipPixels = 0x0CF4;
+            constexpr GLenum kGlPixelUnpackBuffer = 0x88EC;
+            if (prevUnpackBuf_ != 0) glBindBuffer(kGlPixelUnpackBuffer, static_cast<GLuint>(prevUnpackBuf_));
+            if (prevSkipPixels_ != 0) glPixelStorei(kGlUnpackSkipPixels, prevSkipPixels_);
+            if (prevSkipRows_ != 0) glPixelStorei(kGlUnpackSkipRows, prevSkipRows_);
+            if (prevRowLen_ != 0) glPixelStorei(kGlUnpackRowLength, prevRowLen_);
+        }
+        if (prevAlign_ != wantAlign_) glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlign_);
+    }
+private:
+    bool isEs3_ = false;
+    int wantAlign_ = 4;
+    GLint prevAlign_ = 4;
+    GLint prevRowLen_ = 0;
+    GLint prevSkipRows_ = 0;
+    GLint prevSkipPixels_ = 0;
+    GLint prevUnpackBuf_ = 0;
+};
+
 }  // namespace
 
 GlesDevice::GlesDevice() {
@@ -125,6 +170,7 @@ void GlesDevice::releaseAll(bool contextAlive) {
     oesW_ = oesH_ = 0;
     halfFloatMode_ = 0;
     extProbed_ = false;
+    isEs3_ = false;
     fnInvalidateFramebuffer_ = nullptr;
     fnDiscardFramebuffer_ = nullptr;
     fnBindVertexArray_ = nullptr;
@@ -146,13 +192,45 @@ void GlesDevice::releaseAll(bool contextAlive) {
     }
 }
 
+void GlesDevice::eraseStaleExternalTexture(uint32_t glTex) {
+    if (glTex == 0) return;
+    for (auto it = textures_.begin(); it != textures_.end(); ) {
+        if (it->second.external && it->second.glTex == glTex) {
+            it = textures_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void GlesDevice::eraseStaleExternalFramebuffer(uint32_t fbo) {
+    if (fbo == 0) return;
+    for (auto it = rts_.begin(); it != rts_.end(); ) {
+        if (it->second.external && it->second.fbo == fbo) {
+            it = rts_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 TextureId GlesDevice::wrapExternalTexture(uint32_t glTexId) {
     if (glTexId == 0) return kInvalidTexture;
-    // v3.9.13 (#13): Match any tracked texture (internal or external) by glTexId so passing an
-    // internal texture (e.g. convertOesTo2D's oesRt_ texture) back via JNI never duplicates an
-    // external wrapper entry that leaks when the render target is resized/destroyed.
+    // v3.9.13 (#13) + v3.9.16 (#19): Prefer active internal TextureId on GL name reuse; bound external wrappers.
     for (const auto& [id, rec] : textures_) {
-        if (rec.glTex == glTexId) return id;
+        if (!rec.external && rec.glTex == glTexId) return id;
+    }
+    size_t extCount = 0;
+    TextureId oldestExt = kInvalidTexture;
+    for (const auto& [id, rec] : textures_) {
+        if (rec.external) {
+            if (rec.glTex == glTexId) return id;
+            ++extCount;
+            if (oldestExt == kInvalidTexture || id < oldestExt) oldestExt = id;
+        }
+    }
+    if (extCount >= 128 && oldestExt != kInvalidTexture) {
+        textures_.erase(oldestExt);
     }
     const TextureId id = nextId_++;
     textures_[id] = TexRecord{glTexId, true};
@@ -165,12 +243,21 @@ uint32_t GlesDevice::unwrapGlTexture(TextureId tex) const {
 }
 
 RenderTargetId GlesDevice::wrapExternalFramebuffer(uint32_t glFboId, int width, int height) {
+    size_t extCount = 0;
+    RenderTargetId oldestExt = kInvalidRenderTarget;
     for (auto& [id, rec] : rts_) {
-        if (rec.external && rec.fbo == glFboId) {
-            rec.width = width;
-            rec.height = height;
-            return id;
+        if (rec.external) {
+            if (rec.fbo == glFboId) {
+                rec.width = width;
+                rec.height = height;
+                return id;
+            }
+            ++extCount;
+            if (oldestExt == kInvalidRenderTarget || id < oldestExt) oldestExt = id;
         }
+    }
+    if (extCount >= 32 && oldestExt != kInvalidRenderTarget) {
+        rts_.erase(oldestExt);
     }
     const RenderTargetId id = nextId_++;
     rts_[id] = RtRecord{glFboId, kInvalidTexture, width, height, true};
@@ -382,6 +469,8 @@ RenderTargetId GlesDevice::createRenderTarget(int width, int height, TextureForm
             if (glTex) glDeleteTextures(1, &glTex);
             return kInvalidRenderTarget;
         }
+        eraseStaleExternalTexture(glTex);
+        eraseStaleExternalFramebuffer(fbo);
         const TextureId texId = nextId_++;
         textures_[texId] = TexRecord{glTex, false};
         const RenderTargetId rtId = nextId_++;
@@ -410,6 +499,7 @@ RenderTargetId GlesDevice::createRenderTarget(int width, int height, TextureForm
         destroyTexture(texId);
         return kInvalidRenderTarget;
     }
+    eraseStaleExternalFramebuffer(fbo);
     const RenderTargetId rtId = nextId_++;
     rts_[rtId] = RtRecord{fbo, texId, width, height, false};
     return rtId;
@@ -449,20 +539,24 @@ TextureId GlesDevice::createTexture2D(int width, int height, TextureFormat forma
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    GLint prevUnpackAlign = 4;
-    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpackAlign);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, (format == TextureFormat::kR8) ? 1 : 4);
-    if (format == TextureFormat::kRgba16f) {
-        constexpr GLint kGlRgba16f = 0x881A;
-        constexpr GLenum kGlHalfFloat = 0x140B;
-        glTexImage2D(GL_TEXTURE_2D, 0, kGlRgba16f, width, height, 0, GL_RGBA, kGlHalfFloat, pixels);
-    } else {
-        const GLenum glFmt = (format == TextureFormat::kR8) ? GL_LUMINANCE : GL_RGBA;
-        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(glFmt), width, height, 0, glFmt, GL_UNSIGNED_BYTE, pixels);
+    if (pixels) ensureExtensionsProbed();
+    {
+        std::unique_ptr<ScopedGlesUnpackState> unpackGuard;
+        if (pixels) {
+            unpackGuard = std::make_unique<ScopedGlesUnpackState>(isEs3_, (format == TextureFormat::kR8) ? 1 : 4);
+        }
+        if (format == TextureFormat::kRgba16f) {
+            constexpr GLint kGlRgba16f = 0x881A;
+            constexpr GLenum kGlHalfFloat = 0x140B;
+            glTexImage2D(GL_TEXTURE_2D, 0, kGlRgba16f, width, height, 0, GL_RGBA, kGlHalfFloat, pixels);
+        } else {
+            const GLenum glFmt = (format == TextureFormat::kR8) ? GL_LUMINANCE : GL_RGBA;
+            glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(glFmt), width, height, 0, glFmt, GL_UNSIGNED_BYTE, pixels);
+        }
     }
-    glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlign);
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2d));
     glActiveTexture(static_cast<GLenum>(prevActiveTex));
+    eraseStaleExternalTexture(glTex);
     const TextureId id = nextId_++;
     textures_[id] = TexRecord{glTex, false};
     return id;
@@ -477,17 +571,17 @@ void GlesDevice::updateTexture2D(TextureId tex, int width, int height, TextureFo
     glActiveTexture(GL_TEXTURE0);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2d);
     glBindTexture(GL_TEXTURE_2D, glTex);
-    GLint prevUnpackAlign = 4;
-    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpackAlign);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, (format == TextureFormat::kR8) ? 1 : 4);
-    if (format == TextureFormat::kRgba16f) {
-        constexpr GLenum kGlHalfFloat = 0x140B;
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, kGlHalfFloat, pixels);
-    } else {
-        const GLenum glFmt = (format == TextureFormat::kR8) ? GL_LUMINANCE : GL_RGBA;
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, glFmt, GL_UNSIGNED_BYTE, pixels);
+    ensureExtensionsProbed();
+    {
+        ScopedGlesUnpackState unpackGuard(isEs3_, (format == TextureFormat::kR8) ? 1 : 4);
+        if (format == TextureFormat::kRgba16f) {
+            constexpr GLenum kGlHalfFloat = 0x140B;
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, kGlHalfFloat, pixels);
+        } else {
+            const GLenum glFmt = (format == TextureFormat::kR8) ? GL_LUMINANCE : GL_RGBA;
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, glFmt, GL_UNSIGNED_BYTE, pixels);
+        }
     }
-    glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlign);
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2d));
     glActiveTexture(static_cast<GLenum>(prevActiveTex));
 }
@@ -593,8 +687,8 @@ void GlesDevice::ensureExtensionsProbed() {
     if (extProbed_) return;
     extProbed_ = true;
     const char* ver = reinterpret_cast<const char*>(glGetString(GL_VERSION));
-    const bool isEs3 = ver && (std::strstr(ver, "OpenGL ES 3.") != nullptr);
-    if (isEs3) {
+    isEs3_ = ver && (std::strstr(ver, "OpenGL ES 3.") != nullptr);
+    if (isEs3_) {
         fnInvalidateFramebuffer_ = reinterpret_cast<FnInvalidateFramebuffer>(
             eglGetProcAddress("glInvalidateFramebuffer"));
         fnBindVertexArray_ = reinterpret_cast<FnBindVertexArray>(
