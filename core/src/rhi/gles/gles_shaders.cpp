@@ -845,12 +845,18 @@ void main() {
     float chromaGate = smoothstep(0.045, 0.10, fineLow.r - fineLow.b);
     float relRB = (fineLow.r - fineLow.b) / max(yFine, 0.08);
     float relRG = (fineLow.r - fineLow.g) / max(yFine, 0.08);
+    float maxF = max(max(fineLow.r, fineLow.g), fineLow.b);
+    float minF = min(min(fineLow.r, fineLow.g), fineLow.b);
+    float satF = (maxF - minF) / max(maxF, 0.001);
+    // v3.10.11: Reject bright low-saturation white/off-white clothing while preserving bright fair skin (sat >= 0.175).
+    float whiteClothGuard = 1.0 - smoothstep(0.68, 0.82, yFine) * (1.0 - smoothstep(0.125, 0.175, satF));
     float warmPoly = smoothstep(0.065, 0.165, relRB) *
         smoothstep(0.010, 0.065, relRG + 0.015);
     float polyGate = smoothstep(0.05, 0.14, yFine) *
-        mix(0.90 * smoothstep(0.04, 0.22, rawPoly) * warmPoly, 1.0, smoothstep(0.0, 0.25, gate));
-    // v3.9.3/v3.10.7: Luminance-normalized body/neck skin gate with hemoglobin redness guard
-    // suppresses warm/beige indoor wall whitening halos while preserving shaded & cool-LED skin.
+        mix(0.90 * smoothstep(0.04, 0.22, rawPoly) * warmPoly, 1.0, smoothstep(0.0, 0.25, gate)) *
+        mix(whiteClothGuard, 1.0, smoothstep(0.45, 0.75, rawPoly));
+    // v3.9.3/v3.10.7/v3.10.11: Luminance-normalized body/neck skin gate with hemoglobin redness guard
+    // and white-clothing guard suppresses warm/beige walls & white shirts while preserving fair/shaded/cool-LED skin.
     float normScale = clamp(0.68 / max(yFine, 0.14), 1.0, 3.0);
     float gateNorm = skinWeight(clamp(fineLow * normScale, 0.0, 1.0));
     float pinkRatio = (fineLow.r - fineLow.g) / max(fineLow.r - fineLow.b, 0.001);
@@ -858,7 +864,7 @@ void main() {
     float rgGate = smoothstep(0.052, 0.092, relRG);
     float bodyChroma = smoothstep(0.090, 0.150, relRB) * rgGate * hemoGate;
     float bodyGate = max(gate * chromaGate * rgGate * hemoGate,
-                         gateNorm * bodyChroma * smoothstep(0.16, 0.25, yFine));
+                         gateNorm * bodyChroma * smoothstep(0.16, 0.25, yFine)) * whiteClothGuard;
     // Protect clearly lit warm skin inside the inner face polygon from coarse 128x128 hairMask edge bleed
     // only along transition edges (smoothstep(0.05, 0.35, nonHair)) so high-confidence light/blonde bangs
     // (nonHair ~ 0) are never re-whitened as skin (v3.9.5 skin-n3) and outer feather rings stay gated.
@@ -945,15 +951,19 @@ void main() {
                     smoothstep(0.55, 0.88, exclM) * nonHair * pres;
     }
     if (uU2.y > 0.0) {
-        // v3.7.0 Log-compressed halo-free clarity: green-dominant band-pass boosts micro-detail without ringing halos
+        // v3.7.0/v3.10.11 Log-compressed halo-free clarity with highlight/white-fabric undershoot suppression
         float gBand = (fineLow.g - wideLow.g) * 0.72 + band * 0.28;
         float absBand = abs(gBand);
         float logGrad = sign(gBand) * log(1.0 + 42.0 * absBand) / 42.0;
         float noiseGate = smoothstep(0.35 * core, 0.90 * core, absBand);
         float activity = noiseGate * mix(0.28, 1.0, smoothstep(1.1 * core, 3.2 * core, absBand));
         float region = mix(0.65, 1.0, exclM * pres) * (1.0 - 0.62 * skin * featureKeep * faceM);
-        float negCap = mix(-0.045, -0.012, max(mouthZone, smoothstep(0.10, 0.45, faceM)));
-        float sharpDelta = clamp(logGrad * 2.15, negCap, 0.068);
+        float nonExcl = 1.0 - exclM * pres;
+        float ySharpHi = max(yOrig, yFine);
+        float whiteSharpKeep = mix(1.0, whiteClothGuard, nonExcl);
+        float hiNegKeep = (1.0 - 0.90 * smoothstep(0.70, 0.88, ySharpHi) * nonExcl) * (0.12 + 0.88 * whiteSharpKeep);
+        float negCap = mix(-0.045, -0.012, max(mouthZone, smoothstep(0.10, 0.45, faceM))) * hiNegKeep;
+        float sharpDelta = clamp(logGrad * 2.15, negCap, 0.068 * (0.35 + 0.65 * whiteSharpKeep));
         color += vec3(sharpDelta * activity * uU2.y * region);
     }
     color = clamp(color, 0.0, 1.0);
@@ -964,9 +974,10 @@ void main() {
         float hotY = smoothstep(0.62, 0.90, yCur);
         float lowSat = 1.0 - smoothstep(0.08, 0.30, chCur);
         float tZone = mix(0.45, 1.0, clamp(hiM, 0.0, 1.0));
-        float oilMask = clamp(hotY * lowSat * tZone * w * uU3.z, 0.0, 0.65);
+        float oilFace = smoothstep(0.10, 0.45, faceM);
+        float oilMask = clamp(hotY * lowSat * tZone * w * oilFace * uU3.z, 0.0, 0.65);
         if (oilMask > 0.001) {
-            vec3 matteRef = mix(color * 0.86, min(color, guided * 0.94 + vec3(0.03, 0.02, 0.01)), step(0.001, uU1.y));
+            vec3 matteRef = mix(color * 0.86, max(color * 0.82, min(color, guided * 0.94 + vec3(0.03, 0.02, 0.01))), step(0.001, uU1.y));
             float yMat = luma(matteRef);
             vec3 warmSkin = clamp(mix(matteRef, vec3(yMat * 1.06, yMat * 0.97, yMat * 0.90), 0.28), 0.0, 1.0);
             color = mix(color, warmSkin, oilMask);

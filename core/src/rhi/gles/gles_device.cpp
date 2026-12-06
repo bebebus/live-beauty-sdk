@@ -304,7 +304,11 @@ void main() {
 )";
         static const char* kOesFrag = R"(
 #extension GL_OES_EGL_image_external : require
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 varying vec2 vTextureCoord;
 uniform samplerExternalOES uTex0;
 void main() {

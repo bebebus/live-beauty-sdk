@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.10.11] - 2026-12-06
+
+### 修复
+- **C++ 核心与 GLES/Metal 双端管线（`gles_shaders.cpp`, `metal_shaders.h`, `gles_device.cpp`）**：
+  - 修复穿着白色/浅米白色衣物（如针织、罗纹面料）时衣物表面出现密密麻麻阴影或斑驳暗块的问题：
+    - 在 `kCompositeProFrag` 与 `fs_composite_pro` 中新增高亮低饱和白衣保护因子 `whiteClothGuard`，同时收紧 `bodyGate` 与下巴颈部围兜边缘区 `polyGate`，避免暖光或下颌皮肤反光照亮的白衣被 `pinkRatio`/像素噪点误判为皮肤并出现逐像素斑驳美白。
+    - 为 `kCompositePro` 锐化环节新增高光与白衣负向过冲衰减 `hiNegKeep` 与 `whiteSharpKeep`，在不损伤 `exclM` 眉眼/唇部细节及中暗调锐度的前提下，抑制高光纺织纹理谷底被单边负向拉黑产生密集灰黑噪点。
+    - 将去油控光 `oilControl`（`oilFace`）严格限定在人脸区域 `faceM` 内，并保护 `matteRef` 不被暗色 `guided` 渗暗，消除面部外亮区错压暗影。
+    - 将 Android `GlesDevice::convertOesTo2D`（`kOesFrag`）的浮点精度提升为优先 `highp`，消除部分 Android GPU 上 `mediump` UV 量化引起的条纹/密织衣物摩尔纹锯齿。
+
 ## [3.10.10] - 2026-12-06
 
 ### 修复

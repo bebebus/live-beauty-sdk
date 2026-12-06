@@ -3681,6 +3681,117 @@ void testV31010FastShakeForeheadShadowPixelGate(MetalDevice& dev) {
     }
 }
 
+void testV31011WhiteClothingShadowGuards(MetalDevice& dev) {
+    auto luma709 = [](const Rgba& c) -> float {
+        return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+    };
+
+    // 1. White knit/ribbed 3px texture with sharpness=0.80 outside face (faceM=0, exclM=0):
+    //    must suppress highlight negative sharpening speckles so valleys keep >= 225 and peaks >= 245.
+    {
+        constexpr int kSz = 32;
+        std::vector<uint8_t> srcPx(kSz * kSz * 4);
+        for (int y = 0; y < kSz; ++y) {
+            for (int x = 0; x < kSz; ++x) {
+                const int i = (y * kSz + x) * 4;
+                const uint8_t v = (x % 3 == 0) ? 226 : 246;  // x=15 -> 226 valley surrounded by 246 peaks
+                srcPx[i + 0] = v; srcPx[i + 1] = v; srcPx[i + 2] = v; srcPx[i + 3] = 255;
+            }
+        }
+        const TextureId srcTex = dev.createTexture2D(kSz, kSz, TextureFormat::kRgba8, srcPx.data());
+        const TextureId semTex = makeSolidTex(dev, kSz, kSz, 0, 0, 0, 255);  // faceM=0, excl=0, nonHair=1
+        const TextureId fallback = makeSolidTex(dev, kSz, kSz, 0, 0, 0, 255);
+        const RenderTargetId rt = dev.createRenderTarget(kSz, kSz, TextureFormat::kRgba8);
+        RenderState st{};
+        TextureBindings tb{};
+        tb.bind(0, srcTex); tb.bind(1, srcTex); tb.bind(2, semTex); tb.bind(3, fallback);
+        UniformBlock ub{};
+        ub.push(1.0f / kSz, 1.0f / kSz, 1.0f, 0.0f);  // pres=0
+        ub.push(16.0f, 0.0f, 0.0f, 0.0f);             // skinOnly=1, smoothing=0
+        ub.push(0.0f, 0.80f, 1.0f, 0.0f);             // sharpness=0.80, sat=1.0
+        ub.push(0.0f, 0.0f, 0.0f, 0.0f);
+        ub.push(0.0f, 0.0f, 0.0f, 1.0f);
+        ub.push(0.0f, 1.0f, 0.0f, 0.0f);
+        ub.push(0.0f, 0.0f, 0.0f, 0.0f);
+        ub.push(0.0f, 0.0f, 0.0f, 0.0f);
+        ub.push(0.0f, 0.0f, 0.0f, 0.0f);
+        ub.push(0.0f, 0.0f, 0.0f, 0.0f);
+        ub.push(0.0f, 0.005f, 0.0f, 0.0f);            // core=0.005
+        ub.push(0.0f, 0.0f, 0.0f, 0.0f);
+        ub.push(0.0f, 0.0f, 0.0f, 0.0f);
+        dev.beginPass(rt, kSz, kSz, false, {});
+        dev.drawFullScreenQuad(ShaderId::kCompositePro, st, tb, ub);
+        dev.endPass();
+
+        std::vector<uint8_t> out(kSz * kSz * 4, 0);
+        EXPECT_TRUE(dev.readbackTextureRgba8(dev.textureOf(rt), out.data(), kSz, kSz));
+        const int valley = (16 * kSz + 15) * 4;
+        const int peak = (16 * kSz + 16) * 4;
+        EXPECT_TRUE(out[valley + 1] >= 225);
+        EXPECT_TRUE(out[peak + 1] >= 245);
+
+        dev.destroyRenderTarget(rt);
+        dev.destroyTexture(fallback);
+        dev.destroyTexture(semTex);
+        dev.destroyTexture(srcTex);
+    }
+
+    // 2. Warm skin-bounce white shirt inside portraitPrior (faceM=0) gets zero oilControl darkening and
+    //    zero mottled skin whitening blotches, while bright fair neck skin retains whitening.
+    {
+        constexpr int kSz = 16;
+        const TextureId semTex = makeSolidTex(dev, kSz, kSz, 0, 0, 0, 255);  // faceM=0, excl=0, nonHair=1
+        const TextureId fallback = makeSolidTex(dev, kSz, kSz, 0, 0, 0, 255);
+        const RenderTargetId rt = dev.createRenderTarget(kSz, kSz, TextureFormat::kRgba8);
+
+        auto runPrior = [&](Rgba inColor, float whiten, float oilControl, bool priorActive) -> Rgba {
+            const TextureId srcTex = makeSolidTex(dev, kSz, kSz, inColor.r, inColor.g, inColor.b, 255);
+            RenderState st{};
+            TextureBindings tb{};
+            tb.bind(0, srcTex); tb.bind(1, srcTex); tb.bind(2, semTex); tb.bind(3, fallback);
+            UniformBlock ub{};
+            ub.push(1.0f / kSz, 1.0f / kSz, 1.0f, 4.0f);               // poly mode with pres=0 -> rawPoly=0, faceM=0
+            ub.push(16.0f, 0.55f, 0.0f, 0.0f);                         // skinOnly=1, smoothing=0.55
+            ub.push(0.0f, 0.0f, 1.0f, 0.0f);                           // sharpness=0, sat=1.0
+            ub.push(whiten, 0.0f, oilControl, 0.0f);                   // whiten, rosy=0, oilControl
+            ub.push(0.0f, 0.0f, 0.0f, 1.0f);                           // axis=(1,0)
+            ub.push(0.0f, priorActive ? 0.0f : 1.0f, 0.0f, 0.0f);      // bodyPriorMute=0 when active
+            ub.push(0.5f, 0.85f, 0.18f, 0.22f);                        // uOval above center -> center is neck/chest
+            ub.push(0.0f, 0.0f, 0.0f, 0.0f);
+            ub.push(0.0f, 0.0f, 0.0f, 0.0f);
+            ub.push(0.0f, 0.0f, 0.0f, 0.0f);
+            ub.push(0.0f, 0.005f, 0.0f, 0.0f);
+            ub.push(0.0f, 0.0f, 0.0f, 0.0f);
+            ub.push(0.0f, 0.0f, 0.0f, 0.0f);
+            dev.beginPass(rt, kSz, kSz, false, {});
+            dev.drawFullScreenQuad(ShaderId::kCompositePro, st, tb, ub);
+            dev.endPass();
+
+            std::vector<uint8_t> out(kSz * kSz * 4, 0);
+            EXPECT_TRUE(dev.readbackTextureRgba8(dev.textureOf(rt), out.data(), kSz, kSz));
+            dev.destroyTexture(srcTex);
+            const int mid = ((kSz / 2) * kSz + (kSz / 2)) * 4;
+            return {out[mid + 0], out[mid + 1], out[mid + 2], out[mid + 3]};
+        };
+
+        const Rgba warmWhiteShirt{246, 230, 218, 255};
+        const Rgba outOil = runPrior(warmWhiteShirt, 0.0f, 0.80f, true);
+        EXPECT_TRUE(luma709(outOil) >= luma709(warmWhiteShirt) - 1.5f);
+
+        const Rgba outWhiteNear = runPrior(warmWhiteShirt, 0.50f, 0.0f, true);
+        const Rgba outWhiteFar = runPrior(warmWhiteShirt, 0.50f, 0.0f, false);
+        EXPECT_TRUE(std::fabs(luma709(outWhiteNear) - luma709(outWhiteFar)) <= 1.0f);
+
+        const Rgba fairNeck{232, 202, 186, 255};
+        const Rgba outNeck = runPrior(fairNeck, 0.50f, 0.0f, true);
+        EXPECT_TRUE(luma709(outNeck) - luma709(fairNeck) >= 7.0f);
+
+        dev.destroyRenderTarget(rt);
+        dev.destroyTexture(fallback);
+        dev.destroyTexture(semTex);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3718,6 +3829,7 @@ int main() {
         testV397MetalAuditPixelInvariants(dev);
         testV3109MetalHalfBodyAndFaceFallbackBodyWarp(dev);
         testV31010FastShakeForeheadShadowPixelGate(dev);
+        testV31011WhiteClothingShadowGuards(dev);
 
         if (gFailures == 0) {
             std::cout << "PASS  all Apple Metal GPU pixel gates (L1/L2/L6, E1-E4, R1, V1/H1, H2, S1, M1, P1-P4, E2E) passed!\n";

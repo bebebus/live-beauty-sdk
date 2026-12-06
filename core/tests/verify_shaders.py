@@ -299,6 +299,15 @@ def main() -> int:
           "uU2.x" in g_skin_blur and "uni.u[2].x" in m_skin_blur,
           "Head-motion affine compensation in kSkinMaskBlurPerson for GLES & Metal (v3.10.10)")
 
+    # 13. v3.10.11 White-clothing dense shadow & speckle prevention (GLES + Metal parity)
+    check("whiteClothGuard" in g_comp and "whiteClothGuard" in m_comp,
+          "White-clothing guard (whiteClothGuard) present in GLES & Metal (v3.10.11)")
+    check("hiNegKeep" in g_comp and "hiNegKeep" in m_comp and
+          "whiteSharpKeep" in g_comp and "whiteSharpKeep" in m_comp,
+          "Highlight & white-fabric sharpening undershoot roll-off (hiNegKeep/whiteSharpKeep) in GLES & Metal (v3.10.11)")
+    check("oilFace" in g_comp and "oilFace" in m_comp,
+          "Oil-control restricted inside faceM (oilFace) in GLES & Metal (v3.10.11)")
+
     def sim_v3107(rgb255, face_m, raw_poly, prior, non_hair, whiten):
         c = [v / 255.0 for v in rgb255]
         y_fine = max(luma(*c), 1e-4)
@@ -306,16 +315,15 @@ def main() -> int:
         chroma_gate = smoothstep(0.045, 0.10, c[0] - c[2])
         rel_rb = (c[0] - c[2]) / max(y_fine, 0.08)
         rel_rg = (c[0] - c[1]) / max(y_fine, 0.08)
+        max_f = max(c)
+        min_f = min(c)
+        sat_f = (max_f - min_f) / max(max_f, 0.001)
+        white_cloth_guard = 1.0 - smoothstep(0.68, 0.82, y_fine) * (1.0 - smoothstep(0.125, 0.175, sat_f))
         warm_poly = smoothstep(0.065, 0.165, rel_rb) * smoothstep(0.010, 0.065, rel_rg + 0.015)
-        poly_gate = smoothstep(0.05, 0.14, y_fine) * (
-            0.90 * smoothstep(0.04, 0.22, raw_poly) * warm_poly +
-            (1.0 - 0.90 * smoothstep(0.04, 0.22, raw_poly) * warm_poly) * smoothstep(0.0, 0.25, gate)
-        )
-        # Use exact GLSL mix for poly_gate
         poly_gate = smoothstep(0.05, 0.14, y_fine) * (
             (1.0 - smoothstep(0.0, 0.25, gate)) * 0.90 * smoothstep(0.04, 0.22, raw_poly) * warm_poly +
             smoothstep(0.0, 0.25, gate)
-        )
+        ) * ((1.0 - smoothstep(0.45, 0.75, raw_poly)) * white_cloth_guard + smoothstep(0.45, 0.75, raw_poly))
         norm_scale = clamp(0.68 / max(y_fine, 0.14), 1.0, 3.0)
         gate_norm = skin_weight(*(clamp(v * norm_scale, 0.0, 1.0) for v in c))
         pink_ratio = (c[0] - c[1]) / max(c[0] - c[2], 0.001)
@@ -323,7 +331,7 @@ def main() -> int:
         rg_gate = smoothstep(0.052, 0.092, rel_rg)
         body_chroma = smoothstep(0.090, 0.150, rel_rb) * rg_gate * hemo_gate
         body_gate = max(gate * chroma_gate * rg_gate * hemo_gate,
-                        gate_norm * body_chroma * smoothstep(0.16, 0.25, y_fine))
+                        gate_norm * body_chroma * smoothstep(0.16, 0.25, y_fine)) * white_cloth_guard
         hair_skin_guard = face_m * smoothstep(0.55, 0.85, raw_poly) * smoothstep(0.22, 0.36, y_fine) * warm_poly
         eff_non_hair = max(non_hair, hair_skin_guard * smoothstep(0.05, 0.35, non_hair))
         skin = clamp(face_m * poly_gate + (1.0 - raw_poly) * body_gate * prior, 0.0, 1.0) * eff_non_hair
@@ -346,6 +354,21 @@ def main() -> int:
             y2 = y0 * (1.0 + a) / (1.0 + a * y0)
             col = [v * y2 / y1 for v in col]
         return body_gate, (luma(*col) - luma(*c)) * 255.0
+
+    white_clothes = [
+        ("skin_bounce_white", (250, 232, 219)),
+        ("noisy_warm_white",  (242, 224, 214)),
+        ("warm_pink_white",   (237, 222, 209)),
+    ]
+    for c_name, c_rgb in white_clothes:
+        wc_gate, wc_dy = sim_v3107(c_rgb, 0.0, 0.0, 1.0, 1.0, 0.50)
+        wc_gate_far, wc_dy_far = sim_v3107(c_rgb, 0.0, 0.0, 0.0, 1.0, 0.50)
+        check(wc_gate == 0.0 and abs(wc_dy - wc_dy_far) < 1e-5,
+              f"White shirt {c_name} bodyGate={wc_gate:.3f} zero blotch (near={wc_dy:+.2f}, far={wc_dy_far:+.2f})")
+
+    fair_neck_gate, dy_fair_neck = sim_v3107((232, 202, 186), 0.0, 0.0, 1.0, 1.0, 0.50)
+    check(fair_neck_gate == 1.0 and dy_fair_neck >= 10.0,
+          f"Bright fair neck preserved (bodyGate={fair_neck_gate:.3f}, dY={dy_fair_neck:+.2f})")
 
     indoor_walls = [
         ("warm_white_LED", (205, 192, 178)),
