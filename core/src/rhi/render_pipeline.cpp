@@ -705,7 +705,8 @@ void RenderPipeline::renderSkinMask(
     device_.endPass();
 }
 
-void RenderPipeline::blurSkinMask(TextureId personMaskTex, float personWeight) {
+void RenderPipeline::blurSkinMask(TextureId personMaskTex, float personWeight,
+                                  const float* personAffine8, bool hasPersonAffine) {
     // 2-pass H+V Gaussian anti-alias feathering matching SkinMaskPass.kt (1.10 / skinW, 1.10 / skinH).
     // v3.9.8 (skin-5/tone-v1): When 6-class/portrait personMaskTex is available, Pass 2 modulates alpha outside
     // faceM by smooth person probability at zero extra render passes to eliminate warm beige wall bleed!
@@ -721,13 +722,21 @@ void RenderPipeline::blurSkinMask(TextureId personMaskTex, float personWeight) {
     device_.endPass();
 
     const bool usePerson = (personMaskTex != kInvalidTexture && personWeight > 1e-4f);
+    const bool useAffine = (usePerson && hasPersonAffine && personAffine8 != nullptr);
     tb.clear(); ub.clear();
     tb.bind(0, device_.textureOf(rtSkinMaskTmp_));
     ub.push(0.0f, 1.10f / static_cast<float>(skinH_), 0.0f, 0.0f);
     if (usePerson) {
         tb.bind(1, personMaskTex);
-        // Keep fragment uU1 strictly stage-disjoint from kBlurVert uU0 for GLES2 mediump drivers.
-        ub.push(detail::clampf(personWeight, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f);
+        // Keep fragment uU1..uU3 strictly stage-disjoint from kBlurVert uU0 for GLES2 mediump drivers.
+        ub.push(detail::clampf(personWeight, 0.0f, 1.0f), useAffine ? 1.0f : 0.0f, 0.0f, 0.0f);
+        if (useAffine) {
+            ub.push(personAffine8[0], personAffine8[1], personAffine8[2], 0.0f);
+            ub.push(personAffine8[4], personAffine8[5], personAffine8[6], 0.0f);
+        } else {
+            ub.push(1.0f, 0.0f, 0.0f, 0.0f);
+            ub.push(0.0f, 1.0f, 0.0f, 0.0f);
+        }
     }
     device_.beginPass(rtSkinMask_, skinW_, skinH_, false);
     device_.drawFullScreenQuad(usePerson ? ShaderId::kSkinMaskBlurPerson : ShaderId::kBlurRgb, st, tb, ub);
@@ -768,7 +777,8 @@ void RenderPipeline::renderMakeup(
 
     // Broad cheek/face makeup (blush, contour, highlight, lipstick) follows steadyFace * lowerMakeupKeep so brief
     // eye-radius extrapolation never pumps cheek beauty while heavy hand/cup lower-face occlusion mutes cleanly;
-    // eyebrow follows steadyFace, eye makeup follows eyeMakeupKeep, and corneal lens/catchlight keeps strict steadyEye.
+    // eyebrow, eyeshadow, and eyeliner follow eyeMakeupKeep to prevent ghosting on fast head shakes,
+    // and corneal lens/catchlight keeps strict steadyEye.
     const float faceGain = presence * steadyFace;
     const float lowerGain = faceGain * detail::clampf(lowerMakeupKeep, 0.0f, 1.0f);
     const float irisGain = presence * steadyEye;
@@ -814,10 +824,10 @@ void RenderPipeline::renderMakeup(
                       cfg.highlight * 0.60f * lowerGain, {0.0f, 1.0f, 0.0f, 0.0f},
                       {2.0f, 0.0f, 0.0f, uvFarYaw}, 0.45f, 0.0f);
     }
-    // 3. Eyebrow (split-eye HD UV mode.y=1)
+    // 3. Eyebrow (split-eye HD UV mode.y=1; follows eyeGain to fade quickly during fast head shake)
     if (cfg.eyebrow > 0.0f) {
         drawSkinLayer(assets_.eyebrowAtlas, math::FaceMakeupUv::eyebrowRgb(cfg.eyebrowColor),
-                      cfg.eyebrow * 0.68f * faceGain, math::FaceMakeupUv::eyebrowChannel(cfg.eyebrowStyle),
+                      cfg.eyebrow * 0.68f * eyeGain, math::FaceMakeupUv::eyebrowChannel(cfg.eyebrowStyle),
                       {1.0f, 1.0f, 0.0f, 0.0f}, 0.35f, 0.0f);
     }
     // 4. Eyeshadow (dual layer with eyelid skin gate mode.z=1, crease micro-shadow & eyeMakeupKeep velocity fade)
@@ -933,7 +943,8 @@ void RenderPipeline::renderHairAlpha(
     const float* ovalState41, float aspect, bool clearRgbToZero,
     bool meshWarped, bool frontFaceCw,
     bool blurOnlyGuard, TextureId personMaskTex, float personWeight,
-    const float* secOvalState41) {
+    const float* secOvalState41,
+    const float* personAffine8, bool hasPersonAffine) {
     ensureRt(rtSkinMask_, skinW_, skinH_, TextureFormat::kRgba8);
     const TextureId fallbackTex = (assets_.whiteAlphaFallbackTex != kInvalidTexture)
         ? assets_.whiteAlphaFallbackTex
@@ -968,6 +979,9 @@ void RenderPipeline::renderHairAlpha(
     if (occAffine8) {
         ub.push(occAffine8[0], occAffine8[1], occAffine8[2], 1.0f);
         ub.push(occAffine8[4], occAffine8[5], occAffine8[6], perWeight);
+    } else if (!hasOcc && hasPerson && hasPersonAffine && personAffine8) {
+        ub.push(personAffine8[0], personAffine8[1], personAffine8[2], 1.0f);
+        ub.push(personAffine8[4], personAffine8[5], personAffine8[6], perWeight);
     } else {
         ub.push(1.0f, 0.0f, 0.0f, 0.0f);
         ub.push(0.0f, 1.0f, 0.0f, perWeight);
@@ -1683,9 +1697,9 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         ensureRt(rtWarp_, in.width, in.height, TextureFormat::kRgba8);
         const TextureId sourceBeforeWarp = currentTex;
         device_.beginPass(rtWarp_, in.width, in.height, LoadOp::kDontCare);
-        // When meshWarped is active, kMeshWarp covers 100% of [-1,1]^2 with fold-free triangles;
-        // only draw fullscreen kPassThrough base when running retouch-only without mesh warp.
-        if (!meshWarped) {
+        // When meshWarped is active and no canonical face triangle is culled, kMeshWarp covers 100% of [-1,1]^2;
+        // draw fullscreen kPassThrough base when running retouch-only OR if fast-shake flipped any triangle back-facing.
+        if (!meshWarped || deformer_.hasCulledCanonicalTri()) {
             RenderState copySt{};
             TextureBindings tb{};
             UniformBlock ub{};
@@ -1827,7 +1841,7 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
                 : ensureRt(rtBody_, in.width, in.height, TextureFormat::kRgba8);
             const TextureId srcBeforeSec = currentTex;
             device_.beginPass(secDstRt, in.width, in.height, LoadOp::kDontCare);
-            if (!secWarped) {
+            if (!secWarped || deformer2_.hasCulledCanonicalTri()) {
                 RenderState copySt{}; TextureBindings tb{}; UniformBlock ub{}; tb.bind(0, srcBeforeSec);
                 device_.drawFullScreenQuad(ShaderId::kPassThrough, copySt, tb, ub);
             }
@@ -2129,9 +2143,9 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
         lastActivePassesMask_ |= kPassSkinMask;
     }
     const float personPriorWeight = (in.personMaskTex != kInvalidTexture && in.loadFadeSmooth > 0.05f)
-        ? detail::clampf(in.loadFadeSmooth * in.shakeGate, 0.0f, 1.0f) : 0.0f;
+        ? detail::clampf(in.loadFadeSmooth * in.shakeGate * in.personPriorMotionKeep, 0.0f, 1.0f) : 0.0f;
     if (polySkinMaskReady) {
-        blurSkinMask(in.personMaskTex, personPriorWeight);
+        blurSkinMask(in.personMaskTex, personPriorWeight, in.personAffine.data(), in.hasPersonAffine);
     }
     TextureId hairWeightTex = kInvalidTexture;
     // v3.9.7/v3.9.8 (skin-e1/skin-d2): Keep 128^2 kHairAlpha active at L2 when hairDye/hairShine is active,
@@ -2157,7 +2171,8 @@ TextureId RenderPipeline::render(const BeautyConfig& config, const FrameInputs& 
             in.hairMaskTex, in.hairShown, in.hairAffine.data(),
             kInvalidTexture, 0.0f, nullptr,
             activeFaceState, aspect, !polySkinMaskReady, meshWarped, frontFaceCw,
-            in.hairBlurOnlyGuard, in.personMaskTex, personPriorWeight, secFaceForHair);
+            in.hairBlurOnlyGuard, in.personMaskTex, personPriorWeight, secFaceForHair,
+            in.personAffine.data(), in.hasPersonAffine);
         hasSemanticTex = true;
         hairWeightTex = device_.textureOf(rtSkinMask_);
         lastActivePassesMask_ |= kPassHairAlpha;

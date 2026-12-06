@@ -281,7 +281,14 @@ fragment float4 fs_skin_mask_blur_person(BlurOut in [[stage_in]],
                                          texture2d<float> tex1 [[texture(1)]],
                                          constant Uniforms& uni [[buffer(1)]]) {
     float4 s = blur5Sample(tex0, in);
-    float person = tex1.sample(kLinearClamp, toMtlUv(in.c)).r;
+    float2 puv = in.c;
+    float pIn = 1.0f;
+    if (uni.u[1].y > 0.5f) {
+        puv = float2(uni.u[2].x * in.c.x + uni.u[2].y * in.c.y + uni.u[2].z,
+                     uni.u[3].x * in.c.x + uni.u[3].y * in.c.y + uni.u[3].z);
+        pIn = step(0.0f, puv.x) * step(puv.x, 1.0f) * step(0.0f, puv.y) * step(puv.y, 1.0f);
+    }
+    float person = mix(1.0f, tex1.sample(kLinearClamp, toMtlUv(clamp(puv, 0.0f, 1.0f))).r, pIn);
     float faceCore = max(smoothstep(0.55f, 0.85f, s.r), smoothstep(0.15f, 0.45f, s.g));
     float personKeep = max(faceCore, smoothstep(0.38f, 0.68f, person));
     return float4(s.rgb, s.a * mix(1.0f, personKeep, clamp(uni.u[1].x, 0.0f, 1.0f)));
@@ -939,7 +946,10 @@ fragment float4 fs_composite_pro(QuadOut in [[stage_in]],
         float smoothCover = stage1 * (0.80f + 0.20f * stage1);
         float detailKeep = 1.0f - 0.44f * smoothstep(0.60f, 1.0f, uParams.y);
         float invEdge = 1.0f / (1.0f + rEdge2 * rEdge2);
-        float kBase = smoothCover * 0.96f * skinGateSmooth * featureKeep * fineDark * invEdge;
+        // v3.10.10: Prevent motion-blurred / lagged hair in guided from dragging lit non-highlight forehead darker.
+        float darkBleed = max(yOrig - luma709(guided), 0.0f);
+        float darkBleedGuard = 1.0f - smoothstep(0.055f, 0.145f, darkBleed) * (1.0f - smoothstep(0.76f, 0.90f, yOrig));
+        float kBase = smoothCover * 0.96f * skinGateSmooth * featureKeep * fineDark * invEdge * darkBleedGuard;
         float kSpot = smoothstep(0.050f, 0.090f, spotDelta) * (1.0f - smoothstep(0.145f, 0.240f, spotDelta)) *
                       (1.0f - lineScore) * notDarkHair * featureKeep * fineDark * skinGateSmooth * smoothRamp * 0.90f * invEdge;
         float k = max(kBase, kSpot);
@@ -1241,8 +1251,15 @@ fragment float4 fs_hair_alpha(SemanticOut in [[stage_in]],
         float occ = mix(1.0f, tex1.sample(kLinearClamp, toMtlUv(ouv)).r, occIn);
         nonHair *= mix(1.0f, smoothstep(0.25f, 0.70f, occ), clamp(uni.u[1].w, 0.0f, 1.0f));
     } else if (uni.u[5].w > 0.001f) {
-        // v3.9.8 (skin-5/tone-v1): Constrain outside-face alpha by 6-class/portrait person probability.
-        float personProb = tex1.sample(kLinearClamp, toMtlUv(in.dst)).r;
+        // v3.9.8/v3.10.10 (skin-5/tone-v1): Constrain outside-face alpha by affine-compensated 6-class/portrait person probability.
+        float2 puv = in.dst;
+        float pIn = 1.0f;
+        if (uni.u[4].w > 0.5f) {
+            puv = float2(uni.u[4].x * in.src.x + uni.u[4].y * in.src.y + uni.u[4].z,
+                         uni.u[5].x * in.src.x + uni.u[5].y * in.src.y + uni.u[5].z);
+            pIn = step(0.0f, puv.x) * step(puv.x, 1.0f) * step(0.0f, puv.y) * step(puv.y, 1.0f);
+        }
+        float personProb = mix(1.0f, tex1.sample(kLinearClamp, toMtlUv(clamp(puv, 0.0f, 1.0f))).r, pIn);
         float personKeep = max(inFace, smoothstep(0.38f, 0.68f, personProb));
         nonHair *= mix(1.0f, personKeep, clamp(uni.u[5].w, 0.0f, 1.0f));
     }

@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Published release tags are immutable; any post-release fix is published as a new patch version.
 
+## [3.10.10] - 2026-12-06
+
+### 修复
+- **C++ 核心与 GLES/Metal 双端管线（`render_pipeline.h/.cpp`, `engine.cpp`, `face_mesh_deformer.h/.cpp`, `gles_shaders.cpp`, `metal_shaders.h`）**：
+  - 修复快速晃动时额头出现短暂不明黑影的问题：
+    - `renderMakeup` 中的眉妆（`eyebrow`）改用 `eyeGain`（随 `eyeMakeupKeep` 快速衰减），防止头部快速晃动时纯正片叠底眉妆重影漂移到额头。
+    - `kCompositePro`（GLES 与 Metal）增加非高光亮肤的导向暗渗保护 `darkBleedGuard`，阻断发际线运动模糊或滞后发丝像素将额头肤色拉暗，同时保留暗痘印预提与油光高光哑光处理。
+    - `engine.cpp`、`render_pipeline` 与 `kSkinMaskBlurPerson`/`kHairAlpha` 为 11Hz `autoParsePersonTex_` 补齐头部刚体仿射运动补偿 `personAffine`，并在超出 `kAffineMaxShift` 的极端甩头且无背景虚化时主动释放陈旧人像先验（`personPriorMotionKeep = 0`），防止旧帧背景遮罩切断额头磨皮美白形成弧形暗带。
+    - `FaceMeshDeformer` 新增规范面部三角形背面翻转检测 `hasCulledCanonicalTri()`，`rtWarp_` 检测到任意规范三角形将被背面剔除时自动先执行全屏 `kPassThrough` 清底，消除快速晃动下的未写入黑洞。
+
 ## [3.10.9] - 2026-12-05
 
 ### 修复

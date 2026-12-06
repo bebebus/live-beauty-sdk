@@ -328,6 +328,8 @@ private:
     rhi::TextureId autoParsePersonTex_ = rhi::kInvalidTexture;
     bool autoParsePersonValid_ = false;
     int64_t autoParsePersonTsMs_ = kTimeInvalid;
+    bool hasAutoParsePersonPose_ = false;
+    std::array<float, math::HairMaskTuning::kPoseSize> autoParsePersonPose_{};
     math::ParticleBurstSolver particleSolver_;
     math::GestureType activeGesture_ = math::GestureType::kNone;
     int64_t activeGestureStartMs_ = kTimeInvalid;

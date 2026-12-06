@@ -292,6 +292,13 @@ def main() -> int:
           "* toneKeep" in g_comp and "* toneKeep" in m_comp,
           "Cohesive whiten scene-exposure lift (0.16 * toneKeep) & recalibrated skin lift (0.82) in GLES & Metal (v3.10.8)")
 
+    # 12. v3.10.10 Fast-shake forehead dark shadow prevention guards (GLES + Metal parity)
+    check("darkBleedGuard" in g_comp and "darkBleedGuard" in m_comp,
+          "Guided dark-hair bleed guard (darkBleedGuard) in kCompositePro for GLES & Metal (v3.10.10)")
+    check("uU1.y > 0.5" in g_skin_blur and "uni.u[1].y > 0.5f" in m_skin_blur and
+          "uU2.x" in g_skin_blur and "uni.u[2].x" in m_skin_blur,
+          "Head-motion affine compensation in kSkinMaskBlurPerson for GLES & Metal (v3.10.10)")
+
     def sim_v3107(rgb255, face_m, raw_poly, prior, non_hair, whiten):
         c = [v / 255.0 for v in rgb255]
         y_fine = max(luma(*c), 1e-4)

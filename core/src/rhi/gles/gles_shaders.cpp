@@ -150,9 +150,19 @@ void main() { gl_FragColor = vec4(texture2D(uTex0, vC).rgb, blur5().a); }
 constexpr const char* kSkinMaskBlurPersonFrag = LB_GLSL_BLUR_COMMON R"(
 uniform sampler2D uTex1;
 uniform vec4 uU1;
+uniform vec4 uU2;
+uniform vec4 uU3;
 void main() {
     vec4 s = blur5();
-    float person = texture2D(uTex1, vec2(vC.x, 1.0 - vC.y)).r;
+    vec2 puv = vC;
+    float pIn = 1.0;
+    if (uU1.y > 0.5) {
+        puv = vec2(uU2.x * vC.x + uU2.y * vC.y + uU2.z,
+                   uU3.x * vC.x + uU3.y * vC.y + uU3.z);
+        pIn = step(0.0, puv.x) * step(puv.x, 1.0) * step(0.0, puv.y) * step(puv.y, 1.0);
+    }
+    vec2 cPuv = clamp(puv, 0.0, 1.0);
+    float person = mix(1.0, texture2D(uTex1, vec2(cPuv.x, 1.0 - cPuv.y)).r, pIn);
     float faceCore = max(smoothstep(0.55, 0.85, s.r), smoothstep(0.15, 0.45, s.g));
     float personKeep = max(faceCore, smoothstep(0.38, 0.68, person));
     gl_FragColor = vec4(s.rgb, s.a * mix(1.0, personKeep, clamp(uU1.x, 0.0, 1.0)));
@@ -916,7 +926,10 @@ void main() {
         float smoothCover = stage1 * (0.80 + 0.20 * stage1);
         float detailKeep = 1.0 - 0.44 * smoothstep(0.60, 1.0, uU1.y);
         float invEdge = 1.0 / (1.0 + rEdge2 * rEdge2);
-        float kBase = smoothCover * 0.96 * skinGateSmooth * featureKeep * fineDark * invEdge;
+        // v3.10.10: Prevent motion-blurred / lagged hair in guided from dragging lit non-highlight forehead darker.
+        float darkBleed = max(yOrig - luma(guided), 0.0);
+        float darkBleedGuard = 1.0 - smoothstep(0.055, 0.145, darkBleed) * (1.0 - smoothstep(0.76, 0.90, yOrig));
+        float kBase = smoothCover * 0.96 * skinGateSmooth * featureKeep * fineDark * invEdge * darkBleedGuard;
         float kSpot = smoothstep(0.050, 0.090, spotDelta) * (1.0 - smoothstep(0.145, 0.240, spotDelta)) *
                       (1.0 - lineScore) * notDarkHair * featureKeep * fineDark * skinGateSmooth * smoothRamp * 0.90 * invEdge;
         float k = max(kBase, kSpot);
@@ -1272,8 +1285,16 @@ void main() {
         float occ = mix(1.0, texture2D(uTex1, vec2(ouv.x, 1.0 - ouv.y)).r, occIn);
         nonHair *= mix(1.0, smoothstep(0.25, 0.70, occ), clamp(uU1.w, 0.0, 1.0));
     } else if (uU5.w > 0.001) {
-        // v3.9.8 (skin-5/tone-v1): Constrain outside-face alpha by 6-class/portrait person probability.
-        float personProb = texture2D(uTex1, vec2(vDst.x, 1.0 - vDst.y)).r;
+        // v3.9.8/v3.10.10 (skin-5/tone-v1): Constrain outside-face alpha by affine-compensated 6-class/portrait person probability.
+        vec2 puv = vDst;
+        float pIn = 1.0;
+        if (uU4.w > 0.5) {
+            puv = vec2(uU4.x * vSrc.x + uU4.y * vSrc.y + uU4.z,
+                       uU5.x * vSrc.x + uU5.y * vSrc.y + uU5.z);
+            pIn = step(0.0, puv.x) * step(puv.x, 1.0) * step(0.0, puv.y) * step(puv.y, 1.0);
+        }
+        vec2 cPuv = clamp(puv, 0.0, 1.0);
+        float personProb = mix(1.0, texture2D(uTex1, vec2(cPuv.x, 1.0 - cPuv.y)).r, pIn);
         float personKeep = max(inFace, smoothstep(0.38, 0.68, personProb));
         nonHair *= mix(1.0, personKeep, clamp(uU5.w, 0.0, 1.0));
     }

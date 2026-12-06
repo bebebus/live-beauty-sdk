@@ -245,6 +245,7 @@ void LiveBeautyEngine::resetTracking() {
     autoParseHairTsMs_ = kTimeInvalid;
     autoParsePersonValid_ = false;
     autoParsePersonTsMs_ = kTimeInvalid;
+    hasAutoParsePersonPose_ = false;
     lastAmbientNowMs_ = kTimeInvalid;
 }
 
@@ -270,6 +271,7 @@ void LiveBeautyEngine::releaseGpuResources() {
     }
     autoParsePersonValid_ = false;
     autoParsePersonTsMs_ = kTimeInvalid;
+    hasAutoParsePersonPose_ = false;
     if (autoResidualTex_ != rhi::kInvalidTexture) {
         device_.destroyTexture(autoResidualTex_);
         autoResidualTex_ = rhi::kInvalidTexture;
@@ -1144,6 +1146,7 @@ rhi::TextureId LiveBeautyEngine::processFrame(
             }
             autoParsePersonValid_ = (autoParsePersonTex_ != rhi::kInvalidTexture);
             autoParsePersonTsMs_ = stagedParsePersonTsMs_;
+            hasAutoParsePersonPose_ = false;
         }
         if (stagedResidualDirty_) {
             stagedResidualDirty_ = false;
@@ -1479,12 +1482,63 @@ rhi::TextureId LiveBeautyEngine::processFrame(
     if (autoParsePersonValid_ && autoParsePersonTsMs_ != kTimeInvalid &&
         safeAbsDiffMs(displayTsMs, autoParsePersonTsMs_) > 800ULL) {
         autoParsePersonValid_ = false;
+        hasAutoParsePersonPose_ = false;
     }
     in.personMaskTex = (personMaskTex != rhi::kInvalidTexture)
         ? personMaskTex
         : ((autoParsePersonValid_ && (bgMaskNeeded || shakeGate > 0.5f))
             ? autoParsePersonTex_
             : rhi::kInvalidTexture);
+    math::HairMaskTuning::identity(in.personAffine.data());
+    in.hasPersonAffine = false;
+    in.personPriorMotionKeep = 1.0f;
+    if (in.personMaskTex == autoParsePersonTex_ &&
+        autoParsePersonValid_ &&
+        autoParsePersonTex_ != rhi::kInvalidTexture &&
+        autoParsePersonTsMs_ != kTimeInvalid) {
+        if (hasMesh && !(hasSecMesh && effectiveMaxFaces >= 2)) {
+            bool personAffValid = true;
+            if (state41 != nullptr) {
+                const int64_t newest = primaryTl.latest();
+                if (!hasAutoParsePersonPose_ && newest != kTimeInvalid && autoParsePersonTsMs_ <= newest) {
+                    std::array<float, math::HairMaskTuning::kPoseSize> stampPose{};
+                    if (primaryTl.poseAt(autoParsePersonTsMs_, stampPose.data())) {
+                        autoParsePersonPose_ = stampPose;
+                        hasAutoParsePersonPose_ = true;
+                    }
+                }
+                if (hasAutoParsePersonPose_) {
+                    float poseDisplay[math::HairMaskTuning::kPoseSize];
+                    for (int i = 0; i < math::HairMaskTuning::kPoseSize; ++i) {
+                        poseDisplay[i] = state41[22 + i];
+                    }
+                    personAffValid = math::HairMaskTuning::affine(
+                        autoParsePersonPose_.data(), poseDisplay, aspect, in.personAffine.data());
+                } else {
+                    personAffValid = computePoseAffineFor(primaryTl, state41, autoParsePersonTsMs_, in.personAffine);
+                }
+            }
+            in.hasPersonAffine = personAffValid;
+            if (!personAffValid && !bgMaskNeeded) {
+                in.personPriorMotionKeep = 0.0f;
+            }
+        } else if (!hasMesh && hasSecMesh && effectiveMaxFaces >= 2) {
+            const bool personAffValid = computePoseAffineFor(secondaryTl, secState41, autoParsePersonTsMs_, in.personAffine);
+            in.hasPersonAffine = personAffValid;
+            if (!personAffValid && !bgMaskNeeded) {
+                in.personPriorMotionKeep = 0.0f;
+            }
+        } else if (hasMesh && hasSecMesh && effectiveMaxFaces >= 2) {
+            std::array<float, math::HairMaskTuning::kAffineSize> tmpAff{};
+            const bool priValid = computePoseAffineFor(primaryTl, state41, autoParsePersonTsMs_, tmpAff);
+            const bool secValid = computePoseAffineFor(secondaryTl, secState41, autoParsePersonTsMs_, tmpAff);
+            math::HairMaskTuning::identity(in.personAffine.data());
+            in.hasPersonAffine = false;
+            if ((!priValid || !secValid) && !bgMaskNeeded) {
+                in.personPriorMotionKeep = 0.0f;
+            }
+        }
+    }
     in.hairMaskTex = (effHairShown > 1e-4f || effHairBgShown > 1e-4f) ? resolvedHairTex : rhi::kInvalidTexture;
     bool semanticOccAlive = false;
     {

@@ -32,6 +32,7 @@ struct DeformerStaticTables {
     std::array<int, FaceMeshTopology::kFaceVertexCount + 1> vertexTriOffsets{};
     std::vector<uint16_t> vertexTriIndices;
     std::array<float, FaceMeshTopology::kCanonicalTriangleCount> triArea3d{};
+    std::array<uint8_t, FaceMeshTopology::kCanonicalTriangleCount> canonicalFrontTri{};
     std::array<float, FaceMeshTopology::kBufferOffset> innerFeatureW{};
 
     DeformerStaticTables() {
@@ -111,6 +112,9 @@ struct DeformerStaticTables {
             const float cy = e1z * e2x - e1x * e2z;
             const float cz = e1x * e2y - e1y * e2x;
             triArea3d[t] = std::max(0.5f * std::sqrt(cx * cx + cy * cy + cz * cz), 1e-9f);
+            const float area2d = (xyz[b * 3] - xyz[a * 3]) * (xyz[c * 3 + 1] - xyz[a * 3 + 1]) -
+                                 (xyz[b * 3 + 1] - xyz[a * 3 + 1]) * (xyz[c * 3] - xyz[a * 3]);
+            canonicalFrontTri[t] = (area2d > 0.0f) ? 1 : 0;
         }
 
         vertexTriOffsets.fill(0);
@@ -134,6 +138,7 @@ const DeformerStaticTables& tables() {
 }  // namespace
 
 void FaceMeshDeformer::resetTemporal() {
+    hasCulledCanonicalTri_ = false;
     temporalValid_ = false;
     dispTemporalValid_ = false;
     rawSignedYawPrev_ = 0.0f;
@@ -201,6 +206,7 @@ bool FaceMeshDeformer::deform(
         dispMy_[i] = 0.0f;
     }
 
+    hasCulledCanonicalTri_ = false;
     const float mirrorSign = ((srcMx_[454] - srcMx_[234]) * ux + (srcMy_[454] - srcMy_[234]) * uy >= 0.0f) ? 1.0f : -1.0f;
     frontFaceCw_ = (mirrorSign < 0.0f);
 
@@ -1021,6 +1027,17 @@ bool FaceMeshDeformer::deform(
                 fixedAny = true;
             }
             if (!fixedAny) break;
+        }
+    }
+
+    for (int t = 0; t < FaceMeshTopology::kCanonicalTriangleCount; ++t) {
+        if (!tbl.canonicalFrontTri[t]) continue;
+        const int a = indices[t * 3], b = indices[t * 3 + 1], c = indices[t * 3 + 2];
+        const float area = (dstMx_[b] - dstMx_[a]) * (dstMy_[c] - dstMy_[a]) -
+                           (dstMy_[b] - dstMy_[a]) * (dstMx_[c] - dstMx_[a]);
+        if (area * mirrorSign <= 0.0f) {
+            hasCulledCanonicalTri_ = true;
+            break;
         }
     }
 

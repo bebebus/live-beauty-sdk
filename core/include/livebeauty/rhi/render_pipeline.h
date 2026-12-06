@@ -99,7 +99,10 @@ struct FrameInputs {
     float occlusionShown = 1.0f; // Semantic occlusion strength [0..1] (motion & freshness gated)
     std::array<float, math::HairMaskTuning::kAffineSize> hairAffine = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
     std::array<float, math::HairMaskTuning::kAffineSize> occAffine = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    std::array<float, math::HairMaskTuning::kAffineSize> personAffine = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
     bool hasOccAffine = false;
+    bool hasPersonAffine = false;
+    float personPriorMotionKeep = 1.0f;
 
     // Optional external output render target for zero-copy final pass directly into host FBO
     RenderTargetId outputRt = kInvalidRenderTarget;
@@ -204,14 +207,16 @@ private:
                         float relightStrength, math::RelightStyle relightStyle, bool useRelight3d,
                         float neckToneStrength, const float* bodyState7,
                         bool clearFirst = true, float polyWeight = 1.0f, int faceSlot = 0);
-    void blurSkinMask(TextureId personMaskTex = kInvalidTexture, float personWeight = 0.0f);
+    void blurSkinMask(TextureId personMaskTex = kInvalidTexture, float personWeight = 0.0f,
+                      const float* personAffine8 = nullptr, bool hasPersonAffine = false);
     void renderHairAlpha(TextureId hairMaskTex, float hairShown, const float* hairAffine8,
                          TextureId occlusionMaskTex, float occlusionShown, const float* occAffine8,
                          const float* ovalState41, float aspect, bool clearRgbToZero,
                          bool meshWarped, bool frontFaceCw,
                          bool blurOnlyGuard = false,
                          TextureId personMaskTex = kInvalidTexture, float personWeight = 0.0f,
-                         const float* secOvalState41 = nullptr);
+                         const float* secOvalState41 = nullptr,
+                         const float* personAffine8 = nullptr, bool hasPersonAffine = false);
     TextureId renderTemporalMatte(TextureId rawMaskTex, TextureId currentRgbTex, int srcW, int srcH,
                                   float matteTemporal, float matteSpatial);
     void renderMakeup(

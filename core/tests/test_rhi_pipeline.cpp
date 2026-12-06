@@ -5206,6 +5206,256 @@ void testV3109HalfBodyAndFaceFallbackBodyWarp() {
     dev.destroyTexture(camTex);
 }
 
+void testV31010FastShakeForeheadShadowGuards() {
+    // 1. Eyebrow makeup follows eyeMakeupKeep (fades down on fast head shakes) instead of steadyFace.
+    {
+        MockRhiDevice dev;
+        RenderPipeline pipe(dev);
+        const TextureId inTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        const TextureId atlas = dev.createTexture2D(64, 64, TextureFormat::kRgba8, nullptr);
+        PipelineAssets assets{};
+        assets.eyebrowAtlas = atlas;
+        pipe.setAssets(assets);
+
+        BeautyConfig cfg = BeautyConfig::original();
+        cfg.enabled = true;
+        cfg.eyebrow = 0.35f;
+
+        std::array<float, FaceMeshFrame::kCoordCount> lm{};
+        makeMediaPipeFace(720.0f / 1280.0f, lm);
+        // makeMediaPipeFace outputs top-down MediaPipe coords; convert to bottom-up for FrameInputs.landmarks478x2.
+        for (int i = 0; i < FaceMeshFrame::kLandmarkCount; ++i) {
+            lm[i * 2 + 1] = 1.0f - lm[i * 2 + 1];
+        }
+        float meta[FaceMeshFrame::kMetaSize]{};
+        EXPECT_TRUE(FaceMeshFrame::fillMeta(lm.data(), FaceMeshFrame::kCoordCount, 720.0f / 1280.0f, meta));
+
+        FrameInputs in{};
+        in.inputTexture = inTex;
+        in.width = 720;
+        in.height = 1280;
+        in.nowMs = 1000;
+        in.hasFaceMesh = true;
+        in.landmarks478x2 = lm.data();
+        in.faceMeta15 = meta;
+        in.facePresence = 1.0f;
+        in.steadyFace = 1.0f;
+        in.steadyEye = 0.15f;
+        in.eyeMakeupKeep = 0.15f;
+
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        float shakenBrowAlpha = -1.0f;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kMakeupLayer && c.uniforms.count >= 3 && c.uniforms.v[2].y > 0.5f) {
+                shakenBrowAlpha = c.uniforms.v[0].w;
+            }
+        }
+        EXPECT_TRUE(shakenBrowAlpha >= 0.0f && shakenBrowAlpha <= 0.045f);
+
+        in.eyeMakeupKeep = 1.0f;
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        float steadyBrowAlpha = -1.0f;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kMakeupLayer && c.uniforms.count >= 3 && c.uniforms.v[2].y > 0.5f) {
+                steadyBrowAlpha = c.uniforms.v[0].w;
+            }
+        }
+        EXPECT_TRUE(steadyBrowAlpha >= 0.22f);
+        pipe.releaseGpuResources();
+    }
+
+    // 2. 11Hz autoParsePersonTex_ applies pose affine during moderate fast shift (<= 0.14)
+    //    and cleanly releases person prior without dark forehead bands on extreme fast shake (> 0.14).
+    {
+        MockRhiDevice dev;
+        LiveBeautyEngine engine(dev);
+        const TextureId camTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+
+        BeautyConfig cfg = BeautyConfig::naturalStudio();
+        cfg.whiten = 0.50f;
+        cfg.backgroundMode = BackgroundMode::kNone;
+        cfg.backgroundBlur = 0.0f;
+        engine.setConfig(cfg);
+
+        std::vector<float> bgPlane(16 * 16, 1.0f);
+        std::vector<float> facePlane(16 * 16, 0.0f);
+        for (int y = 4; y < 12; ++y) {
+            for (int x = 4; x < 12; ++x) {
+                bgPlane[y * 16 + x] = 0.0f;
+                facePlane[y * 16 + x] = 1.0f;
+            }
+        }
+        const float* planes[6] = {bgPlane.data(), bgPlane.data(), bgPlane.data(), facePlane.data(), bgPlane.data(), bgPlane.data()};
+        EXPECT_TRUE(engine.submitMulticlass6PlanarRegion(planes, 16, 16, 0, 0, 16, 16, 1000));
+
+        auto makeCanonMp = [](float cx, float fw) {
+            std::array<float, FaceMeshFrame::kCoordCount> mpXy{};
+            const auto& xyz = FaceMeshTopology::kCanonicalXyz;
+            const float aspect = 720.0f / 1280.0f;
+            const float scale = fw / FaceMeshFilter::canonicalFaceWidth();
+            for (int i = 0; i < FaceMeshTopology::kFaceVertexCount; ++i) {
+                const float mx = cx + xyz[i * 3] * scale;
+                const float my = (0.5f / aspect) + xyz[i * 3 + 1] * scale;
+                mpXy[i * 2] = mx;
+                mpXy[i * 2 + 1] = 1.0f - (my * aspect);
+            }
+            for (int i = 468; i < 478; ++i) {
+                mpXy[i * 2] = cx;
+                mpXy[i * 2 + 1] = 0.45f;
+            }
+            return mpXy;
+        };
+
+        const auto mp0 = makeCanonMp(0.45f, 0.30f);
+        EXPECT_TRUE(engine.submitFaceLandmarks(1000, mp0.data(), 478, 720, 1280, 1000));
+        engine.processFrame(camTex, 720, 1280, 1000, 1000);
+
+        // Smoothly pan +0.10 over 3 frames (within kAffineMaxShift = 0.14): affine active and non-zero shift.
+        for (int f = 1; f <= 4; ++f) {
+            const int64_t ts = 1000 + f * 33;
+            const float cx = 0.45f + 0.025f * static_cast<float>(f);
+            const auto mp = makeCanonMp(cx, 0.30f);
+            EXPECT_TRUE(engine.submitFaceLandmarks(ts, mp.data(), 478, 720, 1280, ts));
+            if (f < 4) {
+                engine.processFrame(camTex, 720, 1280, ts, ts);
+            } else {
+                dev.calls.clear();
+                engine.processFrame(camTex, 720, 1280, ts, ts);
+            }
+        }
+        bool sawPersonBlurAffine = false;
+        float affineShiftX = 0.0f;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kSkinMaskBlurPerson && c.uniforms.count >= 4) {
+                sawPersonBlurAffine = (c.uniforms.v[1].y > 0.5f);
+                affineShiftX = c.uniforms.v[2].z;
+            }
+        }
+        EXPECT_TRUE(sawPersonBlurAffine);
+        EXPECT_TRUE(std::fabs(affineShiftX) > 0.02f);
+
+        // Extreme fast shake moving +0.24 past stamp (exceeds kAffineMaxShift = 0.14, without background blur):
+        // must release person prior so lagged segmentation cannot clip forehead beauty.
+        for (int f = 5; f <= 10; ++f) {
+            const int64_t ts = 1000 + f * 33;
+            const float cx = 0.45f + 0.04f * static_cast<float>(f - 4) + 0.10f;
+            const auto mp = makeCanonMp(cx, 0.30f);
+            EXPECT_TRUE(engine.submitFaceLandmarks(ts, mp.data(), 478, 720, 1280, ts));
+            if (f < 10) {
+                engine.processFrame(camTex, 720, 1280, ts, ts);
+            } else {
+                dev.calls.clear();
+                engine.processFrame(camTex, 720, 1280, ts, ts);
+            }
+        }
+        bool sawStalePersonBlur = false;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kSkinMaskBlurPerson) sawStalePersonBlur = true;
+        }
+        EXPECT_TRUE(!sawStalePersonBlur);
+        engine.releaseGpuResources();
+        dev.destroyTexture(camTex);
+    }
+
+    // 3. Flipped canonical face triangle during fast jitter sets hasCulledCanonicalTri() and triggers
+    //    kPassThrough base fill in rtWarp_ so culled triangles never leak black holes; clean frame skips it.
+    {
+        std::array<float, FaceMeshFrame::kCoordCount> lmClean{};
+        makeMediaPipeFace(720.0f / 1280.0f, lmClean);
+        for (int i = 0; i < FaceMeshFrame::kLandmarkCount; ++i) {
+            lmClean[i * 2 + 1] = 1.0f - lmClean[i * 2 + 1];
+        }
+        float metaClean[FaceMeshFrame::kMetaSize]{};
+        EXPECT_TRUE(FaceMeshFrame::fillMeta(lmClean.data(), FaceMeshFrame::kCoordCount, 720.0f / 1280.0f, metaClean));
+
+        MockRhiDevice dev;
+        RenderPipeline pipe(dev);
+        const TextureId inTex = dev.createTexture2D(720, 1280, TextureFormat::kRgba8, nullptr);
+        BeautyConfig cfg = BeautyConfig::original();
+        cfg.enabled = true;
+        cfg.faceSlim = 0.45f;
+
+        FrameInputs in{};
+        in.inputTexture = inTex;
+        in.width = 720;
+        in.height = 1280;
+        in.nowMs = 1000;
+        in.hasFaceMesh = true;
+        in.landmarks478x2 = lmClean.data();
+        in.faceMeta15 = metaClean;
+        in.facePresence = 1.0f;
+        in.steadyFace = 1.0f;
+        in.steadyEye = 1.0f;
+
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        int passThroughBeforeWarpClean = 0;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kMeshWarp) break;
+            if (c.shader == ShaderId::kPassThrough) ++passThroughBeforeWarpClean;
+        }
+        EXPECT_TRUE(passThroughBeforeWarpClean == 0);
+
+        // Pick a front-facing cheek/forehead triangle without core meta vertices and reflect vertex a across edge bc.
+        auto lmFlipped = lmClean;
+        const auto& triIdx = FaceMeshTopology::kCanonicalIndices;
+        const auto& canonXyz = FaceMeshTopology::kCanonicalXyz;
+        int flippedVert = -1;
+        int triB = -1, triC = -1;
+        for (int t = 0; t < FaceMeshTopology::kCanonicalTriangleCount; ++t) {
+            const int a = triIdx[t * 3 + 0];
+            const int b = triIdx[t * 3 + 1];
+            const int c = triIdx[t * 3 + 2];
+            const float canonArea =
+                (canonXyz[b * 3] - canonXyz[a * 3]) * (canonXyz[c * 3 + 1] - canonXyz[a * 3 + 1]) -
+                (canonXyz[b * 3 + 1] - canonXyz[a * 3 + 1]) * (canonXyz[c * 3] - canonXyz[a * 3]);
+            auto isProtected = [](int idx) {
+                return idx == 1 || idx == 10 || idx == 152 || idx == 234 || idx == 454 ||
+                       idx == 132 || idx == 361 || idx == 33 || idx == 133 || idx == 362 || idx == 263 ||
+                       idx == 159 || idx == 145 || idx == 386 || idx == 374 || idx == 61 || idx == 291 ||
+                       idx == 13 || idx == 14 || idx == 129 || idx == 358 || idx == 168 || idx == 2;
+            };
+            if (canonArea > 1e-6f && !isProtected(a)) {
+                flippedVert = a;
+                triB = b;
+                triC = c;
+                break;
+            }
+        }
+        EXPECT_TRUE(flippedVert >= 0);
+        const float midX = 0.5f * (lmFlipped[triB * 2] + lmFlipped[triC * 2]);
+        const float midY = 0.5f * (lmFlipped[triB * 2 + 1] + lmFlipped[triC * 2 + 1]);
+        lmFlipped[flippedVert * 2] = 2.0f * midX - lmFlipped[flippedVert * 2];
+        lmFlipped[flippedVert * 2 + 1] = 2.0f * midY - lmFlipped[flippedVert * 2 + 1];
+
+        // Verify FaceMeshDeformer flags hasCulledCanonicalTri() directly and RenderPipeline emits base fill.
+        FaceMeshDeformer chkDef;
+        const auto dParams = FaceMeshDeformer::Params::fromConfig(cfg);
+        EXPECT_TRUE(chkDef.deform(
+            lmFlipped.data(), 720.0f / 1280.0f,
+            metaClean[FaceMeshFrame::kMetaAxisX], metaClean[FaceMeshFrame::kMetaAxisY],
+            metaClean[FaceMeshFrame::kMetaFaceWidth], metaClean[FaceMeshFrame::kMetaFaceHeight],
+            metaClean[FaceMeshFrame::kMetaLeftWeight], metaClean[FaceMeshFrame::kMetaRightWeight],
+            metaClean[FaceMeshFrame::kMetaYawWeight], 1.0f, 1.0f, 1.0f, dParams, kTimeInvalid));
+        EXPECT_TRUE(chkDef.hasCulledCanonicalTri());
+
+        in.landmarks478x2 = lmFlipped.data();
+        in.nowMs = 1033;
+        pipe.resetDeformerTemporal();
+        dev.calls.clear();
+        pipe.render(cfg, in);
+        int passThroughBeforeWarpFlipped = 0;
+        for (const auto& c : dev.calls) {
+            if (c.shader == ShaderId::kMeshWarp) break;
+            if (c.shader == ShaderId::kPassThrough) ++passThroughBeforeWarpFlipped;
+        }
+        EXPECT_TRUE(passThroughBeforeWarpFlipped >= 1);
+        pipe.releaseGpuResources();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5242,6 +5492,7 @@ int main() {
     testV3916AuditPipelineFixes();
     testV3107PersonMaskCohesionFixes();
     testV3109HalfBodyAndFaceFallbackBodyWarp();
+    testV31010FastShakeForeheadShadowGuards();
     if (gFailures == 0) {
         std::cout << "PASS  all livebeauty RHI & RenderPipeline tests passed!\n";
         return 0;

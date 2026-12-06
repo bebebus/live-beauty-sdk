@@ -3556,6 +3556,131 @@ void testV3109MetalHalfBodyAndFaceFallbackBodyWarp(MetalDevice& dev) {
     dev.destroyTexture(camTex);
 }
 
+void testV31010FastShakeForeheadShadowPixelGate(MetalDevice& dev) {
+    auto luma709 = [](const Rgba& c) -> float {
+        return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+    };
+
+    // 1. kCompositePro darkBleedGuard: prevents motion-blurred / lagged hair in guided from dragging lit
+    //    non-highlight forehead darker, while keeping spot pre-lift and oil-highlight matte working cleanly.
+    {
+        constexpr int kSz = 16;
+        const TextureId semTex = makeSolidTex(dev, kSz, kSz, 255, 0, 0, 255);  // faceM=1, excl=0, nonHair=1
+        const TextureId fallback = makeSolidTex(dev, kSz, kSz, 0, 0, 0, 255);
+        const RenderTargetId rt = dev.createRenderTarget(kSz, kSz, TextureFormat::kRgba8);
+
+        auto runComp = [&](Rgba src, Rgba guidedColor, float guidedA) -> Rgba {
+            const TextureId srcTex = makeSolidTex(dev, kSz, kSz, src.r, src.g, src.b, 255);
+            const float invA = 1.0f - guidedA;
+            const TextureId guidedTex = makeSolidTex(
+                dev, kSz, kSz,
+                uint8_t(std::clamp(std::lround(guidedColor.r * invA), 0L, 255L)),
+                uint8_t(std::clamp(std::lround(guidedColor.g * invA), 0L, 255L)),
+                uint8_t(std::clamp(std::lround(guidedColor.b * invA), 0L, 255L)),
+                uint8_t(std::clamp(std::lround(guidedA * 255.0f), 0L, 255L)));
+
+            RenderState st{};
+            TextureBindings tb{};
+            tb.bind(0, srcTex);
+            tb.bind(1, guidedTex);
+            tb.bind(2, semTex);
+            tb.bind(3, fallback);
+            UniformBlock ub{};
+            ub.push(1.0f / kSz, 1.0f / kSz, 1.0f, 5.0f);    // uFrame (uFrame.w = 5.0 -> poly mode pres=1)
+            ub.push(16.0f, 0.70f, 0.0f, 0.0f);              // uParams: skinOnly=1, smoothing=0.70
+            ub.push(0.0f, 0.0f, 1.0f, 0.0f);                // uDetails: radiance=0, sharp=0, sat=1
+            ub.push(0.0f, 0.0f, 0.35f, 0.0f);               // uTone: whiten=0, rosy=0, oilControl=0.35
+            ub.push(0.0f, 0.0f, 0.0f, 1.0f);                // uEye0: axis=(1,0)
+            ub.push(0.0f, 0.0f, 0.0f, 0.0f);                // uEye1: bodyPriorMute=0
+            ub.push(0.5f, 0.5f, 0.45f, 0.45f);              // uOval
+            ub.push(0.0f, 0.0f, 0.0f, 0.0f);                // uMouth
+            ub.push(0.0f, 0.0f, 0.0f, 0.0f);                // uEyeMask0
+            ub.push(0.0f, 0.0f, 0.0f, 0.0f);                // uEyeMask1
+            ub.push(0.0f, 0.015f, 0.0f, 0.0f);              // uGrade: core=0.015
+            ub.push(0.0f, 0.0f, 0.0f, 0.0f);                // uWbRow1
+            ub.push(0.0f, 0.0f, 0.0f, 0.0f);                // uWbRow2
+            dev.beginPass(rt, kSz, kSz, false, {});
+            dev.drawFullScreenQuad(ShaderId::kCompositePro, st, tb, ub);
+            dev.endPass();
+
+            std::vector<uint8_t> out(kSz * kSz * 4, 0);
+            EXPECT_TRUE(dev.readbackTextureRgba8(dev.textureOf(rt), out.data(), kSz, kSz));
+            dev.destroyTexture(srcTex);
+            dev.destroyTexture(guidedTex);
+            const int mid = ((kSz / 2) * kSz + (kSz / 2)) * 4;
+            return {out[mid + 0], out[mid + 1], out[mid + 2], out[mid + 3]};
+        };
+
+        // Case A: Lit forehead (190,155,138) + dark-hair-polluted guided (120,98,88) -> zero dark drag (< 2 LSB)
+        const Rgba forehead{190, 155, 138, 255};
+        const Rgba outForehead = runComp(forehead, {120, 98, 88, 255}, 0.15f);
+        EXPECT_TRUE(luma709(outForehead) >= luma709(forehead) - 2.0f);
+
+        // Case B: Dark spot (145,110,96) + lit skin guided (190,155,138) -> normal pre-lift/smoothing (dY >= 12)
+        const Rgba spot{145, 110, 96, 255};
+        const Rgba outSpot = runComp(spot, forehead, 0.15f);
+        EXPECT_TRUE(luma709(outSpot) - luma709(spot) >= 12.0f);
+
+        // Case C: Specular highlight (238,224,214) + skin guided (195,168,152) -> oily shine tamed (>= 4 LSB)
+        const Rgba shiny{238, 224, 214, 255};
+        const Rgba outShiny = runComp(shiny, {195, 168, 152, 255}, 0.15f);
+        EXPECT_TRUE(luma709(outShiny) <= luma709(shiny) - 4.0f);
+
+        dev.destroyRenderTarget(rt);
+        dev.destroyTexture(fallback);
+        dev.destroyTexture(semTex);
+    }
+
+    // 2. kSkinMaskBlurPerson personAffine compensation keeps forehead edge alpha high after fast head move.
+    {
+        constexpr int kW = 32, kH = 32;
+        // Sem tex has forehead feather edge s.r = 166/255 (~0.65) in right half x=18 (u~0.58)
+        std::vector<uint8_t> semPx(kW * kH * 4, 0);
+        // Person mask only occupies left half x < 16 (u < 0.50), lagging -0.12 behind head!
+        std::vector<uint8_t> personPx(kW * kH, 0);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const int i = (y * kW + x) * 4;
+                semPx[i + 0] = 166;  // s.r = 0.65 -> faceCore = smoothstep(0.55, 0.85, 0.65) = 0.259
+                semPx[i + 3] = 255;
+                personPx[y * kW + x] = (x < 16) ? 255 : 0;
+            }
+        }
+        const TextureId semTex = dev.createTexture2D(kW, kH, TextureFormat::kRgba8, semPx.data());
+        const TextureId personTex = dev.createTexture2D(kW, kH, TextureFormat::kR8, personPx.data());
+        const RenderTargetId rt = dev.createRenderTarget(kW, kH, TextureFormat::kRgba8);
+
+        auto evalBlurPerson = [&](bool useAffine) -> uint8_t {
+            RenderState st{};
+            TextureBindings tb{};
+            tb.bind(0, semTex);
+            tb.bind(1, personTex);
+            UniformBlock ub{};
+            ub.push(0.0f, 0.0f, 0.0f, 0.0f);
+            ub.push(1.0f, useAffine ? 1.0f : 0.0f, 0.0f, 0.0f);
+            ub.push(1.0f, 0.0f, useAffine ? -0.12f : 0.0f, 0.0f);
+            ub.push(0.0f, 1.0f, 0.0f, 0.0f);
+            dev.beginPass(rt, kW, kH, false, {});
+            dev.drawFullScreenQuad(ShaderId::kSkinMaskBlurPerson, st, tb, ub);
+            dev.endPass();
+
+            std::vector<uint8_t> out(kW * kH * 4, 0);
+            EXPECT_TRUE(dev.readbackTextureRgba8(dev.textureOf(rt), out.data(), kW, kH));
+            const int probe = (16 * kW + 18) * 4;  // x=18 (u=0.578)
+            return out[probe + 3];
+        };
+
+        const uint8_t uncompAlpha = evalBlurPerson(false);
+        const uint8_t compAlpha = evalBlurPerson(true);
+        EXPECT_TRUE(uncompAlpha < 200);
+        EXPECT_TRUE(compAlpha >= 245);
+
+        dev.destroyRenderTarget(rt);
+        dev.destroyTexture(personTex);
+        dev.destroyTexture(semTex);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3592,6 +3717,7 @@ int main() {
         testV394MetalAuditPixelInvariants(dev);
         testV397MetalAuditPixelInvariants(dev);
         testV3109MetalHalfBodyAndFaceFallbackBodyWarp(dev);
+        testV31010FastShakeForeheadShadowPixelGate(dev);
 
         if (gFailures == 0) {
             std::cout << "PASS  all Apple Metal GPU pixel gates (L1/L2/L6, E1-E4, R1, V1/H1, H2, S1, M1, P1-P4, E2E) passed!\n";

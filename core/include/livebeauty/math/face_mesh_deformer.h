@@ -78,6 +78,7 @@ public:
     const float* warpedLandmarks() const { return warpedLandmarks_.data(); }
     const float* vertexVisibility() const { return vis_.data(); }
     bool frontFaceCw() const { return frontFaceCw_; }
+    bool hasCulledCanonicalTri() const { return hasCulledCanonicalTri_; }
 
     void resetTemporal();
 
@@ -106,6 +107,7 @@ private:
     std::array<float, FaceMeshTopology::kTotalVertexCount * 4> vertexData_{};
     std::array<float, FaceMeshFrame::kCoordCount> warpedLandmarks_{};
     bool frontFaceCw_ = false;
+    bool hasCulledCanonicalTri_ = false;
 
     std::array<float, FaceMeshTopology::kTotalVertexCount> srcMx_{};
     std::array<float, FaceMeshTopology::kTotalVertexCount> srcMy_{};
