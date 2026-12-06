@@ -10,17 +10,28 @@ on:
 jobs:
   verify-ubuntu:
     name: Sanitize, Models, GLSL, Android AAR & Flutter (Linux)
-    runs-on: ubuntu-latest
+    # 仅 push 与同仓 PR 调度至自建 Linux X64 runner，外部 fork PR 回落到 GitHub 托管 ubuntu-latest。
+    runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","X64"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
 
       - name: Set up Python 3.12
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
-      - name: Install Pillow for LUT verification
-        run: python3 -m pip install pillow
+      - name: Ensure Pillow for LUT verification
+        run: |
+          if ! python3 -c "import PIL" >/dev/null 2>&1; then
+            if python3 -m venv "$RUNNER_TEMP/py-venv" >/dev/null 2>&1; then
+              "$RUNNER_TEMP/py-venv/bin/pip" install --quiet pillow
+              echo "$RUNNER_TEMP/py-venv/bin" >> "$GITHUB_PATH"
+            else
+              python3 -m pip install --quiet pillow
+            fi
+          fi
 
       - name: Run sanitization, model SHA256, topology & LUT checks
         run: |
@@ -34,20 +45,68 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-          cache: 'gradle'
+          cache: ${{ runner.environment == 'github-hosted' && 'gradle' || '' }}
 
-      - name: Accept Android SDK licenses
+      - name: Detect Android SDK
+        id: android-sdk
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          if [[ -n "$SDK_ROOT" && -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]]; then
-            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          if [[ -z "$SDK_ROOT" && -d "$HOME/.android/sdk" ]]; then
+            SDK_ROOT="$HOME/.android/sdk"
+          fi
+          if [[ -n "$SDK_ROOT" ]]; then
+            echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Android SDK (when missing on runner)
+        if: steps.android-sdk.outputs.configured != 'true'
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses & ensure native build packages
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          SDKMANAGER=""
+          if [[ -n "$SDK_ROOT" ]]; then
+            if [[ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]]; then
+              SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            elif [[ -d "$SDK_ROOT/cmdline-tools" ]]; then
+              SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+            fi
+          fi
+          [[ -n "$SDKMANAGER" && -x "$SDKMANAGER" ]] || exit 0
+          install_sdk() {
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            local pkgs=()
+            [[ -d "$SDK_ROOT/platforms/android-35" ]] || pkgs+=("platforms;android-35")
+            [[ -d "$SDK_ROOT/build-tools/35.0.0" ]] || pkgs+=("build-tools;35.0.0")
+            [[ -d "$SDK_ROOT/cmake/3.22.1" ]] || pkgs+=("cmake;3.22.1")
+            if ! compgen -G "$SDK_ROOT/ndk/*/source.properties" >/dev/null; then
+              pkgs+=("ndk;27.0.12077973")
+            fi
+            if (( ${#pkgs[@]} > 0 )); then
+              "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "${pkgs[@]}"
+            fi
+          }
+          if [[ -w "$SDK_ROOT" ]] && command -v flock >/dev/null 2>&1; then
+            (
+              flock -x 9
+              install_sdk
+            ) 9>"$SDK_ROOT/.sdkmanager.lock"
+          else
+            install_sdk
           fi
 
       - name: Run C++17 unified math & RHI RenderPipeline tests
         run: |
-          cmake -S core -B /tmp/livebeauty-cpp-build
-          cmake --build /tmp/livebeauty-cpp-build --parallel
-          ctest --test-dir /tmp/livebeauty-cpp-build --output-on-failure
+          BUILD_DIR="$RUNNER_TEMP/livebeauty-cpp-build"
+          trap 'rm -rf "$BUILD_DIR"' EXIT
+          cmake -S core -B "$BUILD_DIR"
+          cmake --build "$BUILD_DIR" --parallel
+          ctest --test-dir "$BUILD_DIR" --output-on-failure
 
       - name: Run Android standalone unit tests & assemble Release AAR
         working-directory: android
@@ -57,7 +116,8 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
-          cache: true
+          cache: ${{ runner.environment == 'github-hosted' }}
+          pub-cache-path: ${{ runner.environment == 'self-hosted' && format('{0}/pub-cache', runner.tool_cache) || '' }}
 
       - name: Run Flutter analyze & unit tests
         working-directory: flutter
